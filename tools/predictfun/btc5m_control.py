@@ -52,9 +52,9 @@ EFFECTIVE_START_SKEW_SECONDS = 120
 PAPER72_SECONDS = 259_200
 PAPER72_FINAL_BYTES = 1024 * 1024
 PAPER72_BINARY = BOT.parents[4] / "data/reports/2026-11-19-btc5m-live-parity-and-operations/evidence/candidate-v2/polymarket-toolkits"
-LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-11-27-btc5m-data-unavailable-stop/evidence"
-               / "release-r3-4194/polymarket-toolkits")
-LIVE_BINARY_SHA256 = "4e9d2dd2d6557354c221b070062069344d232366406fdff60436b3529c83b48c"
+LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-11-29-btc5m-partial-fill-release/evidence"
+               / "release-r3-partial-takeover-4248/polymarket-toolkits")
+LIVE_BINARY_SHA256 = "e6bcf0db4e85ba25b7a3f1b154f3ae12892682eb87d1e99f87b1bf8f07cf458d"
 LIVE_PATHS = (
     "src/config/controlled_live.rs", "src/bot/runtime/taker.rs",
     "src/bot/runtime/phase1_control.rs", "src/bot/runtime/live.rs",

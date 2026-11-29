@@ -39,7 +39,7 @@ def native_stream(first, last=None):
         (301, 303): "startup_read_failure_stop_and_final_name_the_failure_code",
     }
     if last is None:
-        name = "bot::runtime::live_control::candidate_tests::" + first
+        name = first if "::" in first else "bot::runtime::live_control::candidate_tests::" + first
     else:
         name = "bot::runtime::live_control::candidate_tests::" + fixtures[first, last]
     result = subprocess.run(["cargo", "test", "--locked", "--offline", "--target-dir",
@@ -119,6 +119,79 @@ def ended_from_native(final: dict) -> dict:
             "final_event_seq": final["event_seq"], "final_accounting": final["accounting"],
             "incomplete_reason": "FACT_INCOMPLETE", "incomplete_detail": payload["stop_detail"],
             **{key: payload[key] for key in ("execution_complete", "cash_complete", "audit_complete", "takeover_required")}}
+
+
+def check_native_near_full_reservation(fixture: str, residual: int) -> None:
+    frames = native_stream("bot::runtime::live_control::order_wait_tests::" + fixture)
+    events = [live.validate_live_event(frame) for frame in frames]
+    first = events[0]
+    relations = live.LiveRelations(first["run_id"], first["risk_window_id"])
+    worst = 997_600_000_000_000_000
+    cost = worst - residual
+    releases = []
+    partial_reads = 0
+    for event in events:
+        relations = relations.stage(event)
+        kind, payload = event["event_kind"], event["payload"]
+        if kind == "execution" and payload["quantity_class"] == "PARTIAL":
+            attempt = relations.attempts[payload["attempt_id"]]
+            assert attempt["worst"] == worst
+            assert attempt["applied"]["net_cash_atoms"] == cost
+            assert event["accounting"]["cost"] == str(cost)
+            assert payload["gross_q_atoms"] == "2319999999999999999"
+            if payload["closure"] == "UNPROVEN":
+                assert not relations._closed(attempt)
+                assert attempt["remaining"] == residual
+                assert event["accounting"]["reserved"] == str(residual)
+                partial_reads += 1
+        if kind == "reservation" and payload["action"] == "RELEASE":
+            attempt = relations.attempts[payload["attempt_id"]]
+            assert attempt["execution"]["closure"] == "FINAL"
+            assert payload["remaining_atoms"] == "0"
+            releases.append(payload)
+    assert partial_reads >= 2  # Original read and an equal-generation replay.
+    assert len(relations.attempts) == 1
+    assert relations.stop_reason == "FACT_INCOMPLETE"
+    assert len(releases) == residual
+    attempt = next(iter(relations.attempts.values()))
+    assert relations._closed(attempt) == bool(residual)
+    assert attempt["remaining"] == 0
+    assert attempt["applied"]["net_cash_atoms"] == cost
+
+
+def test_native_partial_reservation_reaches_strict_reader() -> None:
+    check_native_near_full_reservation("one_atom_reservation_releases_only_on_late_final", 1)
+
+
+def test_native_zero_residual_without_final_reaches_strict_reader() -> None:
+    check_native_near_full_reservation("zero_residual_without_final_still_times_out", 0)
+
+
+def test_native_full_and_unsent_retire_reservations() -> None:
+    for fixture, expected in (
+        ("bot::runtime::live_control::order_wait_tests::"
+         "partial_and_late_fill_keep_the_original_ledger_and_reservation_rules", "FULL"),
+        ("preparation_refusal_closes_only_the_unsent_cash_not_the_candidate_evidence", "UNSENT"),
+    ):
+        frames = native_stream(fixture)
+        first = live.validate_live_event(frames[0])
+        relations = live.LiveRelations(first["run_id"], first["risk_window_id"])
+        released = []
+        for frame in frames:
+            event = live.validate_live_event(frame)
+            relations = relations.stage(event)
+            payload = event["payload"]
+            if event["event_kind"] == "reservation" and payload["action"] == "RELEASE":
+                assert payload["remaining_atoms"] == "0"
+                attempt = relations.attempts[payload["attempt_id"]]
+                if expected == "UNSENT":
+                    assert attempt["submission"] == "NOT_SUBMITTED"
+                    assert attempt["execution"] is None
+                else:
+                    assert attempt["execution"]["quantity_class"] == "FULL"
+                    assert attempt["execution"]["closure"] == "FINAL"
+                released.append(payload)
+        assert len(released) == 1
 
 
 class EventTests(unittest.TestCase):

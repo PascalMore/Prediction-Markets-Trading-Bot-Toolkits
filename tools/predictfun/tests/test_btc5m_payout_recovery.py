@@ -18,14 +18,16 @@ REAL_ROOT = control.BOT.parents[4]
 
 
 @pytest.fixture(autouse=True)
-def isolated_deployment_identity(monkeypatch):
+def isolated_deployment_identity(monkeypatch, request):
     """Synthetic deployment boundary: no Git or executable in isolated main tests.
 
     Qualification still checks the actual historical started identity and all
     audit/seed/authority bytes; this replaces only the NEW deployment lookup.
     """
-    snapshot = json.loads((REAL_ROOT / 'data/reports/2026-11-26-btc5m-controlled-paper'
-        '/evidence/btc5m-live-4d633f8696984a73/started.json').read_text())
+    incident = (PARTIAL_REPORT, PARTIAL_RUN) if 'partial_release' in request.fixturenames else (
+        '2026-11-26-btc5m-controlled-paper', 'btc5m-live-4d633f8696984a73')
+    snapshot = json.loads((REAL_ROOT / 'data/reports' / incident[0] / 'evidence'
+                           / incident[1] / 'started.json').read_text())
     identity = copy.deepcopy(snapshot['candidate_identity'])
     identity['binary_sha256'] = control.LIVE_BINARY_SHA256
     identity['files'] = {name: hashlib.sha256((control.BOT / name).read_bytes()).hexdigest()
@@ -550,4 +552,245 @@ def test_execution_fresh_refuses_before_any_business_write(execution_recovery, m
         assert not env.controllers
     else:
         assert_no_handoff(env)
+    assert all(path.read_bytes() == raw for path, raw in env.audit_bytes.items())
+
+
+PARTIAL_REPORT = '2026-11-29-btc5m-controlled-paper'
+PARTIAL_RUN = 'btc5m-live-30672154e6f24629'
+PARTIAL_AUTHORITY = Path('data/reports/2026-11-29-btc5m-partial-fill-release/evidence')
+
+
+@pytest.fixture
+def partial_release(native_main, monkeypatch):
+    import btc5m_live_guard as guard
+
+    env = native_main
+    source = REAL_ROOT / 'data/reports' / PARTIAL_REPORT / 'evidence'
+    archived = launch.ROOT / 'data/reports' / PARTIAL_REPORT / 'evidence'
+    env.previous = archived / PARTIAL_RUN
+    env.seed_dir = archived / 'launch-attempts' / PARTIAL_RUN
+    for path in (env.previous, env.seed_dir):
+        shutil.copytree(source / path.relative_to(archived), path)
+    env.authority = launch.ROOT / PARTIAL_AUTHORITY
+    shutil.copytree(REAL_ROOT / PARTIAL_AUTHORITY, env.authority,
+                    ignore=shutil.ignore_patterns('candidate.patch', 'takeover-candidate.patch', '*.md'))
+    started = json.loads((env.previous / 'started.json').read_bytes())
+    env.old.update({key: started[key] for key in ('run_id', 'risk_window_id', 'authorization_ref')})
+    env.old['candidate_digest'] = live.candidate_digest(started)
+    env.collection.record = copy.deepcopy(env.old)
+    activation = json.loads(env.old_bytes)
+    activation.update({key: env.old[key] for key in ('candidate_digest', 'risk_window_id', 'authorization_ref')})
+    env.old_bytes = live.canonical(activation) + b'\n'
+    env.activation.write_bytes(env.old_bytes)
+    env.audit_bytes = {path: path.read_bytes() for directory in (env.previous, env.seed_dir)
+                       for path in directory.iterdir() if path.is_file()}
+    events = [json.loads(line) for line in env.audit_bytes[env.previous / 'events.jsonl'].splitlines()]
+    owners = [event for event in events if event['event_kind'] == 'order'
+              and event['payload']['submission'] == 'ACCEPTED']
+    assert len(owners) == 6
+    seed = json.loads(env.audit_bytes[env.seed_dir / 'attempt-reserved.json'])
+    env.orders = seed['declared_orders'] + [owner['payload']['signed_hash'] for owner in owners]
+    assert len(env.orders) == len(set(env.orders)) == 40
+    projection = json.loads(env.audit_bytes[env.seed_dir / 'reconciliation.json'])
+    projection['reconciliation']['declared_orders'] = env.orders
+    # These are synthetic successful *fresh* reads, not the frozen discovery receipt.
+    for owner, claim in zip(owners, (None, None, '2714600000000000000', None, '2577400000000000000', None)):
+        record = {'market_id': int(owner['market_id']), 'token': owner['token'],
+                  'oracle_status': 'RESOLVED', 'trading_status': 'CLOSED'}
+        if claim is None:
+            projection['account']['settled_zero'].append({**record, 'outcome_status': 'LOST',
+                                                          'payout_millionths': 0})
+        else:
+            projection['account']['claimed_win'].append({**record, 'outcome_status': 'WON',
+                'payout_millionths': 1_000_000, 'claim_atoms': claim, 'inventory_atoms': claim})
+    projection['account']['collateral_atoms'] = '92309112986227323800'
+    env.projections = [copy.deepcopy(projection), copy.deepcopy(projection)]
+    env.native_exit = [0, 0]
+    env.controllers, env.reads = [], []
+    env.argv = ['--config', str(env.config), '--auto-prepare', '--run-id', NEW_RUN,
+                '--authorization-ref', 'offline-new-authorization', '--evidence-root', str(env.root)]
+
+    def reconcile(config, rpc_url, orders, output, *, environment):
+        index = len(env.reads)
+        assert index in (0, 1) and orders == env.orders
+        # A second cooperative launcher cannot enter while either native read runs.
+        with pytest.raises(guard.GuardRefused):
+            guard.AccountLock(env.account, control.MODE_SIGNED_FUTURE_LIVE).acquire()
+        assert control.parameters(json.loads(Path(config).read_bytes()))['budget'] == 66872000000000000002
+        env.reads.append(orders)
+        env.calls.append(f'read-{index + 1}')
+        value = copy.deepcopy(env.projections[index])
+        observed = dt.datetime.now(dt.timezone.utc).isoformat()
+        value['observation'].update(started_at=observed, finished_at=observed)
+        value['finished_at'] = observed
+        Path(output).write_bytes(live.canonical(value) + b'\n')
+        return {'exit_code': env.native_exit[index], 'projection': value}
+
+    def dispatch(argv, *, environment, evidence_root):
+        assert env.collection.record is None
+        assert json.loads(env.activation.read_bytes())['authorization_ref'] == 'offline-new-authorization'
+        assert [argv[index + 1] for index, key in enumerate(argv)
+                if key == '--predict-reconciled-order'] == env.orders
+        env.calls.append('controller')
+        env.controllers.append(argv)
+        return {'launcher_exit': 0}
+
+    monkeypatch.setattr(control.local_signer, 'reconcile_account', reconcile)
+    monkeypatch.setattr(control, 'run', dispatch)
+    return env
+
+
+def test_partial_release_main_handoff(partial_release, capsys, monkeypatch):
+    env = partial_release
+    original = env.collection.delete_one
+
+    def exact_cas(query):
+        assert query == env.old
+        return original(query)
+
+    monkeypatch.setattr(env.collection, 'delete_one', exact_cas)
+    result = launch.main(env.argv)
+    assert result == 0, (capsys.readouterr().out, env.calls)
+    assert env.calls == ['read-1', 'read-2', 'delete', 'controller']
+    assert len(env.controllers) == 1
+    attempt = env.root / 'launch-attempts' / NEW_RUN
+    proof = json.loads((attempt / 'execution-audit-recovery.json').read_bytes())
+    assert proof['prefix_event_seq'] == 1778 and proof['failure_event_seq'] == 1779
+    assert proof['old_audit_complete'] is False and proof['native_final_missing'] is True
+    assert proof['historical_gas'] == {'status': 'NOT_MEASURED', 'paid_atoms': None}
+    assert proof['next_budget_atoms'] == '66872000000000000002'
+    assert proof['expected_cash_atoms'] == '92309112986227323800'
+    assert proof['fresh_read_sha256'] == [hashlib.sha256(
+        (attempt / f'reconciliation-pass-{index}.json').read_bytes()).hexdigest() for index in (1, 2)]
+    assert len(set(proof['fresh_read_sha256'])) == 2
+    assert all(path.read_bytes() == raw for path, raw in env.audit_bytes.items())
+
+
+@pytest.mark.parametrize('damage,reason', [
+    ('scope', 'UNEXPECTED_BARRIER'), ('relocated', 'HISTORY_REQUIRES_TAKEOVER'),
+    ('authority', 'HISTORY_REQUIRES_TAKEOVER'), ('release', 'HISTORY_REQUIRES_TAKEOVER'),
+    ('unresolved', 'HISTORY_REQUIRES_TAKEOVER'), ('loss_latch', 'HISTORY_REQUIRES_TAKEOVER'),
+    ('prefix_bytes', 'HISTORY_REQUIRES_TAKEOVER'), ('declaration', 'DECLARED_ORDERS_MISMATCH'),
+])
+def test_partial_release_main_stopped_window_refusals(partial_release, capsys, damage, reason):
+    env = partial_release
+    if damage == 'scope':
+        env.argv += ['--old-run', 'unrelated-historical-run']
+    elif damage == 'relocated':
+        env.previous.parent.parent.rename(env.previous.parent.parent.with_name('relocated'))
+    elif damage == 'authority':
+        proof = env.authority / 'post-stop-read-01/public-chain-sixth-order-exact-audit-hash.json'
+        proof.write_bytes(proof.read_bytes() + b' ')
+    elif damage == 'release':
+        path = env.previous / 'stop-output.json'
+        record = json.loads(path.read_bytes())
+        record['bytes'] -= 1
+        path.write_bytes(live.canonical(record) + b'\n')
+    elif damage == 'declaration':
+        for order in env.orders[:-1] + ['0x' + 'a' * 64]:
+            env.argv += ['--declared-order', order]
+    else:
+        path = env.previous / 'events.jsonl'
+        rows = path.read_bytes().splitlines(keepends=True)
+        if damage == 'prefix_bytes':
+            rows[0] = b' ' + rows[0]
+        elif damage == 'unresolved':
+            # Stop before the sixth ACCEPTED: the previously durable
+            # MAY_HAVE_SUBMITTED/UNKNOWN is now the unresolved tail.
+            rows = rows[:1772]
+        else:
+            last = json.loads(rows[-1])
+            last['accounting']['loss_latched'] = True
+            rows[-1] = live.canonical(last) + b'\n'
+        path.write_bytes(b''.join(rows))
+    assert launch.main(env.argv) == 1
+    assert json.loads(capsys.readouterr().out)['reason'] == reason
+    assert not env.calls
+    assert_no_handoff(env)
+
+
+@pytest.mark.parametrize('read_index,damage,reason', [
+    (0, 'not_terminal', 'RECONCILIATION_NOT_COMPLETE'),
+    (1, 'not_terminal', 'RECONCILIATION_NOT_COMPLETE'),
+    (0, 'incomplete', 'RECONCILIATION_NOT_COMPLETE'),
+    (1, 'incomplete', 'RECONCILIATION_NOT_COMPLETE'),
+    (0, 'open', 'RECONCILIATION_FACTS'), (1, 'unpaged', 'RECONCILIATION_FACTS'),
+    (1, 'wrong_identity', 'RECONCILIATION_FACTS'),
+    (0, 'missing_positions', 'RECONCILIATION_FACTS'),
+    (1, 'missing_cash', 'RECONCILIATION_FACTS'), (0, 'missing_gas', 'RECONCILIATION_FACTS'),
+    (0, 'cash_minus_one', 'CASH_BUDGET_MISMATCH'), (1, 'cash_plus_one', 'CASH_BUDGET_MISMATCH'),
+    (1, 'one_wrong_hash', 'RECONCILIATION_FACTS'),
+    (0, 'missing_zero', 'HISTORY_REQUIRES_TAKEOVER'), (1, 'duplicate_zero', 'HISTORY_REQUIRES_TAKEOVER'),
+    (1, 'missing_claim_atom', 'RECONCILIATION_FACTS'), (0, 'unanchored', 'RECONCILIATION_FACTS'),
+    (1, 'gas_drift', 'RECONCILIATION_DRIFT'),
+])
+def test_partial_release_main_fresh_refusals(partial_release, capsys, read_index, damage, reason):
+    env = partial_release
+    projection = env.projections[read_index]
+    account, reconciliation = projection['account'], projection['reconciliation']
+    if damage == 'not_terminal':
+        env.native_exit[read_index] = 4  # Even a plausible projection is not exit 0.
+    elif damage == 'incomplete':
+        reconciliation['complete'] = False
+    elif damage == 'open':
+        account['open_orders'] = [env.orders[-1]]
+    elif damage == 'unpaged':
+        account['pagination_complete'] = False
+    elif damage == 'wrong_identity':
+        projection['account_identity']['trading_address'] = '0x' + '1' * 40
+    elif damage in {'missing_positions', 'missing_cash', 'missing_gas'}:
+        account.pop({'missing_positions': 'positions', 'missing_cash': 'collateral_atoms',
+                     'missing_gas': 'gas_atoms'}[damage])
+    elif damage in {'cash_minus_one', 'cash_plus_one'}:
+        account['collateral_atoms'] = str(int(account['collateral_atoms']) + (1 if damage.endswith('plus_one') else -1))
+    elif damage == 'one_wrong_hash':
+        reconciliation['declared_orders'] = env.orders[:-1] + ['0x' + 'a' * 64]
+    elif damage == 'missing_zero':
+        account['settled_zero'].pop()
+    elif damage == 'duplicate_zero':
+        account['settled_zero'].append(account['settled_zero'][-1])
+    elif damage == 'missing_claim_atom':
+        account['claimed_win'][-1].pop('claim_atoms')
+    elif damage == 'unanchored':
+        projection['observation'].pop('anchor_semantics')
+    else:
+        account['gas_atoms'] = str(int(account['gas_atoms']) + 1)
+    assert launch.main(env.argv) == 1
+    assert json.loads(capsys.readouterr().out)['reason'] == reason
+    assert env.calls == [f'read-{index + 1}' for index in range(read_index + 1)]
+    assert_no_handoff(env)
+    assert all(path.read_bytes() == raw for path, raw in env.audit_bytes.items())
+
+
+@pytest.mark.parametrize('damage,reason', [('drift', 'BARRIER_DRIFT'), ('cas', 'BARRIER_ROTATION')])
+def test_partial_release_main_storage_refusals(partial_release, capsys, monkeypatch, damage, reason):
+    from types import SimpleNamespace
+
+    env = partial_release
+    if damage == 'drift':
+        original = env.collection.find_one
+
+        def drift(query, *args):
+            if len(env.reads) == 2:
+                env.collection.record['scope']['host'] = 'changed-host'
+            return original(query, *args)
+
+        monkeypatch.setattr(env.collection, 'find_one', drift)
+    else:
+        def refuse_exact_cas(query):
+            assert query == env.old
+            env.calls.append('cas-refused')
+            return SimpleNamespace(deleted_count=0)
+
+        monkeypatch.setattr(env.collection, 'delete_one', refuse_exact_cas)
+    assert launch.main(env.argv) == 1
+    assert json.loads(capsys.readouterr().out)['reason'] == reason
+    assert env.calls == (['read-1', 'read-2'] if damage == 'drift' else ['read-1', 'read-2', 'cas-refused'])
+    assert not env.controllers and env.collection.record is not None
+    if damage == 'drift':
+        assert env.activation.read_bytes() == env.old_bytes
+    else:
+        assert env.collection.record == env.old
+        # The original launcher atomically publishes activation before CAS.
+        assert json.loads(env.activation.read_bytes())['authorization_ref'] == 'offline-new-authorization'
     assert all(path.read_bytes() == raw for path, raw in env.audit_bytes.items())

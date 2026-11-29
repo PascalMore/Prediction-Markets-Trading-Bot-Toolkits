@@ -578,6 +578,111 @@ async fn partial_and_late_fill_keep_the_original_ledger_and_reservation_rules() 
     assert_eq!(transport.signs.load(Ordering::SeqCst), 1);
 }
 
+// Recreate the incident's signed cash bound through the original candidate and
+// send path. Only the test venue observation is replaced at the Broker boundary.
+async fn near_full_reservation(residual: u64, final_read: bool) {
+    use crate::bot::arbitrage::phase1::{EvaluationInputs, SettlementProvider};
+    use crate::service::observation::Clock;
+    use crate::service::venue::{Closure, Field, Quantity, QuantityClass};
+
+    let (mut broker, clock) = risk_fixture();
+    let mut core = crate::bot::arbitrage::DecisionCore::phase1(
+        crate::config::BtcArbConfig { order_usd: 1.0, ..Default::default() });
+    let (market, _, warm) = evaluate_live_round_with_core(&clock, true, 1, &mut core);
+    let book = crate::bot::runtime::test_support::book(&[(0.3, 100.0)], &[(0.43, 100.0)]);
+    let warm_candidate = warm.candidate.unwrap();
+    let evaluation = core.evaluate_phase1(&EvaluationInputs {
+        market: &market, book: &book, spot_price: 100.2,
+        spot_source: Some(crate::service::spot::SpotSource::Binance), actual_pair: Some("BTCUSDT".into()),
+        spot_clock: Some(warm_candidate.spot_clock().clone()),
+        book_clock: Some(warm_candidate.book_clock().clone()), now: clock.now().unwrap(),
+        order_usd: 1.0, min_edge: 0.03, min_secs_left: 30.0, entered: false,
+        identity_available_at: market.starts_at, strike_available_at: market.starts_at,
+        settlement_provider: SettlementProvider::Chainlink,
+    });
+    let candidate = evaluation.candidate.unwrap();
+    let (venue, transport, trace) = crate::service::predict_fun::controlled::synthetic_controlled_trader_with_trace(
+        candidate.fee_rate_bps(), "controlled_fill");
+    *trace.hidden_until.lock().unwrap() = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    let identity = venue.identity();
+    let baseline = venue.account_snapshot().await.unwrap();
+    broker.identity = Some(identity.clone());
+    broker.gate = Some(venue.gate.clone());
+    broker.taker = Some(Arc::new(venue));
+    {
+        let mut state = broker.state.lock();
+        state.live.baseline = Some(baseline.clone());
+        let run = state.live.controlled.as_mut().unwrap();
+        run.identity = identity.clone();
+        run.options.gas_policy.payer_address = identity.signer_address;
+        let receipt = super::account_receipt(&state).unwrap();
+        super::record_account_read(&mut state, &baseline, receipt).unwrap();
+    }
+    assert!(broker.emit_phase1_evaluation(&market, &evaluation.diagnostic, Some(&candidate)));
+    let broker = Arc::new(broker);
+    let (id, requested) = place_first_order(&broker, &market, &book, &candidate).await;
+    let record = broker.state.lock().live.attempts[&id].lock().clone();
+    let worst = U256::from(997_600_000_000_000_000u64);
+    assert_eq!(record.r0, worst);
+    assert_eq!(requested, U256::from(2_320_000_000_000_000_000u64));
+    let venue = broker.taker.as_ref().unwrap();
+    let expiry = venue.controlled_order_expiration(&record.identity).unwrap().unwrap();
+    let mut partial = venue.execution_snapshot(record.identity.signed_hash.as_ref().unwrap()).await.unwrap();
+    let gross = requested - U256::from(1);
+    let residual = U256::from(residual);
+    let cost = worst - residual;
+    partial.quantity = Quantity::Known { gross_q_atoms: gross, class: QuantityClass::Partial };
+    partial.accounting_gross_q = Some(gross);
+    partial.gross_q_before = gross;
+    partial.gross_q_after = gross;
+    partial.closure = Closure::Unproven;
+    partial.accounting = crate::service::venue::Accounting {
+        gross_cash: Field::Known(cost), collateral_fee: Field::Known(U256::ZERO),
+        share_fee: Field::Known(U256::ZERO), net_cash: Field::Known(cost),
+        net_inventory: Field::Known(gross), vwap: Field::Known(cost * U256::from(10u64.pow(18)) / gross),
+    };
+    assert!(live::consume_snapshot(&broker, &partial).unwrap().applied);
+    assert!(live::consume_snapshot(&broker, &partial).unwrap().duplicate);
+    {
+        let state = broker.state.lock();
+        let run = state.live.controlled.as_ref().unwrap();
+        assert_eq!(state.live.net_cash[&id], cost);
+        assert_eq!(state.live.net_inventory[&id], gross);
+        assert_eq!(state.live.reservations[&id], residual);
+        assert_ne!(state.live.attempts[&id].lock().phase, AttemptPhase::Closed);
+        assert!(!run.may_add_risk());
+    }
+    clock.advance((expiry * 1000 - clock.now().unwrap().utc.timestamp_millis()) as u64 + 120_000);
+    observe_wait(&broker);
+    assert_eq!(stopped(&broker).unwrap().0, "FACT_INCOMPLETE");
+    assert_eq!(broker.state.lock().live.reservations[&id], residual);
+    if final_read {
+        partial.generation += 1;
+        partial.observed_at = clock.now().unwrap().utc;
+        partial.closure = Closure::Final { final_gross_q: gross, evidence: "fixture-expiry-proof".into() };
+        assert!(live::consume_snapshot(&broker, &partial).unwrap().accounting_complete);
+    }
+    assert!(live::consume_snapshot(&broker, &partial).unwrap().duplicate);
+    assert_eq!(stopped(&broker).unwrap().0, "FACT_INCOMPLETE");
+    let state = broker.state.lock();
+    assert_eq!(state.live.net_cash[&id], cost);
+    assert_eq!(state.live.net_inventory[&id], gross);
+    assert_eq!(state.live.reservations[&id], if final_read { U256::ZERO } else { residual });
+    assert_eq!(state.live.attempts[&id].lock().phase == AttemptPhase::Closed, final_read);
+    assert!(!state.live.controlled.as_ref().unwrap().may_add_risk());
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn one_atom_reservation_releases_only_on_late_final() {
+    near_full_reservation(1, true).await;
+}
+
+#[tokio::test]
+async fn zero_residual_without_final_still_times_out() {
+    near_full_reservation(0, false).await;
+}
+
 mod r17_reviewer_regressions {
     use super::*;
     use crate::service::observation::{

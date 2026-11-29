@@ -4,6 +4,7 @@ No network, signing, processes or persistence. A new proof never repairs the
 old incomplete final and never establishes current account availability.
 """
 import hashlib
+from pathlib import Path
 from typing import Any
 
 import btc5m_live_events as live
@@ -435,6 +436,142 @@ def qualify_settled_data(*, started: dict, ended: dict, relations: Any,
             "gas_proof_sha256": gas_digest,
             "historical_gas": {"original_status": book["gas_status"],
                                "original_paid_atoms": book["gas_paid_atoms"],
+                               "direct_fee_atoms": gas["direct_signer_fee_atoms_derived"]}}
+
+
+R3_SETTLED_RUN = "btc5m-live-69c0493ebcb84f87"
+R3_GAS_PATH = ("2026-11-29-btc5m-r3-restricted-takeover/evidence/"
+               "chain-audit-projection-69c0493.json")
+R3_PAYOUT_PATH = ("2026-11-28-btc5m-inventory-reconciliation/evidence/"
+                  "r22-bsc-payout-projection.json")
+R3_GAS_SHA = "dd9d1b420c5bbc65eed1834a16ff60d23a448b117b7b02b781eccff9fffd019f"
+R3_PAYOUT_SHA = "f0241dbdda08b3959f404ac4860c7b1d191a9771a308e093ecf20f14cc3a1023"
+
+
+def _r3_projection(root: Path, path: str, expected: str) -> dict:
+    raw = live._read_file(root / "data/reports" / path, 64 * 1024)
+    live.require(hashlib.sha256(raw).hexdigest() == expected)
+    return live.strict_json(raw)
+
+
+def qualify_r3(*, started: dict, ended: dict, relations: Any,
+               checkpoint_event: dict | None, initial: dict | None,
+               old_native: dict, old_params: dict, seed: dict, root,
+               sources: dict[str, str]) -> dict:
+    """Qualify only the byte-pinned R3 window, not arbitrary inventory mismatches."""
+    stop, detail = "RECONCILIATION_REQUIRED", "INVENTORY_MISMATCH"
+    candidate = started["candidate_identity"]
+    live.require(started["run_id"] == ended["run_id"] == R3_SETTLED_RUN
+                 and candidate["binary_sha256"] == "4e9d2dd2d6557354c221b070062069344d232366406fdff60436b3529c83b48c"
+                 and hashlib.sha256(live.canonical(candidate["files"])).hexdigest()
+                 == "a62811405fc4ec5245554c0f4a7c734c4ad725c5804248fcc786132c5bd019d0"
+                 and ended["exit_facts"] == {"child_returncode": 0, "child_signal": None,
+                     "forced_cleanup": False, "launcher_exit": 0, "stop_reason": stop}
+                 and ended["incomplete_detail"] == detail)
+    if initial is None or checkpoint_event is None or relations.final is None:
+        raise live.LiveInvalid()
+    final = relations.final
+    book = final["accounting"]
+    live.require(final["payload"] == {"audit_complete": True, "cash_complete": True,
+                 "execution_complete": True, "positions": [], "run_status": "STOPPED",
+                 "stop_detail": detail, "stop_reason": stop, "takeover_required": True, "unresolved": []}
+                 and relations.stop_reason == stop and not relations.latched and not relations.cash_pending
+                 and relations.positions == relations.reconciled_open_hashes == []
+                 and book["status"] == "COMPLETE" and book["reason"] == "NONE"
+                 and book["cost"] == book["reserved"] == book["unrealized"] == "0"
+                 and not book["loss_latched"] and book["pending_claim_value"] is None
+                 and book["gas_status"] == "NOT_MEASURED" and book["gas_paid_atoms"] is None)
+    gas = _r3_projection(root, R3_GAS_PATH, R3_GAS_SHA)
+    payout = _r3_projection(root, R3_PAYOUT_PATH, R3_PAYOUT_SHA)
+    account_id = started["account_identity"]
+    payer = hashlib.sha256(account_id["signer_address"].lower().encode()).hexdigest()
+    live.require(gas["run_id"] == payout["run_id"] == R3_SETTLED_RUN
+                 and gas["chain_id"] == payout["chain_id"] == account_id["chain_id"] == 56
+                 and gas["source_sha256"] == sources and gas["payer_binding_sha256"] == payer
+                 and gas["window_utc"] == {"started": started["started_at"], "final_event": final["event_time"]}
+                 and gas["bounds"]["before"]["height"] == 136147377
+                 and gas["bounds"]["after"]["height"] == 136148807
+                 and gas["scope"] == "DIRECT_BSC_L1_TRANSACTION_FEES_OF_ENROLLED_SIGNER_ONLY"
+                 and gas["original_audit_gas"] == {"status": book["gas_status"], "paid_atoms": book["gas_paid_atoms"]}
+                 and gas["direct_signer_fee_atoms_derived"] == "0"
+                 and payout["inputs"] == {name: sources[name] for name in ("events.jsonl", "started.json")})
+
+    account, budget = old_native["account"], old_params["budget"]
+    history = {key: list(account[key]) for key in ("claimed_win", "settled_zero")}
+    prior_claims = _r20_prior_claims(history)
+    orders = seed["declared_orders"]
+    opening = initial["payload"]
+    live.require(len(orders) == len(set(orders)) == 32 and seed["committed_budget_atoms"] == budget
+                 and old_native["reconciliation"]["declared_orders"] == orders
+                 and account["positions"] == account["open_orders"] == []
+                 and opening["scope"] == "STARTUP" and opening["complete"] is True
+                 and opening["positions"] == opening["open_hashes"] == [] and not opening["foreign_risk"]
+                 and opening["collateral_atoms"] == account["collateral_atoms"] == str(budget + prior_claims)
+                 and initial["accounting"]["cash"] == str(budget))
+
+    economic, owner_keys, window_orders = [], set(), []
+    spend = received = 0
+    for key, owner in relations.attempts.items():
+        if relations._zero_risk_unsent(owner):
+            live.require(owner["hash"] not in orders and key not in relations.claims)
+            continue
+        execution, applied = owner["execution"], owner["applied"]
+        order_hash, venue = owner["hash"], owner["venue"]
+        live.require(owner["submission"] == "ACCEPTED" and owner["remaining"] == 0
+                     and order_hash is not None and order_hash not in orders + window_orders
+                     and venue is not None and execution is not None and relations._execution_closed(execution)
+                     and execution["signed_hash"] == order_hash and execution["venue_order_id"] == venue
+                     and int(execution["gross_q_atoms"]) == applied["gross_q_atoms"]
+                     and all(int(execution["facts"][name]["atoms"]) == applied[name + "_atoms"]
+                             for name in ("gross_cash", "collateral_fee", "share_fee", "net_cash", "net_inventory"))
+                     and key in relations.claims)
+        market, token = owner["identity"]
+        cost, shares = applied["net_cash_atoms"], applied["net_inventory_atoms"]
+        claim = relations.claims[key]
+        settled, paid, _ = claim["value"]
+        live.require(cost > 0 and shares > 0 and settled == shares and paid in (0, shares))
+        record = {"market_id": int(market), "token": token, "oracle_status": "RESOLVED",
+                  "trading_status": "CLOSED", "outcome_status": "WON" if paid else "LOST",
+                  "payout_millionths": 1000000 if paid else 0}
+        if paid:
+            live.require(claim["confirmed"] and not received and payout["market_id"] == market
+                         and payout["position_id"] == token and payout["position_and_payout_atoms"] == str(paid)
+                         and payout["receipt_validation"]["status"] == "SUCCESS")
+            record.update(inventory_atoms=str(shares), claim_atoms=str(paid))
+        history["claimed_win" if paid else "settled_zero"].append(record)
+        owner_keys.add(key)
+        window_orders.append(order_hash)
+        economic.append({"signed_hash": order_hash, "venue_order_id": venue, "market_id": int(market),
+                         "token": token, "final_generation": execution["generation"],
+                         "net_cost_atoms": str(cost), "net_inventory_atoms": str(shares), "claim_atoms": str(paid)})
+        spend += cost
+        received += paid
+
+    next_budget = budget - spend
+    before = next_budget + prior_claims
+    after = before + received
+    anchor = payout["archive_state"]
+    checkpoint = checkpoint_event["payload"]
+    live.require(len(economic) == 2 and set(relations.claims) == owner_keys and received > 0
+                 and next_budget > 0 and 0 < spend < old_params["loss"]
+                 and _r20_prior_claims(history) == prior_claims + received
+                 and anchor["cash_anchor_exclusive_atoms"] == anchor["cash_immediately_before_payout_block_atoms"] == str(before)
+                 and anchor["shares_anchor_atoms"] == anchor["shares_immediately_before_payout_block_atoms"] == str(received)
+                 and anchor["shares_at_payout_block_atoms"] == anchor["shares_at_failed_observation_block_atoms"] == "0"
+                 and anchor["cash_end_atoms"] == checkpoint["collateral_atoms"] == str(after)
+                 and checkpoint["scope"] == "RUNTIME" and checkpoint["complete"] is True
+                 and not checkpoint["foreign_risk"] and checkpoint["positions"] == checkpoint["open_hashes"] == []
+                 and book["cash"] == book["nav"] == book["available"] == str(next_budget + received)
+                 and book["net_pnl"] == book["realized"] == str(received - spend))
+    return {"proof_kind": "R3_SETTLED_INVENTORY_PLUS_FRESH_NATIVE_REQUIRED",
+            "old_run_id": R3_SETTLED_RUN, "old_final_preserved": True, "old_stop_detail": detail,
+            "checkpoint_event_seq": checkpoint_event["event_seq"], "final_event_seq": relations.seq,
+            "prior_budget_atoms": str(budget), "next_budget_atoms": str(next_budget),
+            "gross_spend_atoms": str(spend), "net_loss_atoms": str(spend),
+            "confirmed_window_claim_atoms": str(received), "economic_orders": economic,
+            "window_order_hashes": window_orders, "expected_history": history,
+            "gas_proof_sha256": R3_GAS_SHA, "payout_proof_sha256": R3_PAYOUT_SHA,
+            "historical_gas": {"original_status": book["gas_status"], "original_paid_atoms": book["gas_paid_atoms"],
                                "direct_fee_atoms": gas["direct_signer_fee_atoms_derived"]}}
 
 

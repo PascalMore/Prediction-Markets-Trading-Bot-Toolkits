@@ -216,7 +216,11 @@ pub(super) fn prepare_execution(
                 else if applied.accounting_complete { reason::NONE } else { reason::FACT_INCOMPLETE }.into(),
         }))?];
     let remaining = state.live.reservations.get(&id).copied().unwrap_or(U256::ZERO);
-    if remaining < previous_reservation {
+    // The execution frame already accounts for cash consumed by an open fill.
+    // RELEASE is only for a positive reservation retired by an applied Final.
+    if applied.applied && record.phase == AttemptPhase::Closed && closure == "FINAL"
+        && remaining.is_zero() && !previous_reservation.is_zero()
+    {
         events.push(run.emitter.prepare(snapshot.observed_at,
             Some(snapshot.identity.market_id.to_string()), Some(snapshot.identity.token_id.clone()),
             &accounting, LivePayload::Reservation(ReservationPayload {

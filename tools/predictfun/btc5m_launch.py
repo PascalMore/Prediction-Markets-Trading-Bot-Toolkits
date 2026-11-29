@@ -799,6 +799,7 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
     import btc5m_payout_recovery as payout_recovery
     import btc5m_account_recovery as account_recovery
     run = existing["run_id"]
+    partial_release = run == payout_recovery.PARTIAL_RELEASE_RUN
     if not isinstance(run, str) or re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", run) is None:
         raise Refused("HISTORY_IDENTITY")
     reports = ROOT / "data/reports"
@@ -818,7 +819,7 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
             or any(started.get(key) != existing.get(key) for key in
                    ("risk_window_id", "authorization_ref"))
             or live.candidate_digest(started) != existing["candidate_digest"]
-            or (ended.get("audit_complete") is not True
+            or ((partial_release or ended.get("audit_complete") is not True)
                 and not payout_recovery.known_ended(ended))):
         raise Refused("HISTORY_IDENTITY")
 
@@ -888,7 +889,7 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
                 live.EVENT_PREFIX + line, started["public_config_identity"])
             prefix_canonical &= line == live.canonical(event) + b"\n"
             relations = relations.stage(event)
-            if read_unavailable:
+            if read_unavailable or partial_release:
                 recovery_prefix.append(event)
             if (event["event_kind"] == "reconciliation" and event["payload"]["scope"] == "RUNTIME"
                     and event["payload"]["complete"]):
@@ -927,16 +928,21 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
         source_sha256 = {name: hashlib.sha256(value).hexdigest() for name, value in {
             **metadata, "stop-output.json": stop_raw, "seed": seed_raw, "native": raw}.items()}
         source_sha256["events.jsonl"] = prefix_hash.hexdigest()
-        execution = run == payout_recovery.EXECUTION_RUN
+        execution = run == payout_recovery.EXECUTION_RUN or partial_release
         if execution and live.canonical(checked["data"]) != live.canonical(public):
             raise Refused("HISTORY_REQUIRES_TAKEOVER")
-        qualifier = payout_recovery.qualify_execution if execution else payout_recovery.qualify
         try:
-            recovery = qualifier(started=started, ended=ended, relations=relations, last=event,
+            common = dict(started=started, ended=ended, relations=relations, last=event,
                 record=live.strict_json(stop_raw), old_native=old_native,
-                old_params=checked["params"], seed=seed, initial=first_reconciliation,
-                **({"order_events": order_events, "source_sha256": source_sha256, "root": ROOT}
-                   if execution else {}))
+                old_params=checked["params"], seed=seed, initial=first_reconciliation)
+            if partial_release:
+                recovery = payout_recovery.qualify_partial_release(**common, source_sha256=source_sha256,
+                    root=ROOT, previous=previous, seed_path=seeds[0], prefix=recovery_prefix)
+            elif execution:
+                recovery = payout_recovery.qualify_execution(**common, order_events=order_events,
+                    source_sha256=source_sha256, root=ROOT)
+            else:
+                recovery = payout_recovery.qualify(**common)
         except (live.LiveInvalid, OSError):
             raise Refused("HISTORY_REQUIRES_TAKEOVER") from None
         recovery["source_sha256"] = source_sha256
@@ -959,8 +965,9 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
         kind = _unsent_edge_kind(ended, final, accounting, exit_facts,
                                   order_events, event_kinds) or "REFUSE"
     r20_stop = account_recovery.known_r20_fact_incomplete(ended)
+    r3_settled = run == account_recovery.R3_SETTLED_RUN
     settled_data = run == account_recovery.SETTLED_DATA_RUN
-    if settled_data or (kind == "REFUSE" and (account_recovery.known_ended(ended) or read_unavailable or r20_stop)):
+    if r3_settled or settled_data or (kind == "REFUSE" and (account_recovery.known_ended(ended) or read_unavailable or r20_stop)):
         if seed is None or seed_raw is None or anchor is None or budget != seed_budget or not prefix_canonical:
             raise Refused("HISTORY_REQUIRES_TAKEOVER")
         native_path = seeds[0].parent / "reconciliation.json"
@@ -972,19 +979,23 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
                             now=_parse_time(started["started_at"]), declared_orders=seed["declared_orders"])
         if (checked["reconciliation_sha256"] != hashlib.sha256(raw).hexdigest()
                 or not _reconciled_identity_matches(old_native.get("account_identity"))
-                or ((r20_stop or settled_data) and live.canonical(checked["data"]) != live.canonical(public))):
+                or ((r20_stop or settled_data or r3_settled)
+                    and live.canonical(checked["data"]) != live.canonical(public))):
             raise Refused("HISTORY_REQUIRES_TAKEOVER")
         try:
             common: dict[str, Any] = dict(started=started, ended=ended, relations=relations,
                 checkpoint_event=checkpoint_event, old_native=old_native, old_params=checked["params"],
                 seed=seed, initial=first_reconciliation)
-            if settled_data:
+            if settled_data or r3_settled:
                 sources = {name: hashlib.sha256(payload).hexdigest() for name, payload in metadata.items()}
                 sources.update({"events.jsonl": prefix_hash.hexdigest(),
                     "attempt-reserved.json": hashlib.sha256(seed_raw).hexdigest(),
                     "reconciliation.json": hashlib.sha256(raw).hexdigest()})
-                gas_raw = live._read_file(ROOT / account_recovery.SETTLED_DATA_GAS, 64 * 1024)
-                recovery = account_recovery.qualify_settled_data(**common, gas_raw=gas_raw, sources=sources)
+                if r3_settled:
+                    recovery = account_recovery.qualify_r3(**common, root=ROOT, sources=sources)
+                else:
+                    gas_raw = live._read_file(ROOT / account_recovery.SETTLED_DATA_GAS, 64 * 1024)
+                    recovery = account_recovery.qualify_settled_data(**common, gas_raw=gas_raw, sources=sources)
             else:
                 qualifier = (account_recovery.qualify_read_unavailable if read_unavailable else
                              account_recovery.qualify_r20 if r20_stop else account_recovery.qualify)
@@ -1093,6 +1104,7 @@ def _pre_send_fresh(result: dict, output: Path, orders: list[str], stopped: dict
     """Bind the account facts to this particular complete native sample."""
     import btc5m_live_events as live
     import btc5m_pre_send_exit_recovery as recovery
+    import btc5m_payout_recovery as payout_recovery
 
     if type(result['exit_code']) is not int or result['exit_code'] != 0:
         raise Refused('RECONCILIATION_NOT_COMPLETE')
@@ -1103,7 +1115,9 @@ def _pre_send_fresh(result: dict, output: Path, orders: list[str], stopped: dict
             raise Refused('RECONCILIATION_FACTS')
         recovery.sample(value, earliest=earliest, now=dt.datetime.now(dt.timezone.utc),
                         max_age=MAX_RECONCILIATION_AGE_SECONDS)
-        matches = recovery.fresh_history_matches(stopped['recovery'], value)
+        basis = stopped['recovery']
+        matches = (recovery.fresh_history_matches(basis, value) if stopped['kind'] == 'PRE_SEND_EXIT'
+                   else payout_recovery.fresh_history_matches(basis, value))
         cash, claims = _cash_snapshot(value, orders, require_complete=True)
         if not matches:
             raise Refused('HISTORY_REQUIRES_TAKEOVER')
@@ -1138,6 +1152,9 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
     # its audited cost. Healthy/pending-payout preparation retains its old path.
     # A fresh balance never supplies the anchor for either restricted recovery.
     presend = stopped if stopped is not None and stopped["kind"] == "PRE_SEND_EXIT" else None
+    anchored = presend
+    if stopped is not None and payout_recovery.is_partial_release(stopped.get("recovery")):
+        anchored = stopped
     anchor = None
     if stopped is not None and stopped["kind"] in {"UNFILLED_ORDER", "FILLED_INVENTORY",
             "UNSENT_EDGE", "PAYOUT_AUDIT", "ACCOUNT_READ", "EXECUTION_AUDIT", "PRE_SEND_EXIT"}:
@@ -1153,16 +1170,16 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
     first_config = directory / "account-read-config.json"
     live._create_file(first_config, live.canonical(data) + b"\n")
     first_path = directory / "reconciliation-pass-1.json"
-    first_started = dt.datetime.now(dt.timezone.utc) if presend else None
+    first_started = dt.datetime.now(dt.timezone.utc) if anchored else None
     fresh_digests: list[str] = []
     first = control.local_signer.reconcile_account(
         first_config, args.rpc_url, args.declared_order, first_path, environment=environment)
     first_value = first["projection"]
-    if presend is not None and first_started is not None:
+    if anchored is not None and first_started is not None:
         first_digest, first_value = _pre_send_fresh(first, first_path, args.declared_order,
-                                                    presend, first_started)
+                                                    anchored, first_started)
         fresh_digests.append(first_digest)
-        budget = _atoms_text(presend["budget_atoms"])
+        budget = _atoms_text(anchored["budget_atoms"])
     elif anchor is not None:
         # An anchored first read is a complete reconciliation like the second:
         # a partial read may not open a new window.
@@ -1192,12 +1209,12 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
     config = directory / "public-config.json"
     live._create_file(config, live.canonical(data) + b"\n")
     second_path = directory / "reconciliation-pass-2.json"
-    second_started = dt.datetime.now(dt.timezone.utc) if presend else None
+    second_started = dt.datetime.now(dt.timezone.utc) if anchored else None
     second = control.local_signer.reconcile_account(
         config, args.rpc_url, args.declared_order, second_path, environment=environment)
     value = second["projection"]
-    if presend is not None and second_started is not None:
-        second_digest, value = _pre_send_fresh(second, second_path, args.declared_order, presend,
+    if anchored is not None and second_started is not None:
+        second_digest, value = _pre_send_fresh(second, second_path, args.declared_order, anchored,
             max(second_started, _parse_time(first_value["observation"]["finished_at"])))
         if second_digest in fresh_digests:
             raise Refused("STALE_RECONCILIATION")
