@@ -347,6 +347,7 @@ async fn bare_buy_in_controlled_phase1_live_never_reaches_original_adapter() {
         crate::bot::arbitrage::phase1::StrategyContract::Phase1NetShares, 0.03, 30.0);
     let options = ControlledLiveOptions {
         account_identity: None,
+        #[cfg(target_os = "linux")] checkpoint_startup: None,
         contract: crate::config::controlled_live::LIVE_CONTRACT.into(),
         operations_mode: OperationsMode::Supervised,
         risk_window_id: "feedback-window".into(),
@@ -390,6 +391,7 @@ pub(super) fn risk_fixture() -> (Broker, Arc<crate::service::observation::Fixtur
         ControlledMode::SignedFutureLive, "risk-test".into(), now).unwrap());
     let options = ControlledLiveOptions {
         account_identity: None,
+        #[cfg(target_os = "linux")] checkpoint_startup: None,
         contract: crate::config::controlled_live::LIVE_CONTRACT.into(),
         operations_mode: OperationsMode::Supervised, risk_window_id: "risk-window".into(),
         authorization_ref: "offline-only".into(), deadline_at: now + chrono::Duration::hours(1),

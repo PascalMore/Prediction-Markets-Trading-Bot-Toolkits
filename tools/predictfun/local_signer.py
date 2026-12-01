@@ -453,8 +453,15 @@ def _native_envelope(stderr: bytes | None) -> dict | None:
             "reason": reason if reason in NATIVE_REASONS else "UNCLASSIFIED"}
 
 
+def _validate_pinned_binary(path: Path, expected_sha256: str) -> None:
+    """The fixed role path must name an executable regular file of pinned bytes."""
+    if (path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK)
+            or hashlib.sha256(path.read_bytes()).hexdigest() != expected_sha256):
+        raise ValueError("BINARY_IDENTITY")
+
+
 def reconcile_account(config: Path, rpc_url: str, orders: list[str], output: Path,
-                      *, environment: Mapping[str, str]) -> dict:
+                      *, environment: Mapping[str, str], checkpoint_input: bytes | None = None) -> dict:
     """Run only the pinned read binary; authentication is not order authorization.
 
     No arbitrary executable, extra argv or output outside the attempt's report
@@ -479,12 +486,18 @@ def reconcile_account(config: Path, rpc_url: str, orders: list[str], output: Pat
                 or any(type(value) is not str or re.fullmatch(r"0x[0-9a-fA-F]{64}", value) is None
                        for value in orders)):
             raise ValueError
+        is_checkpoint = public.parent.name.startswith('btc5m-live-1d6a-cp-')
+        if is_checkpoint:
+            pairs = {'account-read-config.json': 'reconciliation-pass-1.json',
+                     'public-config.json': 'reconciliation-pass-2.json'}
+            if (type(checkpoint_input) is not bytes or not 0 < len(checkpoint_input) <= 65536
+                    or pairs.get(public.name) != target.name):
+                raise ValueError
+        elif checkpoint_input is not None:
+            raise ValueError
         data = control.read_public_config(public)
         control.check_fixed_values(data, control.MODE_SIGNED_FUTURE_LIVE)
-        if (RECONCILE_BINARY.is_symlink() or not RECONCILE_BINARY.is_file()
-                or not os.access(RECONCILE_BINARY, os.X_OK)
-                or hashlib.sha256(RECONCILE_BINARY.read_bytes()).hexdigest() != RECONCILE_SHA256):
-            raise ValueError
+        _validate_pinned_binary(RECONCILE_BINARY, RECONCILE_SHA256)
     except (OSError, ValueError, TypeError, control.Refused):
         raise _invalid("RECONCILIATION_INPUT") from None
     command = [str(RECONCILE_BINARY), "--config", str(public), "--rpc-url", rpc_url,
@@ -502,12 +515,21 @@ def reconcile_account(config: Path, rpc_url: str, orders: list[str], output: Pat
             raise _read_failure(None, b"") from None
         try:
             result = subprocess.run(command, cwd=BOT, env=child, shell=False, close_fds=True,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=stderr_file, timeout=300, check=False)
-            if result.returncode not in (0, 4) or target.is_symlink():
+                                    stdin=None if is_checkpoint else subprocess.DEVNULL,
+                                    input=checkpoint_input, stdout=subprocess.DEVNULL, stderr=stderr_file,
+                                    timeout=300, check=False)
+            if result.returncode not in ((0,) if is_checkpoint else (0, 4)) or target.is_symlink():
                 raise ValueError
-            value = json.loads(target.read_text(encoding="utf-8"),
-                               object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+            if is_checkpoint:
+                import btc5m_live_events as live
+                raw = live._read_file(target, 1024 * 1024)
+                value = live.strict_json(raw)
+                if (value.get('schema_version') != 'btc5m-reconciliation-1d6a.v1'
+                        or value.get('input_sha256') != hashlib.sha256(checkpoint_input).hexdigest()):
+                    raise ValueError
+            else:
+                value = json.loads(target.read_text(encoding="utf-8"),
+                                   object_pairs_hook=_unique_object, parse_constant=_reject_constant)
             if value.get("read_only") is not True:
                 raise ValueError
             return {"exit_code": result.returncode, "projection": value}

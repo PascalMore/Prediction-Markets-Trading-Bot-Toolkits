@@ -40,7 +40,8 @@ use anyhow::Error as AnyhowError;
 use chrono::{DateTime, SecondsFormat, TimeZone, Utc};
 use polymarket_toolkits::config::{AppConfig, ControlledMode};
 use polymarket_toolkits::service::predict_fun::account::{
-    parse_rpc_url, run_confirmation_slot, validate_order_hash, RunContext,
+    parse_rpc_url, prebind_checkpoint_1d6a_reader, run_confirmation_slot, validate_order_hash,
+    RunContext,
 };
 use polymarket_toolkits::service::predict_fun::{PredictFunClient, PredictFunTrader};
 use polymarket_toolkits::service::venue::{
@@ -224,6 +225,53 @@ struct Args {
     rpc_url: String,
     output: PathBuf,
     reconciled_orders: Vec<String>,
+}
+
+const CHECKPOINT_PREFIX: &str = "btc5m-live-1d6a-cp-";
+
+fn checkpoint_path_run(path: &Path) -> Option<&str> {
+    path.parent()?.file_name()?.to_str()
+}
+
+fn checkpoint_slot<'a>(config: &'a Path, output: &Path) -> Result<Option<(&'a str, u8)>, Failure> {
+    let run = checkpoint_path_run(config);
+    if ![run, checkpoint_path_run(output)].into_iter().flatten()
+        .any(|id| id.starts_with(CHECKPOINT_PREFIX))
+    {
+        return Ok(None);
+    }
+    let bad = || Failure::input("CHECKPOINT_SLOT_PATH");
+    let run = run.filter(|id| id.starts_with(CHECKPOINT_PREFIX)).ok_or_else(bad)?;
+    let suffix = &run[CHECKPOINT_PREFIX.len()..];
+    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return Err(bad());
+    }
+    let attempt = config.parent().ok_or_else(bad)?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5).ok_or_else(bad)?;
+    let reports = root.join("data/reports");
+    let date_dir = attempt.ancestors().nth(3).ok_or_else(bad)?;
+    let date = date_dir.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix("-btc5m-controlled-paper"))
+        .ok_or_else(bad)?;
+    if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+        .is_none_or(|day| day.format("%Y-%m-%d").to_string() != date)
+        || attempt != reports.join(format!("{date}-btc5m-controlled-paper/evidence/launch-attempts")).join(run)
+        || output.parent() != Some(attempt)
+        || [config, output].into_iter().any(|path| path.components().any(|part| {
+            matches!(part, std::path::Component::ParentDir | std::path::Component::CurDir)
+        }))
+    {
+        return Err(bad());
+    }
+    for (slot, cfg, out) in [
+        (1, "account-read-config.json", "reconciliation-pass-1.json"),
+        (2, "public-config.json", "reconciliation-pass-2.json"),
+    ] {
+        if config == attempt.join(cfg) && output == attempt.join(out) {
+            return Ok(Some((run, slot)));
+        }
+    }
+    Err(bad())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -411,16 +459,8 @@ fn account_mode_text(mode: AccountMode) -> &'static str {
     }
 }
 
-/// Build the public-safe projection of one native account read.
-fn project(
-    identity: &AccountIdentity,
-    snapshot: &AccountSnapshot,
-    reconciled_orders: &[String],
-    before: &BlockIdentity,
-    after: &BlockIdentity,
-    started_at: DateTime<Utc>,
-    finished_at: DateTime<Utc>,
-) -> Value {
+/// Shared business projection; does not assert how the account read was anchored.
+fn project_account(snapshot: &AccountSnapshot, reconciled_orders: &[String]) -> (Value, Value) {
     let mut positions: Vec<(String, String)> = snapshot
         .positions
         .iter()
@@ -430,17 +470,8 @@ fn project(
     let mut open_orders: Vec<String> = snapshot.open_orders.clone();
     open_orders.sort();
     open_orders.dedup();
-    json!({
-        "schema_version": SCHEMA_VERSION,
-        "read_only": true,
-        "venue": "predict_fun",
-        "account_identity": {
-            "chain_id": identity.chain_id,
-            "trading_address": identity.trading_address,
-            "signer_address": identity.signer_address,
-            "account_mode": account_mode_text(identity.mode),
-        },
-        "account": {
+    (
+        json!({
             "collateral_atoms": snapshot.collateral_atoms.map(|atoms| atoms.to_string()),
             "gas_atoms": snapshot.gas_atoms.map(|atoms| atoms.to_string()),
             "positions": positions.iter().map(|(token, shares)| {
@@ -471,12 +502,38 @@ fn project(
                 })
             }).collect::<Vec<_>>(),
             "pagination_complete": snapshot.complete,
-        },
-        "reconciliation": {
+        }),
+        json!({
             "declared_orders": reconciled_orders,
             "positions_match_history": snapshot.positions_explained,
             "complete": snapshot.complete && snapshot.positions_explained,
+        }),
+    )
+}
+
+/// Build the legacy public-safe projection of one native account read.
+fn project(
+    identity: &AccountIdentity,
+    snapshot: &AccountSnapshot,
+    reconciled_orders: &[String],
+    before: &BlockIdentity,
+    after: &BlockIdentity,
+    started_at: DateTime<Utc>,
+    finished_at: DateTime<Utc>,
+) -> Value {
+    let (account, reconciliation) = project_account(snapshot, reconciled_orders);
+    json!({
+        "schema_version": SCHEMA_VERSION,
+        "read_only": true,
+        "venue": "predict_fun",
+        "account_identity": {
+            "chain_id": identity.chain_id,
+            "trading_address": identity.trading_address,
+            "signer_address": identity.signer_address,
+            "account_mode": account_mode_text(identity.mode),
         },
+        "account": account,
+        "reconciliation": reconciliation,
         "observation": {
             "started_at": utc_text(started_at),
             "finished_at": utc_text(finished_at),
@@ -492,15 +549,27 @@ fn write_projection(path: &Path, projection: &Value) -> Result<(), Failure> {
     if path.exists() {
         return Err(Failure::output("OUTPUT_EXISTS"));
     }
+    let text = encode_projection(projection, None)?;
+    write_projection_bytes(path, &text)
+}
+
+fn encode_projection(projection: &Value, limit: Option<usize>) -> Result<Vec<u8>, Failure> {
     let mut text =
         serde_json::to_vec_pretty(projection).map_err(|_| Failure::output("OUTPUT_ENCODE"))?;
     text.push(b'\n');
+    if limit.is_some_and(|max| text.len() > max) {
+        return Err(Failure::output("OUTPUT_LIMIT"));
+    }
+    Ok(text)
+}
+
+fn write_projection_bytes(path: &Path, text: &[u8]) -> Result<(), Failure> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|_| Failure::output("OUTPUT_CREATE"))?;
-    file.write_all(&text)
+    file.write_all(text)
         .and_then(|()| file.sync_all())
         .map_err(|_| Failure::output("OUTPUT_WRITE"))
 }
@@ -565,6 +634,46 @@ fn verify_heads(before: &BlockIdentity, after: &BlockIdentity) -> Result<(), Fai
 }
 
 async fn run(args: Args) -> Result<(String, bool), Failure> {
+    if let Some((run, slot)) = checkpoint_slot(&args.config, &args.output)? {
+        let prebound = prebind_checkpoint_1d6a_reader(
+            &args.config, run, slot, &args.reconciled_orders, std::io::stdin().lock(),
+        )
+        .map_err(|error| Failure::input(&error.to_string()))?;
+        check_rpc_url(&args.rpc_url)?;
+        for hash in &args.reconciled_orders {
+            validate_order_hash(hash).map_err(|error| classify(&error.into(), "reconciled_order"))?;
+        }
+        let rpc_url = parse_rpc_url(&args.rpc_url).map_err(|error| classify(&error.into(), "rpc_input"))?;
+        run_confirmation_slot().install_context(RunContext {
+            confirmation: None,
+            reconciled_orders: args.reconciled_orders.clone(),
+            rpc_url: Some(rpc_url),
+            budget_atoms: Some(prebound.budget()),
+        });
+        let config = prebound.config();
+        let client = PredictFunClient::new(config).map_err(|_| Failure::credentials("CONTEXT_MISSING"))?;
+        let trader = PredictFunTrader::new(client, config)
+            .map_err(|_| Failure::credentials("CONTEXT_MISSING"))?;
+        let verified = prebound.read_slot(&trader).await.map_err(|error| classify(&error, "account_snapshot"))?;
+        let snapshot = verified.snapshot();
+        let (account, reconciliation) = project_account(snapshot, &args.reconciled_orders);
+        let mut projection = json!({
+            "schema_version": "btc5m-reconciliation-1d6a.v1",
+            "read_only": true,
+            "slot": slot,
+            "input_sha256": verified.input_sha256(),
+            "account": account,
+            "reconciliation": reconciliation,
+            "observation": verified.observation(),
+            "binding": verified.binding(),
+            "proof": verified.proof(),
+        });
+        if let Some(previous) = verified.previous() {
+            projection["previous"] = previous.clone();
+        }
+        write_projection_bytes(&args.output, &encode_projection(&projection, Some(1024 * 1024))?)?;
+        return Ok((args.output.display().to_string(), true));
+    }
     check_rpc_url(&args.rpc_url)?;
     for hash in &args.reconciled_orders {
         validate_order_hash(hash).map_err(|error| classify(&error.into(), "reconciled_order"))?;
@@ -683,6 +792,27 @@ mod tests {
     use super::*;
     use alloy_primitives::U256;
     use polymarket_toolkits::models::VenueId;
+
+    #[tokio::test]
+    async fn checkpoint_paths_are_fail_closed_before_legacy_reads() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5).unwrap();
+        let attempt = root.join("data/reports/2026-12-01-btc5m-controlled-paper/evidence/launch-attempts/btc5m-live-1d6a-cp-test");
+        let first = attempt.join("account-read-config.json");
+        let second = attempt.join("public-config.json");
+        let first_output = attempt.join("reconciliation-pass-1.json");
+        let second_output = attempt.join("reconciliation-pass-2.json");
+        assert_eq!(checkpoint_slot(&first, &first_output).unwrap().unwrap().1, 1);
+        assert_eq!(checkpoint_slot(&second, &second_output).unwrap().unwrap().1, 2);
+        for (config, output) in [(&first, &second_output), (&second, &first_output)] {
+            assert_eq!(checkpoint_slot(config, output).unwrap_err().reason, "CHECKPOINT_SLOT_PATH");
+        }
+        assert_eq!(checkpoint_slot(Path::new("legacy/config.json"), &first_output).unwrap_err().reason, "CHECKPOINT_SLOT_PATH");
+        assert_eq!(checkpoint_slot(&first, Path::new("legacy/result.json")).unwrap_err().reason, "CHECKPOINT_SLOT_PATH");
+        let error = run(Args { config: first, output: first_output,
+            rpc_url: "intentionally invalid".to_string(), reconciled_orders: Vec::new() }).await.unwrap_err();
+        assert_eq!(error.reason, "CHECKPOINT_APPROVAL_UNAVAILABLE");
+        assert!(checkpoint_slot(Path::new("legacy/config.json"), Path::new("legacy/result.json")).unwrap().is_none());
+    }
 
     fn identity() -> AccountIdentity {
         AccountIdentity {
@@ -1031,6 +1161,19 @@ mod tests {
         assert!(second.is_err());
         assert_eq!(second.unwrap_err().reason, "OUTPUT_EXISTS");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn projection_limit_includes_final_newline_and_never_truncates() {
+        const SLOT_LIMIT: usize = 1024 * 1024;
+        // A JSON string adds two quotes, and the projection adds one LF.
+        let projection = json!("a".repeat(SLOT_LIMIT - 3));
+        let exact = encode_projection(&projection, Some(SLOT_LIMIT)).unwrap();
+        assert_eq!(exact.len(), SLOT_LIMIT);
+        assert_eq!(exact.last(), Some(&b'\n'));
+        assert_eq!(serde_json::from_slice::<Value>(&exact).unwrap(), projection);
+        assert_eq!(encode_projection(&projection, Some(SLOT_LIMIT - 1)).unwrap_err().reason,
+            "OUTPUT_LIMIT");
     }
 
     /// Static read-only proof: this source may reuse the native snapshot but

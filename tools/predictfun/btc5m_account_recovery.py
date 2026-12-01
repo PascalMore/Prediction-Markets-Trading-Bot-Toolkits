@@ -3,11 +3,315 @@
 No network, signing, processes or persistence. A new proof never repairs the
 old incomplete final and never establishes current account availability.
 """
+import datetime as dt
 import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
 import btc5m_live_events as live
+
+_1D6A_PLANES = frozenset({"signer", "venue", "chain", "guard"})
+_1D6A_WRITER_KEYS = "plane writer_id capability"
+_1D6A_WINDOW_KEYS = "run_id risk_window_id authorization_ref account_identity"
+_1D6A_ASCII_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_1D6A_LOSS_ATOMS = 20 * 10**18
+
+
+def _check_1d6a_risk_bounds(manifest: dict) -> None:
+    """Reject malformed or exhausted carried risk before any slot can run."""
+    upper_bound = manifest.get("U_old_atoms")
+    limit = manifest.get("L_old_atoms")
+    live.require(type(upper_bound) is int and type(limit) is int
+                 and 0 < upper_bound < limit == _1D6A_LOSS_ATOMS,
+                 "CHECKPOINT_OLD_RISK")
+
+
+def _1d6a_object(value: Any) -> dict[str, Any]:
+    if type(value) is not dict:
+        raise live.LiveInvalid()
+    return value
+
+
+def _1d6a_id(value: Any) -> str:
+    live.require(type(value) is str and _1D6A_ASCII_ID.fullmatch(value) is not None)
+    return value
+
+
+def _1d6a_time(value: Any) -> dt.datetime:
+    live.require(type(value) is str and value.isascii() and value.endswith("Z"))
+    return live.timestamp(value)
+
+
+def _1d6a_writer(record: dict) -> tuple[str, str, str]:
+    plane, writer, capability = (_1d6a_id(record[key]) for key in _1D6A_WRITER_KEYS.split())
+    live.require(plane in _1D6A_PLANES and ((writer == "none") == (capability == "none")))
+    return plane, writer, capability
+
+
+def _1d6a_window(record: dict, binding: dict) -> None:
+    for key in ("run_id", "risk_window_id", "authorization_ref"):
+        live.require(_1d6a_id(record[key]) == binding[key])
+    identity = record["account_identity"]
+    live.exact(identity, live.ACCOUNT_ID_KEYS)
+    live.require(type(identity["chain_id"]) is int and identity["chain_id"] == 56
+                 and identity == binding["account_identity"])
+    for key in identity.keys() - {"chain_id"}:
+        _1d6a_id(identity[key])
+
+
+def _check_1d6a_exclusive_control(evidence: Any, *, binding: dict, expected_digest: str,
+                                 control_plane_id: str, operator_id: str, now: dt.datetime,
+                                 required_from: dt.datetime, required_until: dt.datetime) -> None:
+    """Check the projection bound by an independently verified deployment approval.
+
+    The caller must supply authority and coverage from that approval, not the manifest,
+    and decode the manifest with the strict duplicate-rejecting reader. This consistency
+    check does not establish the origin or completeness of an unapproved inventory.
+    """
+    live.exact(evidence, _1D6A_WINDOW_KEYS + " schema control_plane_id effective_at_utc "
+               "valid_until_utc inventory receipts")
+    _1d6a_window(evidence, binding)
+    live.require(evidence["schema"] == "btc5m-1d6a-exclusive-control.v1"
+                 and _1d6a_id(evidence["control_plane_id"]) == control_plane_id)
+    effective = _1d6a_time(evidence["effective_at_utc"])
+    expires = _1d6a_time(evidence["valid_until_utc"])
+    live.require(effective <= required_from <= now < expires and now < required_until <= expires)
+    inventory, receipts = evidence["inventory"], evidence["receipts"]
+    live.require(type(inventory) is list and type(receipts) is list)
+    expected = set()
+    for item in inventory:
+        entry = _1d6a_object(item)
+        live.exact(entry, _1D6A_WRITER_KEYS)
+        key = _1d6a_writer(entry)
+        live.require(key[1] != "none" and key not in expected)
+        expected.add(key)
+    expected.update((plane, "none", "none") for plane in _1D6A_PLANES - {k[0] for k in expected})
+
+    seen, receipt_ids = set(), set()
+    for item in receipts:
+        common = (_1D6A_WRITER_KEYS + " " + _1D6A_WINDOW_KEYS
+                  + " source_id receipt_id kind state effective_at_utc")
+        receipt = _1d6a_object(item)
+        kind = receipt.get("kind")
+        if kind == "exclusive_grant":
+            live.exact(receipt, common + " controller_id")
+        elif kind in ("revocation", "disablement"):
+            live.exact(receipt, common + " cutoff_at_utc terminated_at_utc in_flight_count")
+        elif kind == "empty_inventory":
+            live.exact(receipt, common)
+        else:
+            raise live.LiveInvalid()
+        key = _1d6a_writer(receipt)
+        _1d6a_window(receipt, binding)
+        receipt_id = _1d6a_id(receipt["receipt_id"])
+        applied = _1d6a_time(receipt["effective_at_utc"])
+        live.require(_1d6a_id(receipt["source_id"]) == control_plane_id
+                     and receipt_id not in receipt_ids and applied <= effective
+                     and key in expected and key not in seen)
+        if kind == "empty_inventory":
+            live.require(key[1] == "none" and receipt["state"] == "empty")
+        elif kind == "exclusive_grant":
+            live.require(key[1] != "none" and receipt["state"] == "exclusive"
+                         and _1d6a_id(receipt["controller_id"]) == operator_id)
+        else:
+            state = "revoked" if kind == "revocation" else "disabled"
+            live.require(key[1] != "none" and receipt["state"] == state
+                         and type(receipt["in_flight_count"]) is int
+                         and receipt["in_flight_count"] == 0
+                         and _1d6a_time(receipt["cutoff_at_utc"]) <= applied
+                         and _1d6a_time(receipt["cutoff_at_utc"])
+                         <= _1d6a_time(receipt["terminated_at_utc"]) <= effective)
+        seen.add(key)
+        receipt_ids.add(receipt_id)
+    live.require(seen == expected and hashlib.sha256(live.canonical(evidence)).hexdigest()
+                 == expected_digest)
+
+
+def _decode_1d6a_manifest(raw: bytes, approval: dict, *, binding: dict, now: dt.datetime,
+                          required_from: dt.datetime, required_until: dt.datetime) -> dict:
+    """Bind raw manifest bytes and projection to the already authenticated approval.
+
+    This is not the approval reader or full checkpoint qualification; callers must
+    also validate the anchor, reconciliation history, deployment and native pins.
+    """
+    length = approval.get("checkpoint_manifest_bytes")
+    live.require(type(length) is int and 0 < length == len(raw) <= 1024 * 1024
+                 and hashlib.sha256(raw).hexdigest() == approval.get("checkpoint_manifest_sha256"))
+    manifest = _1d6a_object(live.strict_json(raw))
+    for key in _1D6A_WINDOW_KEYS.split():
+        live.require(key in approval and key in manifest and manifest[key] == approval[key])
+    _1d6a_window(approval, binding)
+    _1d6a_window(manifest, binding)
+    _check_1d6a_exclusive_control(
+        manifest.get("exclusive_control"), binding=binding,
+        expected_digest=_1d6a_id(approval.get("exclusive_control_sha256")),
+        control_plane_id=_1d6a_id(approval.get("control_plane_id")),
+        operator_id=_1d6a_id(approval.get("operator_id")), now=now,
+        required_from=required_from, required_until=required_until)
+    _check_1d6a_risk_bounds(manifest)
+    return manifest
+
+
+_1D6A_OLD_RUN = "btc5m-live-1d6a37813fbe4b7e"
+_1D6A_RUN_PREFIX = "btc5m-live-1d6a-cp-"
+_1D6A_AUTH_PREFIX = "1d6a-cp-"
+_1D6A_BUDGET_ATOMS = 66872000000000000002
+_1D6A_USDT = "0x55d398326f99059ff775485246999027b3197955"
+_1D6A_PREFIX = {
+    "number": 136428933,
+    "hash": "0xb55407bab449c32f3acc5ac9b26a20718e2169cf75d4a3510066169d90267487",
+    "cash_atoms": 87644512986227323800,
+    "anchor_atoms": 92309112986227323800,
+    "bridge_sha256": "1e95ec6f9720f7c9f50c7a2e4575564b9da08d4a382fcaa5ac8e86379fdd43ce",
+    "prefix_sha256": "d8c4162cbe9b53588a934806a990402d949cb2d8442898ba6feea7db767c5668",
+}
+
+
+def _check_1d6a_declared_views(manifest: dict) -> None:
+    checkpoint = manifest["C"]
+    orders = manifest["declared_orders"]
+    order_rank = {order: index for index, order in enumerate(orders)}
+    expiries = manifest["signed_expiries"]
+    live.require(type(expiries) is list and 0 < len(expiries) == len(orders))
+    for order, row in zip(orders, expiries):
+        live.exact(row, "order_hash maker signer market_id token_id side exchange expiration "
+                        "original_signed_order_sha256")
+        live.require(row["order_hash"] == order
+                     and all(type(row[key]) is str and re.fullmatch(r"0x[0-9a-f]{40}", row[key])
+                             is not None for key in ("maker", "signer", "exchange"))
+                     and type(row["market_id"]) is int and 0 < row["market_id"] < 2**64
+                     and type(row["token_id"]) is str
+                     and re.fullmatch(r"0|[1-9][0-9]{0,77}", row["token_id"]) is not None
+                     and int(row["token_id"]) < 2**256
+                     and type(row["side"]) is int and row["side"] in (0, 1)
+                     and type(row["expiration"]) is int and 0 < row["expiration"] < 2**63
+                     and type(row["original_signed_order_sha256"]) is str
+                     and live.DIGEST.fullmatch(row["original_signed_order_sha256"]) is not None)
+    keys = manifest["state_keys"]
+    receipts = manifest["declared_receipts"]
+    live.require(type(keys) is list and type(receipts) is list)
+    state_rows = set()
+    for key in keys:
+        live.exact(key, "kind order_hash market_id token_id is_neg_risk is_yield_bearing")
+        kind, order, market, token, neg, yld = (key[field] for field in (
+            "kind", "order_hash", "market_id", "token_id", "is_neg_risk", "is_yield_bearing"))
+        live.require(kind in ("registry", "inventory", "order_status", "valid_nonce")
+                     and type(order) is str and order in order_rank
+                     and type(market) is int and 0 < market < 2**64
+                     and type(token) is str and re.fullmatch(r"0|[1-9][0-9]{0,77}", token)
+                     is not None and int(token) < 2**256
+                     and type(neg) is bool and type(yld) is bool)
+        row = (kind, order, market, token, neg, yld)
+        live.require(row not in state_rows)
+        state_rows.add(row)
+
+    previous = (-1, -1)
+    block_hashes, last_logs, txs = {}, {}, set()
+    identity = "transactionHash transactionIndex blockNumber blockHash"
+    for row in receipts:
+        live.exact(row, "tx_hash block_number block_hash tx_index order_hashes source_evidence_sha256 receipt")
+        tx, number, block, index = (row[name] for name in ("tx_hash", "block_number", "block_hash", "tx_index"))
+        live.require(type(tx) is str and re.fullmatch(r"0x[0-9a-f]{64}", tx) is not None
+                     and tx not in txs and type(number) is int and 0 <= number <= checkpoint["number"]
+                     and type(block) is str and re.fullmatch(r"0x[0-9a-f]{64}", block) is not None
+                     and (number < checkpoint["number"] or block == checkpoint["hash"])
+                     and type(index) is int and 0 <= index < 2**64 and previous < (number, index)
+                     and block_hashes.setdefault(number, block) == block
+                     and row["source_evidence_sha256"] == manifest["coverage"]["evidence_sha256"])
+        orders = row["order_hashes"]
+        live.require(type(orders) is list and bool(orders)
+                     and all(type(order) is str and order in order_rank for order in orders))
+        ranks = [order_rank[order] for order in orders]
+        live.require(all(left < right for left, right in zip(ranks, ranks[1:])))
+        receipt = row["receipt"]
+        live.exact(receipt, identity + " status logs")
+        fields = dict(zip(identity.split(), (tx, hex(index), hex(number), block)))
+        live.require(receipt["status"] == "0x1" and type(receipt["logs"]) is list
+                     and all(receipt[key] == value for key, value in fields.items()))
+        for log in receipt["logs"]:
+            live.exact(log, identity + " removed logIndex address topics data")
+            log_index = log["logIndex"]
+            address, topics, data = log["address"], log["topics"], log["data"]
+            live.require(log["removed"] is False
+                         and all(log[key] == value for key, value in fields.items())
+                         and type(log_index) is str and re.fullmatch(r"0x(?:0|[1-9a-f][0-9a-f]{0,15})", log_index)
+                         is not None and int(log_index, 16) > last_logs.get(number, -1)
+                         and type(address) is str and re.fullmatch(r"0x[0-9a-f]{40}", address) is not None
+                         and type(topics) is list and len(topics) <= 4
+                         and all(type(topic) is str and re.fullmatch(r"0x[0-9a-f]{64}", topic)
+                                 is not None for topic in topics)
+                         and type(data) is str and re.fullmatch(r"0x(?:[0-9a-f]{2})*", data) is not None)
+            last_logs[number] = int(log_index, 16)
+        previous = (number, index)
+        txs.add(tx)
+
+
+def _qualify_1d6a(approval_raw: bytes, manifest_raw: bytes, *, binding: dict,
+                  expected: dict, now: dt.datetime, required_until: dt.datetime) -> dict:
+    """Validate protected approval and its independently checked checkpoint projection."""
+    approval = _1d6a_object(live.strict_json(approval_raw))
+    binding_keys = ("old_run_id old_guard_sha256 old_activation_sha256 deployment_id "
+                    "candidate_sha256 public_config_sha256 reconcile_sha256 controller_sha256 "
+                    "budget_atoms usdt_address")
+    live.exact(approval, _1D6A_WINDOW_KEYS + " " + binding_keys +
+               " schema effective_at_utc valid_until_utc control_plane_id operator_id "
+               "independent_reviewer_id exclusive_control_sha256 checkpoint_manifest_bytes "
+               "checkpoint_manifest_sha256")
+    live.require(approval["schema"] == "btc5m-1d6a-checkpoint-approval.v1"
+                 and _1d6a_time(approval["effective_at_utc"]) <= now < required_until
+                 <= _1d6a_time(approval["valid_until_utc"]))
+    for key in binding_keys.split():
+        live.require(approval[key] == expected[key])
+    independent = _1d6a_id(approval["independent_reviewer_id"])
+    live.require(independent != _1d6a_id(approval["operator_id"]))
+    manifest = _decode_1d6a_manifest(manifest_raw, approval, binding=binding, now=now,
+                                    required_from=now, required_until=required_until)
+    live.exact(manifest, _1D6A_WINDOW_KEYS + " " + binding_keys +
+               " schema exclusive_control P C cash_C U_old_atoms L_old_atoms "
+               " independent_review declared_orders coverage state_keys declared_receipts signed_expiries"
+               " slot_public_config_sha256")
+    live.require(manifest["schema"] == "btc5m-1d6a-checkpoint.v1")
+    slot_digest = manifest["slot_public_config_sha256"]
+    live.require(type(slot_digest) is str and live.DIGEST.fullmatch(slot_digest) is not None,
+                 "CHECKPOINT_SLOT_CONFIG")
+    for key in binding_keys.split():
+        live.require(manifest[key] == expected[key])
+    review = manifest["independent_review"]
+    live.exact(review, "reviewer_id evidence_sha256 valid_until_utc")
+    live.require(review["reviewer_id"] == independent
+                 and live.DIGEST.fullmatch(_1d6a_id(review["evidence_sha256"])) is not None
+                 and required_until <= _1d6a_time(review["valid_until_utc"]))
+    live.require(manifest["P"] == _1D6A_PREFIX)
+    checkpoint = manifest["C"]
+    live.exact(checkpoint, "chain number hash timestamp")
+    live.require(type(checkpoint["chain"]) is int and checkpoint["chain"] == 56
+                 and type(checkpoint["number"]) is int
+                 and _1D6A_PREFIX["number"] <= checkpoint["number"] < 2**64
+                 and re.fullmatch(r"0x[0-9a-f]{64}", _1d6a_id(checkpoint["hash"])) is not None)
+    age = now - _1d6a_time(checkpoint["timestamp"])
+    live.require(dt.timedelta() <= age < dt.timedelta(seconds=60), "CHECKPOINT_STALE")
+    orders = manifest["declared_orders"]
+    live.require(type(orders) is list and len(orders) <= 256
+                 and all(type(order) is str and re.fullmatch(r"0x[0-9a-f]{64}", order)
+                         for order in orders) and len(set(orders)) == len(orders))
+    coverage = manifest["coverage"]
+    live.exact(coverage, "ordered_legs_sha256 evidence_bytes evidence_sha256 "
+                         "debit_atoms credit_atoms cash_fee_atoms")
+    for key in ("ordered_legs_sha256", "evidence_sha256"):
+        live.require(live.DIGEST.fullmatch(_1d6a_id(coverage[key])) is not None)
+    for key in ("evidence_bytes", "debit_atoms", "credit_atoms", "cash_fee_atoms"):
+        live.require(type(coverage[key]) is int and 0 <= coverage[key] < 2**128)
+    debit, credit, fees = (coverage[key] for key in ("debit_atoms", "credit_atoms", "cash_fee_atoms"))
+    cash = manifest["cash_C"]
+    live.require(coverage["evidence_bytes"] > 0 and type(cash) is int
+                 and _1D6A_BUDGET_ATOMS <= cash < 2**128
+                 and cash == _1D6A_PREFIX["cash_atoms"] + credit - debit - fees
+                 and 6938200000000000000 + debit + fees <= manifest["U_old_atoms"],
+                 "CHECKPOINT_CASH_BASIS")
+    _check_1d6a_declared_views(manifest)
+    return manifest
+
 
 LEGACY_BINARY_SHA256 = "1d693ed2d00795f9c958eb22d43410b0c4d1f1ad46fe88ce61efc8d49107b792"
 LEGACY_FILES_SHA256 = "6de472f32a0076c26ba1888844b5c91c2468f0aa092144d769bc9d5e0e820238"

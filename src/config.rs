@@ -1063,10 +1063,14 @@ impl AppConfig {
 
     /// Load only public JSON and the selected mode's allowlisted environment.
     pub fn load_controlled(config_path: &Path, mode: ControlledMode) -> Result<Self> {
-        let raw =
-            std::fs::read_to_string(config_path).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
+        let raw = std::fs::read(config_path).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
+        Self::load_controlled_bytes(&raw, mode)
+    }
+
+    pub(crate) fn load_controlled_bytes(bytes: &[u8], mode: ControlledMode) -> Result<Self> {
+        let raw = std::str::from_utf8(bytes).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
         let value: StrictJson =
-            serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
+            serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
         value.check_controlled(mode)?;
         let mut cfg: AppConfig =
             serde_json::from_value(value.0).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;

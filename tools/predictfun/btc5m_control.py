@@ -597,7 +597,15 @@ class Evidence:
         self.files.append(path)
 
 
-def public_identity(environment: dict[str, str], paper72: bool = False, *, live: bool = False) -> dict[str, Any]:
+_CHECKPOINT_1D6A_LIVE_PATHS = (
+    "src/service/predict_fun/account/checkpoint_1d6a.rs",
+    "src/service/predict_fun/account/checkpoint_1d6a/handoff.rs",
+    "src/service/clob.rs",
+)
+
+
+def public_identity(environment: dict[str, str], paper72: bool = False, *, live: bool = False,
+                    checkpoint_1d6a: bool = False) -> dict[str, Any]:
     """Resolve fixed Git identities and actual public candidate bytes."""
     paths = ("src/config.rs", "src/main.rs", "src/bot/runtime.rs", "src/bot/runtime/paper.rs",
              "src/bot/arbitrage.rs", "src/bot/arbitrage/replay/driver.rs", "src/service/venue.rs",
@@ -626,10 +634,15 @@ def public_identity(environment: dict[str, str], paper72: bool = False, *, live:
                 raise ValueError("HEAD")
             identity[f"{label}_head"] = head
         binary = LIVE_BINARY if live else (PAPER72_BINARY if paper72 else BOT / "target/debug/polymarket-toolkits")
-        identity["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
-        if live:
-            if identity["binary_sha256"] != LIVE_BINARY_SHA256 or not os.access(binary, os.X_OK):
+        if live and checkpoint_1d6a:
+            local_signer._validate_pinned_binary(binary, LIVE_BINARY_SHA256)
+            identity["binary_sha256"] = LIVE_BINARY_SHA256
+            paths += _CHECKPOINT_1D6A_LIVE_PATHS
+        else:
+            identity["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
+            if live and (identity["binary_sha256"] != LIVE_BINARY_SHA256 or not os.access(binary, os.X_OK)):
                 raise ValueError("BINARY_IDENTITY")
+        if live:
             paths = tuple(sorted(set(paths) | set(LIVE_PATHS)))
         identity["files"] = {name: hashlib.sha256((BOT / name).read_bytes()).hexdigest()
                              for name in paths}
@@ -2001,18 +2014,71 @@ def finish_live_evidence(store: Any, facts: dict[str, Any], final: dict[str, Any
     store.finish(ended)
 
 
+def _check_checkpoint_handoff(raw: bytes | None, context: dict, activation: dict,
+                              data: dict, root: Path, orders: list[str]) -> None:
+    from btc5m_launch import Refused as LaunchRefused
+    from btc5m_launch import _checkpoint_handoff, _checkpoint_takeover_ref, _read_1d6a_approval
+    import btc5m_live_events as live
+
+    refusal = 'CHECKPOINT_HANDOFF_BINDING'
+    if not raw or len(raw) > 65536:
+        raise Refused('CONTROLLED_MODE', 'context', 'CHECKPOINT_HANDOFF_REQUIRED')
+    try:
+        live.require(activation['takeover_ref'] == _checkpoint_takeover_ref(raw))
+        record = live.strict_json(raw)
+        binding = record['binding']
+        digest = lambda value: hashlib.sha256(value).hexdigest()
+        approval_raw = _read_1d6a_approval()
+        approval = live.strict_json(approval_raw)
+        manifest_raw = live._read_file(BOT.parents[4] /
+            'data/reports/2026-11-29-btc5m-takeover-evidence-sample/evidence/public-bsc-1d6a-checkpoint-current.json',
+            1024 * 1024)
+        manifest = live.strict_json(manifest_raw)
+        live.require(approval['schema'] == 'btc5m-1d6a-checkpoint-approval.v1'
+            and live.timestamp(approval['effective_at_utc']) <= datetime.datetime.now(datetime.timezone.utc)
+            < live.timestamp(context['deadline_at']) <= live.timestamp(approval['valid_until_utc'])
+            and approval['controller_sha256'] == LIVE_BINARY_SHA256
+            and approval['reconcile_sha256'] == local_signer.RECONCILE_SHA256
+            and approval['candidate_sha256'] == context['candidate_digest']
+            and binding['approval_sha256'] == digest(approval_raw)
+            and binding['checkpoint_manifest_sha256'] == approval['checkpoint_manifest_sha256'] == digest(manifest_raw)
+            and approval['checkpoint_manifest_bytes'] == len(manifest_raw)
+            and binding['deployment_id'] == approval['deployment_id'] == activation['storage_binding']['deployment_id']
+            and binding['slot_public_config_sha256'] == digest(live.canonical(data) + b'\n')
+            and binding['declared_orders'] == orders)
+        for key in ('run_id', 'risk_window_id', 'authorization_ref', 'account_identity'):
+            live.require(binding[key] == context[key] == approval[key] == manifest[key])
+        for key in ('C', 'declared_orders', 'deployment_id', 'slot_public_config_sha256'):
+            live.require(binding[key] == manifest[key])
+        for key in ('budget_atoms', 'cash_C', 'U_old_atoms', 'L_old_atoms'):
+            live.require(binding[key] == str(manifest[key]))
+        attempt = root / 'launch-attempts' / context['run_id']
+        receipts = []
+        for slot, config in ((1, 'account-read-config.json'), (2, 'public-config.json')):
+            live.require(live._read_file(attempt / config, 1024 * 1024) == live.canonical(data) + b'\n')
+            original = live._read_file(attempt / f'reconciliation-pass-{slot}.json', 1024 * 1024)
+            body = live.strict_json(original)
+            live.require(body['slot'] == slot and body['schema_version'] == 'btc5m-reconciliation-1d6a.v1'
+                         and body['read_only'] is True and body['binding'] == binding)
+            receipts.extend((body, digest(original)))
+        live.require(_checkpoint_handoff(binding, *receipts) == raw)
+    except LaunchRefused as error:
+        raise Refused('CONTROLLED_MODE', 'context', error.reason) from None
+    except (OSError, ValueError, KeyError, TypeError):
+        raise Refused('CONTROLLED_MODE', 'context', refusal) from None
+
+
 def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[str, str],
              started_at: datetime.datetime, started_boot: float,
-             evidence_root: Path | None, popen: Any) -> dict[str, Any]:
+             evidence_root: Path | None, popen: Any, *, checkpoint_handoff: bytes | None = None,
+             account_lock: Any = None) -> dict[str, Any]:
     """Thin explicit 07-007 lifecycle; the original supervisor owns the sole child."""
     import btc5m_live_events as live
     import btc5m_live_guard as guard
-    store = None
-    lock = None
-    process = None
+    from btc5m_launch import checkpoint_lock_fd
+    store = lock = process = lock_fd = final = None
     facts = {"launcher_exit": 1, "child_returncode": None, "child_signal": None,
              "forced_cleanup": False, "stop_reason": "PROCESS_FAILED"}
-    final = None
     try:
         deadline = live.timestamp(args.deadline_at)
         frozen = parameters(data)
@@ -2043,10 +2109,16 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
             except live.LiveInvalid:
                 raise Refused("CONTROLLED_MODE", "args", "BAD_ARGUMENTS") from None
         local_signer._check_environment(environment)
-        identity = public_identity(environment, live=True)
+        activation_raw = live._read_file(guard.ACTIVATION_PATH, MAX_LINE_BYTES)
+        activation = live.strict_json(activation_raw)
+        target = (args.run_id.startswith('btc5m-live-1d6a-cp-')
+                  or args.authorization_ref.startswith('1d6a-cp-')
+                  or activation['takeover_ref'].startswith('1d6a-cp-')
+                  or checkpoint_handoff is not None)
+        identity = (public_identity(environment, live=True, checkpoint_1d6a=True) if target
+                    else public_identity(environment, live=True))
         if os.path.lexists(BOT / "tools/predictfun/.keyring-no-credentials"):
             raise Refused("CONTROLLED_MODE", "paths", "CREDENTIAL_PATH_PRESENT")
-        activation = live.strict_json(live._read_file(guard.ACTIVATION_PATH, MAX_LINE_BYTES))
         started_text = started_at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
         deadline_text = args.deadline_at
         limits = data["strategies"]["limits"]
@@ -2080,10 +2152,21 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
         directory = root / args.run_id
         if directory.exists() or directory.is_symlink():
             raise Refused("DUPLICATE_RUN", "evidence", "DUPLICATE_RUN")
-        lock = guard.AccountLock(started["account_identity"], args.mode).acquire()
+        if target:
+            _check_checkpoint_handoff(checkpoint_handoff, context, activation, data, root, args.predict_reconciled_order or [])
+            lock_fd = checkpoint_lock_fd(account_lock, started['account_identity'])
+        lock = account_lock if target else guard.AccountLock(started['account_identity'], args.mode).acquire()
         guard.arm_live_guard(lock, context)
         root.mkdir(parents=True, exist_ok=True)
         store = live.LiveEventStore(directory, started, data, context)
+        if target:
+            assert checkpoint_handoff is not None  # Checked before arming.
+            companion = directory / 'checkpoint-1d6a-handoff.json'
+            live._create_file(companion, checkpoint_handoff)
+            live.require(live._read_file(companion, 65536) == checkpoint_handoff
+                and live._read_file(directory / 'live-context.json', 65536) == live.canonical(context) + b'\n'
+                and live._read_file(guard.ACTIVATION_PATH, MAX_LINE_BYTES) == activation_raw)
+            local_signer._validate_pinned_binary(LIVE_BINARY, LIVE_BINARY_SHA256)
         # All actual trading-secret reads follow the persistent barrier and durable metadata.
         child_env = local_signer.build_child_env(local_signer._read_owned(), environment)
         command = child_arguments(LIVE_BINARY, directory / "public-config.json", args.run_id,
@@ -2106,9 +2189,13 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
                (datetime.datetime.now(datetime.timezone.utc) - started_at).total_seconds()) >= seconds:
             facts["stop_reason"] = "DEADLINE"
         else:
+            fds = () if lock_fd is None else (lock_fd,)
+            if lock_fd is not None:
+                live.require(checkpoint_lock_fd(account_lock, started['account_identity']) == lock_fd)
+                child_env['YQUANT_BTC5M_CHECKPOINT_LOCK_FD'] = str(lock_fd)
             process = popen(command, cwd=BOT, env=child_env, shell=False, close_fds=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            pass_fds=())
+                            pass_fds=fds)
             facts, final = supervise(process, store, started_at, started_boot, run_seconds=seconds)
     except Refused:
         raise
@@ -2132,13 +2219,14 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
         except (OSError, ValueError):
             facts["launcher_exit"] = 1
         finally:
-            if lock is not None and (process is None or process.poll() is not None):
+            if lock is not None and lock is not account_lock and (process is None or process.poll() is not None):
                 lock.close()
     return facts
 
 
 def run(argv: list[str] | None = None, *, environment: dict[str, str] | None = None,
-        evidence_root: Path | None = None, popen: Any = subprocess.Popen) -> dict[str, Any]:
+        evidence_root: Path | None = None, popen: Any = subprocess.Popen,
+        checkpoint_handoff: bytes | None = None, account_lock: Any = None) -> dict[str, Any]:
     """Validate, freeze and supervise one fixed child; never automatically restart."""
     started_at = datetime.datetime.now(datetime.timezone.utc)
     started_boot = boottime()
@@ -2182,6 +2270,9 @@ def run(argv: list[str] | None = None, *, environment: dict[str, str] | None = N
     data = read_public_config(Path(args.config))
     check_fixed_values(data, args.mode)
     if new_live:
+        if checkpoint_handoff is not None or account_lock is not None:
+            return run_live(args, data, environment, started_at, started_boot, evidence_root, popen,
+                            checkpoint_handoff=checkpoint_handoff, account_lock=account_lock)
         return run_live(args, data, environment, started_at, started_boot, evidence_root, popen)
     if unsigned:
         api_key = check_environment(environment)

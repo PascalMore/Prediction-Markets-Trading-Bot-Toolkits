@@ -20,6 +20,417 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod checkpoint_1d6a;
+
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CheckpointAccount {
+    venue: String,
+    chain_id: u64,
+    account_mode: String,
+    trading_address: String,
+    signer_address: String,
+}
+
+#[derive(Debug, serde::Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CheckpointAnchor {
+    chain: u64,
+    number: u64,
+    hash: String,
+    timestamp: String,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointBinding {
+    run_id: String,
+    risk_window_id: String,
+    authorization_ref: String,
+    account_identity: CheckpointAccount,
+    deployment_id: String,
+    budget_atoms: String,
+    approval_sha256: String,
+    checkpoint_manifest_sha256: String,
+    slot_public_config_sha256: String,
+    #[serde(rename = "C")]
+    anchor: CheckpointAnchor,
+    #[serde(rename = "cash_C")]
+    cash: String,
+    #[serde(rename = "U_old_atoms")]
+    old_risk: String,
+    #[serde(rename = "L_old_atoms")]
+    old_limit: String,
+    declared_orders: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct CheckpointApprovalBinding {
+    run_id: String,
+    risk_window_id: String,
+    authorization_ref: String,
+    account_identity: CheckpointAccount,
+    deployment_id: String,
+    budget_atoms: u128,
+}
+
+#[derive(serde::Deserialize)]
+struct CheckpointManifestBinding {
+    run_id: String,
+    risk_window_id: String,
+    authorization_ref: String,
+    account_identity: CheckpointAccount,
+    deployment_id: String,
+    budget_atoms: u128,
+    slot_public_config_sha256: String,
+    #[serde(rename = "C")]
+    anchor: CheckpointAnchor,
+    #[serde(rename = "cash_C")]
+    cash: u128,
+    #[serde(rename = "U_old_atoms")]
+    old_risk: u128,
+    #[serde(rename = "L_old_atoms")]
+    old_limit: u128,
+    declared_orders: Vec<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct PreviousCheckpointSlot {
+    receipt_sha256: String,
+    finalized: CheckpointFinalized,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointFinalized {
+    number: u64,
+    hash: String,
+    timestamp: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointSlotInput {
+    schema_version: String,
+    binding: CheckpointBinding,
+    slot: u8,
+    // Missing is allowed here only so slot 1 can omit the field. Explicit null
+    // still goes through the required object decoder and fails.
+    #[serde(default, deserialize_with = "present_previous_checkpoint")]
+    previous: Option<PreviousCheckpointSlot>,
+}
+
+fn present_previous_checkpoint<'de, D: serde::Deserializer<'de>>(
+    decoder: D,
+) -> Result<Option<PreviousCheckpointSlot>, D::Error> {
+    serde::Deserialize::deserialize(decoder).map(Some)
+}
+
+struct DecodedCheckpointInput {
+    input: CheckpointSlotInput,
+    binding_wire: Value,
+    sha256: [u8; 32],
+}
+
+fn decode_checkpoint_input(
+    input: impl std::io::Read,
+    run: &str,
+    slot: u8,
+    orders: &[String],
+) -> anyhow::Result<DecodedCheckpointInput> {
+    use anyhow::{anyhow, ensure};
+    use std::io::Read;
+    const LIMIT: usize = 64 * 1024;
+    let mut raw = Vec::new();
+    input.take((LIMIT + 1) as u64).read_to_end(&mut raw)
+        .map_err(|_| anyhow!("CHECKPOINT_STDIN"))?;
+    ensure!(raw.len() <= LIMIT, "CHECKPOINT_STDIN_LIMIT");
+    // Serde's derived structs can also accept positional arrays. Require the
+    // JSON object shape separately, then decode the original bytes so repeated
+    // keys are still rejected by the typed decoder.
+    let shape: Value = serde_json::from_slice(&raw).map_err(|_| anyhow!("CHECKPOINT_STDIN"))?;
+    let binding_shape = &shape["binding"];
+    ensure!(shape.is_object() && binding_shape.is_object()
+        && binding_shape["account_identity"].is_object() && binding_shape["C"].is_object(),
+        "CHECKPOINT_STDIN");
+    if let Some(previous) = shape.get("previous") {
+        ensure!(previous.is_object() && previous["finalized"].is_object(), "CHECKPOINT_STDIN");
+    }
+    let input: CheckpointSlotInput = serde_json::from_slice(&raw)
+        .map_err(|_| anyhow!("CHECKPOINT_STDIN"))?;
+    ensure!(input.schema_version == "btc5m-checkpoint-slot-input-1d6a.v1"
+        && input.slot == slot && input.binding.run_id == run
+        && input.binding.declared_orders == orders, "CHECKPOINT_STDIN_BINDING");
+    fn lower_hex(value: &str, width: usize) -> bool {
+        value.len() == width && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+    match (slot, &input.previous) {
+        (1, None) => (),
+        (2, Some(previous)) => {
+            let block = &previous.finalized;
+            ensure!(lower_hex(&previous.receipt_sha256, 64)
+                && block.hash.strip_prefix("0x").is_some_and(|hex| lower_hex(hex, 64))
+                && block.number >= input.binding.anchor.number && block.timestamp > 0,
+                "CHECKPOINT_PREVIOUS_BINDING");
+        }
+        _ => return Err(anyhow!("CHECKPOINT_PREVIOUS_BINDING")),
+    }
+    Ok(DecodedCheckpointInput { input, binding_wire: binding_shape.clone(), sha256: crate::service::clob::sha256(&raw) })
+}
+
+fn verify_checkpoint_input_binding(
+    binding: &CheckpointBinding,
+    approval: &[u8],
+    manifest: &[u8],
+) -> anyhow::Result<()> {
+    use anyhow::{anyhow, ensure};
+    use crate::service::clob::sha256;
+    let approved: CheckpointApprovalBinding = serde_json::from_slice(approval)
+        .map_err(|_| anyhow!("CHECKPOINT_APPROVAL_BINDING"))?;
+    let declared: CheckpointManifestBinding = serde_json::from_slice(manifest)
+        .map_err(|_| anyhow!("CHECKPOINT_MANIFEST_BINDING"))?;
+    ensure!(binding.run_id == approved.run_id && binding.run_id == declared.run_id
+        && binding.risk_window_id == approved.risk_window_id && binding.risk_window_id == declared.risk_window_id
+        && binding.authorization_ref == approved.authorization_ref && binding.authorization_ref == declared.authorization_ref
+        && binding.account_identity == approved.account_identity && binding.account_identity == declared.account_identity
+        && binding.deployment_id == approved.deployment_id && binding.deployment_id == declared.deployment_id
+        && approved.budget_atoms == 66872000000000000002 && approved.budget_atoms == declared.budget_atoms
+        && binding.budget_atoms == approved.budget_atoms.to_string()
+        && binding.approval_sha256 == hex::encode(sha256(approval))
+        && binding.checkpoint_manifest_sha256 == hex::encode(sha256(manifest))
+        && binding.slot_public_config_sha256 == declared.slot_public_config_sha256
+        && binding.anchor == declared.anchor
+        && binding.cash == declared.cash.to_string()
+        && binding.old_risk == declared.old_risk.to_string()
+        && binding.old_limit == declared.old_limit.to_string()
+        && declared.old_limit == 20_000_000_000_000_000_000 && (1..declared.old_limit).contains(&declared.old_risk)
+        && binding.declared_orders == declared.declared_orders, "CHECKPOINT_STDIN_BINDING");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use checkpoint_1d6a::handoff::StartupHandoff;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn read_checkpoint_1d6a_handoff(
+    context_path: &std::path::Path,
+    context: &crate::config::controlled_live::LiveContext,
+    activation: &crate::config::controlled_live::LiveActivation,
+) -> anyhow::Result<StartupHandoff> {
+    use anyhow::{anyhow, ensure};
+    use chrono::Utc;
+    use checkpoint_1d6a::handoff::{check_pair, read_companion, COMPANION};
+    #[derive(serde::Deserialize)]
+    struct Approval {
+        schema: String,
+        candidate_sha256: String,
+        effective_at_utc: chrono::DateTime<Utc>,
+        valid_until_utc: chrono::DateTime<Utc>,
+    }
+    let companion = read_companion(&context_path.with_file_name(COMPANION), &activation.takeover_ref)?;
+    let binding: CheckpointBinding = serde_json::from_value(companion["binding"].clone())?;
+    let parent = context_path.parent().and_then(std::path::Path::parent)
+        .ok_or_else(|| anyhow!("CHECKPOINT_PATH"))?;
+    let attempt = parent.join("launch-attempts").join(&context.run_id);
+    let first_config = attempt.join("account-read-config.json");
+    let files = checkpoint_1d6a::prebind_slot_config(&first_config)?;
+    let verify_config = |config: &std::path::Path| -> anyhow::Result<Vec<u8>> {
+        let bytes = checkpoint_1d6a::read_slot_input(config, 1024 * 1024, false)?;
+        checkpoint_1d6a::verify_slot_config(&files.approval, &files.manifest, &bytes,
+            Some(&binding.slot_public_config_sha256))?;
+        Ok(bytes)
+    };
+    verify_config(&attempt.join("public-config.json"))?;
+    let published_config = verify_config(&context_path.with_file_name("public-config.json"))?;
+    verify_checkpoint_input_binding(&binding, &files.approval, &files.manifest)?;
+    let approval: Approval = serde_json::from_slice(&files.approval)?;
+    let account: crate::config::controlled_live::ActivationAccountIdentity =
+        serde_json::from_value(companion["binding"]["account_identity"].clone())?;
+    let now = Utc::now();
+    ensure!(context.run_id.starts_with("btc5m-live-1d6a-cp-")
+        && context.authorization_ref.starts_with("1d6a-cp-")
+        && binding.run_id == context.run_id && binding.risk_window_id == context.risk_window_id
+        && binding.authorization_ref == context.authorization_ref && account == context.account_identity
+        && binding.deployment_id == activation.storage_binding.deployment_id
+        && approval.schema == "btc5m-1d6a-checkpoint-approval.v1"
+        && approval.candidate_sha256 == context.candidate_digest
+        && approval.effective_at_utc <= now && now < context.deadline_at
+        && context.deadline_at <= approval.valid_until_utc, "CHECKPOINT_HANDOFF_BINDING");
+    let anchor = binding.anchor.verify(now)?;
+    let (receipt, finalized) = check_pair(&first_config, &companion, anchor)?;
+    StartupHandoff::new(binding, &files.manifest, published_config, anchor, finalized, receipt)
+}
+
+impl CheckpointAnchor {
+    fn verify(&self, now: chrono::DateTime<chrono::Utc>) -> anyhow::Result<checkpoint_1d6a::Block> {
+        use anyhow::{anyhow, ensure};
+        let reject = || anyhow!("CHECKPOINT_ANCHOR_BINDING");
+        let hash: B256 = self.hash.parse().map_err(|_| reject())?;
+        let time = chrono::DateTime::parse_from_rfc3339(&self.timestamp).map_err(|_| reject())?;
+        let age = now.signed_duration_since(time);
+        ensure!(self.chain == 56 && self.number >= 136_428_933
+            && self.hash == format!("{hash:#x}") && self.timestamp.ends_with('Z')
+            && time.timestamp_subsec_nanos() == 0, "CHECKPOINT_ANCHOR_BINDING");
+        ensure!(age >= chrono::TimeDelta::zero() && age < chrono::TimeDelta::seconds(60),
+            "CHECKPOINT_ANCHOR_AGE");
+        Ok(checkpoint_1d6a::Block { number: self.number, hash, timestamp: time.timestamp().try_into()? })
+    }
+}
+
+/// Local byte binding, not a verified slot or permission to perform a read.
+#[doc(hidden)]
+pub struct Prebound1d6aReader {
+    files: checkpoint_1d6a::SlotFiles,
+    envelope: DecodedCheckpointInput,
+    anchor: checkpoint_1d6a::Block,
+    money: crate::config::RunParameters,
+    config: crate::config::AppConfig,
+    previous: Option<(checkpoint_1d6a::Block, chrono::DateTime<chrono::Utc>)>,
+}
+
+#[cfg(target_os = "linux")]
+fn previous_slot_receipt(config: &std::path::Path, binding: &Value,
+    expected: &PreviousCheckpointSlot, anchor: checkpoint_1d6a::Block)
+    -> anyhow::Result<(checkpoint_1d6a::Block, chrono::DateTime<chrono::Utc>)> {
+    checkpoint_1d6a::handoff::read_receipt(config, &expected.receipt_sha256, binding,
+        &serde_json::to_value(&expected.finalized)?, anchor, None)
+        .map(|(_, block, finished)| (block, finished))
+        .map_err(|_| anyhow::anyhow!("CHECKPOINT_PREVIOUS_BINDING"))
+}
+
+/// Prebind the normal reader's private slot input before client construction.
+#[doc(hidden)]
+pub fn prebind_checkpoint_1d6a_reader(
+    config_path: &std::path::Path,
+    run: &str,
+    slot: u8,
+    orders: &[String],
+    stdin: impl std::io::Read,
+) -> anyhow::Result<Prebound1d6aReader> {
+    let files = checkpoint_1d6a::prebind_slot_config(config_path)?;
+    let envelope = decode_checkpoint_input(stdin, run, slot, orders)?;
+    verify_checkpoint_input_binding(&envelope.input.binding, &files.approval, &files.manifest)?;
+    let config = files.config.parse()?;
+    let anchor = envelope.input.binding.anchor.verify(chrono::Utc::now())?;
+    let money = files.config.money()?;
+    anyhow::ensure!(money.budget.to_string() == envelope.input.binding.budget_atoms,
+        "CHECKPOINT_SLOT_BUDGET");
+    #[cfg(target_os = "linux")]
+    let previous = envelope.input.previous.as_ref()
+        .map(|prior| previous_slot_receipt(config_path, &envelope.binding_wire, prior, anchor)).transpose()?;
+    #[cfg(not(target_os = "linux"))]
+    let previous = None;
+    Ok(Prebound1d6aReader { files, envelope, anchor, money, config, previous })
+}
+
+#[doc(hidden)]
+impl Prebound1d6aReader {
+    pub fn config(&self) -> &crate::config::AppConfig { &self.config }
+
+    pub fn budget(&self) -> U256 { self.money.budget }
+
+    pub async fn read_slot(self, trader: &PredictFunTrader) -> anyhow::Result<Verified1d6aSlot> {
+        use anyhow::{anyhow, ensure};
+        use checkpoint_1d6a::{DeclaredReceipts, SignedExpiries, StatePlan, Transport};
+        let input = self.envelope.input;
+        let previous_wire = input.previous.as_ref().map(serde_json::to_value).transpose()?;
+        ensure!(self.previous.is_some() == (input.slot == 2), "CHECKPOINT_PREVIOUS_BINDING");
+        let binding = input.binding;
+        let id = trader.identity();
+        let approved = &binding.account_identity;
+        ensure!(approved.venue == "PREDICT_FUN" && id.mode == AccountMode::PredictAccount
+            && approved.account_mode == "predict-account" && id.chain_id == 56
+            && approved.chain_id == id.chain_id
+            && approved.trading_address.eq_ignore_ascii_case(&id.trading_address)
+            && approved.signer_address.eq_ignore_ascii_case(&id.signer_address), "CHECKPOINT_ACCOUNT_BINDING");
+        let approval: Value = serde_json::from_slice(&self.files.approval)?;
+        let mut manifest: Value = serde_json::from_slice(&self.files.manifest)?;
+        let time = |key: &str| -> anyhow::Result<chrono::DateTime<chrono::FixedOffset>> {
+            Ok(chrono::DateTime::parse_from_rfc3339(approval[key].as_str()
+                .ok_or_else(|| anyhow!("CHECKPOINT_APPROVAL_TIME"))?)?)
+        };
+        let expires = time("valid_until_utc")?;
+        let now = chrono::Utc::now();
+        ensure!(approval["schema"] == "btc5m-1d6a-checkpoint-approval.v1"
+            && manifest["schema"] == "btc5m-1d6a-checkpoint.v1"
+            && binding.authorization_ref.starts_with("1d6a-cp-")
+            && time("effective_at_utc")? <= now && now < expires, "CHECKPOINT_APPROVAL_TIME");
+        let source = manifest["coverage"]["evidence_sha256"].as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+            .ok_or_else(|| anyhow!("CHECKPOINT_DECLARED_RECEIPT_BINDING"))?.to_owned();
+        let orders = &binding.declared_orders;
+        let declared = DeclaredReceipts::parse(manifest["declared_receipts"].take(), orders, &source, self.anchor)?;
+        let plan = StatePlan::parse(trader, manifest["state_keys"].take(), orders)?;
+        let expiries = SignedExpiries::parse(manifest["signed_expiries"].take(), orders, trader)?;
+        let cash = U256::from_str_radix(&binding.cash, 10)?;
+        let owner = trader.trading_address();
+        let anchor = self.anchor;
+        let started = chrono::Utc::now();
+        ensure!(self.previous.is_none_or(|(_, finished)| finished <= started), "CHECKPOINT_SLOT_TIME");
+        let previous_block = self.previous.map(|(block, _)| block);
+        let chain = async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+            let result = async {
+                Transport::new(deadline)?.freeze_slot_chain(anchor, previous_block, plan, declared, expiries, owner, cash).await
+            }.await;
+            result.map(Arc::new).map_err(|error| read_error(&error.to_string()))
+        };
+        #[derive(serde::Deserialize)]
+        struct Coverage { coverage: Spend }
+        #[derive(serde::Deserialize)]
+        struct Spend { debit_atoms: u128, cash_fee_atoms: u128 }
+        let spend = serde_json::from_slice::<Coverage>(&self.files.manifest)
+            .map_err(|_| anyhow!("CHECKPOINT_OLD_RISK"))?.coverage;
+        let old_spend = U256::from(6_938_200_000_000_000_000u128)
+            + U256::from(spend.debit_atoms) + U256::from(spend.cash_fee_atoms);
+        let old_risk = U256::from_str_radix(&binding.old_risk, 10)?;
+        ensure!(old_spend <= old_risk, "CHECKPOINT_OLD_RISK");
+        let (snapshot, view, proof) = runtime_claims::CHECKPOINT_SETTLEMENTS
+            .scope(Default::default(), async {
+                let (snapshot, view) = checkpoint_1d6a::observe_frozen(trader, chain).await?;
+                let cash_f = snapshot.collateral_atoms.ok_or_else(|| anyhow!("CHECKPOINT_SLOT_ACCOUNT"))?;
+                let proof = runtime_claims::CHECKPOINT_SETTLEMENTS
+                    .with(|settlements| settlements.borrow().proof(&view, owner, cash_f, old_spend, old_risk))?;
+                Ok::<_, anyhow::Error>((snapshot, view, proof))
+            }).await?;
+        let finished = chrono::Utc::now();
+        ensure!(started <= finished && finished < expires
+            && u64::try_from(finished.timestamp()).is_ok_and(|now| view.finalized.timestamp <= now),
+            "CHECKPOINT_SLOT_TIME");
+        ensure!(snapshot.identity == id && snapshot.complete && snapshot.positions_explained
+            && snapshot.positions.is_empty() && snapshot.open_orders.is_empty()
+            && snapshot.collateral_atoms.is_some_and(|cash_f| cash_f >= self.money.budget),
+            "CHECKPOINT_SLOT_ACCOUNT");
+        Ok(Verified1d6aSlot { snapshot, observation: json!({
+            "started_at": started.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "finished_at": finished.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "finalized": {"number": view.finalized.number, "hash": view.finalized.hash, "timestamp": view.finalized.timestamp},
+        }), binding: self.envelope.binding_wire, input_sha256: hex::encode(self.envelope.sha256),
+            proof, previous: previous_wire })
+    }
+}
+
+/// Proof and account facts from the same successful native observation.
+#[doc(hidden)]
+pub struct Verified1d6aSlot {
+    snapshot: AccountSnapshot,
+    observation: Value,
+    binding: Value,
+    input_sha256: String,
+    proof: Value,
+    previous: Option<Value>,
+}
+
+impl Verified1d6aSlot {
+    pub fn snapshot(&self) -> &AccountSnapshot { &self.snapshot }
+    pub fn observation(&self) -> &Value { &self.observation }
+    pub fn binding(&self) -> &Value { &self.binding }
+    pub fn input_sha256(&self) -> &str { &self.input_sha256 }
+    pub fn proof(&self) -> &Value { &self.proof }
+    pub fn previous(&self) -> Option<&Value> { self.previous.as_ref() }
+}
+
 pub mod controlled;
 pub(crate) mod runtime_claims;
 #[cfg(test)]
@@ -162,11 +573,19 @@ pub(super) struct ChainRead<'a> {
     pub block: String,
     pub timestamp: U256,
     hash: B256,
+    checkpoint: Option<Arc<checkpoint_1d6a::FrozenRead>>,
+}
+
+fn chain_rpc_request(http: &reqwest::Client, url: impl reqwest::IntoUrl, payload: &Value) -> reqwest::RequestBuilder {
+    http.post(url).json(payload)
 }
 
 impl PredictFunTrader {
     /// No REST authentication headers or raw errors cross this RPC boundary.
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, VenueError> {
+        if checkpoint_1d6a::FROZEN_READ.try_with(|_| ()).is_ok() {
+            return Err(read_error("CHECKPOINT_UNPLANNED_RPC"));
+        }
         if !matches!(
             method,
             "eth_chainId"
@@ -191,11 +610,11 @@ impl PredictFunTrader {
             return transport.rpc(method, &params);
         }
         crate::bot::runtime::timing::net_call();
-        let response = self
-            .client
-            .http
-            .post(url.0)
-            .json(&json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
+        let response = chain_rpc_request(
+            &self.client.http,
+            url.0,
+            &json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}),
+        )
             .send()
             .await
             .map_err(|_| read_error("RPC_TRANSPORT"))?;
@@ -207,6 +626,14 @@ impl PredictFunTrader {
     }
 
     pub(super) async fn chain_read(&self) -> Result<ChainRead<'_>, VenueError> {
+        if let Some(checkpoint) = checkpoint_1d6a::read_frozen().await? {
+            let block = checkpoint.finalized;
+            return Ok(ChainRead {
+                trader: self, block: format!("{:#x}", block.number),
+                timestamp: U256::from(block.timestamp), hash: block.hash,
+                checkpoint: Some(checkpoint),
+            });
+        }
         // The chain id and the pinned block are independent reads: issue them
         // together, then validate in the same order, so the proof keeps its
         // fail-closed reasons without paying two round trips for one snapshot.
@@ -229,14 +656,19 @@ impl PredictFunTrader {
         Ok(ChainRead {
             trader: self,
             block: format!("{number:#x}"),
-            timestamp, hash,
+            timestamp, hash, checkpoint: None,
         })
     }
 }
 
 impl ChainRead<'_> {
     async fn call<C: SolCall>(&self, to: Address, call: C) -> Result<C::Return, VenueError> {
-        let result = self.trader.rpc("eth_call", json!([{"to":to, "data":format!("0x{}", hex::encode(call.abi_encode()))}, self.block])).await?;
+        let input = call.abi_encode();
+        let result = if let Some(read) = &self.checkpoint {
+            read.calls.get(&(to, input)).cloned().ok_or_else(|| read_error("CHECKPOINT_STATE_MISSING"))?
+        } else {
+            self.trader.rpc("eth_call", json!([{"to":to, "data":format!("0x{}", hex::encode(input))}, self.block])).await?
+        };
         let raw = result
             .as_str()
             .and_then(|s| s.strip_prefix("0x"))
@@ -274,7 +706,14 @@ impl ChainRead<'_> {
             validator,
             self.call(usdt, TokenRead::decimalsCall {}),
             self.call(usdt, TokenRead::balanceOfCall { owner }),
-            self.trader.rpc("eth_getBalance", json!([signer, self.block]))
+            async {
+                if let Some(read) = &self.checkpoint {
+                    if signer != read.gas.0 { return Err(mismatch("SIGNER_MISMATCH")); }
+                    Ok(read.gas.1.clone())
+                } else {
+                    self.trader.rpc("eth_getBalance", json!([signer, self.block])).await
+                }
+            }
         );
         let (initialized, observed) = validator?;
         if identity.mode == AccountMode::PredictAccount {
@@ -301,6 +740,10 @@ pub(super) use startup_history::ProvenHistoryOrder;
 impl PredictFunTrader {
     /// Complete account read; any failed prerequisite blocks subsequent orders.
     pub(super) async fn read_account_snapshot(&self) -> anyhow::Result<AccountSnapshot> {
+        #[cfg(target_os = "linux")]
+        if let Ok(handoff) = checkpoint_1d6a::handoff::STARTUP_HANDOFF.try_with(Arc::clone) {
+            return handoff.observe(self).await;
+        }
         Ok(self.read_runtime_account_observation(None).await?.snapshot)
     }
 
@@ -554,10 +997,20 @@ impl ChainRead<'_> {
                 return Ok("SIGNED_EXPIRY");
             }
             let hash: B256 = hash.parse().map_err(|_| mismatch("HASH_MISMATCH"))?;
+            let token = if self.checkpoint.is_some() {
+                U256::from_str_radix(&bound.handle.lock().identity.token_id, 10)
+                    .map_err(|_| mismatch("TOKEN_MISMATCH"))?
+            } else { U256::ZERO };
             let exchange = self.trader.client.deployment
                 .exchange(bound.market.is_neg_risk, bound.market.is_yield_bearing);
+            if let Some(read) = &self.checkpoint {
+                read.require(checkpoint_1d6a::StateKind::OrderStatus, Some(hash), &bound.market, token)?;
+            }
             if self.call(exchange, ExchangeRead::getOrderStatusCall { hash }).await?.isFilledOrCancelled {
                 return Ok("CHAIN_CLOSED");
+            }
+            if let Some(read) = &self.checkpoint {
+                read.require(checkpoint_1d6a::StateKind::ValidNonce, Some(hash), &bound.market, token)?;
             }
             if !self.call(exchange, ExchangeRead::isValidNonceCall {
                 maker: self.trader.trading_address(), nonce: U256::ZERO,
@@ -600,6 +1053,9 @@ impl ChainRead<'_> {
             .map_err(|_| mismatch("HASH_MISMATCH"))?;
         let token =
             U256::from_str_radix(&identity.token_id, 10).map_err(|_| mismatch("TOKEN_MISMATCH"))?;
+        if let Some(read) = &self.checkpoint {
+            read.require(checkpoint_1d6a::StateKind::Registry, Some(hash), &bound.market, token)?;
+        }
         self.token_identity(&bound.market, token).await?;
         let owner = self.trader.trading_address();
         let exchange = self
@@ -622,10 +1078,27 @@ impl ChainRead<'_> {
         }
         for tx in txs {
             validate_order_hash(tx).map_err(|_| read_error("SETTLEMENT_TX_INVALID"))?;
-            let receipt = self
-                .trader
-                .rpc("eth_getTransactionReceipt", json!([tx]))
-                .await?;
+            let mut tail_tx = None;
+            let frozen = if let Some(read) = &self.checkpoint {
+                let tx_hash = tx.parse().map_err(|_| read_error("SETTLEMENT_TX_INVALID"))?;
+                match (read.declared.get(hash, tx_hash), read.tail.receipts.get(&tx_hash)) {
+                    (Some(prefix), None) => Some(prefix),
+                    (None, Some((receipt, block))) => {
+                        tail_tx = Some(tx_hash);
+                        Some((receipt, block))
+                    }
+                    _ => return Err(read_error("CHECKPOINT_RECEIPT_MISSING")),
+                }
+            } else {
+                None
+            };
+            let live_receipt;
+            let receipt = if let Some((receipt, _)) = frozen {
+                receipt
+            } else {
+                live_receipt = self.trader.rpc("eth_getTransactionReceipt", json!([tx])).await?;
+                &live_receipt
+            };
             if receipt["transactionHash"].as_str() != Some(tx)
                 || rpc_quantity(&receipt["status"])? != U256::from(1)
             {
@@ -635,13 +1108,13 @@ impl ChainRead<'_> {
             if number > rpc_quantity(&json!(self.block))? {
                 return Ok(false);
             }
-            let block = self
-                .trader
-                .rpc(
-                    "eth_getBlockByNumber",
-                    json!([format!("{number:#x}"), false]),
-                )
-                .await?;
+            let live_block;
+            let block = if let Some((_, block)) = frozen {
+                block
+            } else {
+                live_block = self.trader.rpc("eth_getBlockByNumber", json!([format!("{number:#x}"), false])).await?;
+                &live_block
+            };
             if block["hash"] != receipt["blockHash"]
                 || block["number"] != receipt["blockNumber"]
                 || !block["hash"].is_string()
@@ -804,7 +1277,10 @@ impl ChainRead<'_> {
             {
                 return Ok(false);
             }
-            runtime_claims::observe_fill_receipt(&receipt, identity, [owner, exchange, usdt, ctf], token, &expected);
+            if let Some(tx) = tail_tx {
+                runtime_claims::record_checkpoint_settlement(tx, receipt, identity, [owner, exchange, usdt, ctf], token, &expected)?;
+            }
+            runtime_claims::observe_fill_receipt(receipt, identity, [owner, exchange, usdt, ctf], token, &expected);
         }
         Ok(true)
     }
@@ -829,6 +1305,9 @@ impl ChainRead<'_> {
             self.trader.identity().chain_id, market.is_neg_risk, market.is_yield_bearing,
         );
         let id = U256::from_str_radix(token, 10).map_err(|_| mismatch("TOKEN_MISMATCH"))?;
+        if let Some(read) = &self.checkpoint {
+            read.require(checkpoint_1d6a::StateKind::Inventory, None, market, id)?;
+        }
         Ok(self.call(ctf, CtfRead::balanceOfCall {
             owner: self.trader.trading_address(), id,
         }).await?._0)

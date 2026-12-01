@@ -80,6 +80,8 @@ pub struct ControlledLiveOptions {
     /// the historical values; a parameterized launch carries its own.
     pub params: super::RunParameters,
     pub gas_policy: GasPolicy,
+    #[cfg(target_os = "linux")]
+    pub(crate) checkpoint_startup: Option<std::sync::Arc<crate::service::predict_fun::account::StartupHandoff>>,
 }
 
 /// Whether a short public identifier is well formed.
@@ -154,6 +156,8 @@ impl ControlledLiveOptions {
         }
         Ok(Some(Self {
             account_identity: None,
+            #[cfg(target_os = "linux")]
+            checkpoint_startup: None,
             contract: contract.to_string(),
             operations_mode,
             risk_window_id: risk_window_id.to_string(),
@@ -499,10 +503,58 @@ pub fn read_live_context(run: &mut ControlledRun, path: &std::path::Path) -> Res
         .join("tools/predictfun/btc5m-live-activation.json");
     let activation = LiveActivation::parse(&read_public_file(&activation_path)?)?;
     let context = LiveContext::parse(&read_public_file(path)?, run, &activation)?;
+    let checkpoint_startup = if run.run_id.starts_with("btc5m-live-1d6a-cp-")
+        || context.authorization_ref.starts_with("1d6a-cp-")
+        || activation.takeover_ref.starts_with("1d6a-cp-")
+    {
+        #[cfg(target_os = "linux")]
+        { Some(std::sync::Arc::new(crate::service::predict_fun::account::read_checkpoint_1d6a_handoff(path, &context, &activation)?)) }
+        #[cfg(not(target_os = "linux"))]
+        bail!("CHECKPOINT_F2_SEED_REQUIRED");
+    } else { None };
     let options = run.live.as_mut().expect("the explicit live domain");
     options.gas_policy = activation.gas_policy()?;
     options.account_identity = Some(context.account_identity);
+    #[cfg(target_os = "linux")]
+    { options.checkpoint_startup = checkpoint_startup; }
+    #[cfg(not(target_os = "linux"))]
+    let _: Option<()> = checkpoint_startup;
     Ok(())
+}
+
+/// Parse the controller's fixed published config after the usual live-context
+/// validation. The config binding alone does not authorize startup.
+#[doc(hidden)]
+pub fn prebind_checkpoint_1d6a_controller_config(
+    run: &mut ControlledRun, config: &std::path::Path,
+) -> Result<super::AppConfig> {
+    if run.mode != super::ControlledMode::SignedFutureLive
+        || !run.run_id.starts_with("btc5m-live-1d6a-cp-")
+        || config != live_manifest_path(run).with_file_name("public-config.json")
+    {
+        bail!("CHECKPOINT_SLOT_PATH");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let options = run.live.as_mut().ok_or_else(|| anyhow::anyhow!("CHECKPOINT_HANDOFF_REQUIRED"))?;
+        let handoff = options.checkpoint_startup.as_ref().ok_or_else(|| anyhow::anyhow!("CHECKPOINT_HANDOFF_REQUIRED"))?;
+        let raw = handoff.raw_config();
+        let cfg = super::AppConfig::load_controlled_bytes(raw, run.mode)?;
+        let raw = std::str::from_utf8(raw)?;
+        let settings = super::RunParameters::declared_settings(raw)?
+            .ok_or_else(|| anyhow::anyhow!("CHECKPOINT_SLOT_BUDGET"))?;
+        let params = super::RunParameters::from_raw(raw)?;
+        if settings.duration_seconds != options.budget_secs as u64
+            || settings.operations_mode != options.operations_mode.as_str()
+            || params.budget != U256::from(66_872_000_000_000_000_002u128)
+        {
+            bail!("CHECKPOINT_SLOT_BUDGET");
+        }
+        options.params = params;
+        Ok(cfg)
+    }
+    #[cfg(not(target_os = "linux"))]
+    bail!("CHECKPOINT_HANDOFF_REQUIRED");
 }
 
 /// Recheck only public runtime fields before constructing the original trader.

@@ -262,7 +262,8 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
            controller: Callable[..., dict[str, Any]],
            read_secret: Callable[[], dict[str, str]],
            candidate_identity: Callable[[], dict[str, Any]],
-           validate: Callable[[dict[str, Any], dict[str, Any], dt.datetime], Any]) -> dict[str, Any]:
+           validate: Callable[[dict[str, Any], dict[str, Any], dt.datetime], Any],
+           checkpoint_checked: dict | None = None) -> dict[str, Any]:
     """Preflight, then the three durable actions, in order, at most once.
 
     Every precondition is checked before the activation is written, the old
@@ -270,8 +271,9 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
     dispatched. A failure anywhere leaves the following steps untouched.
     """
     now = dt.datetime.now(dt.timezone.utc) if now is None else now
-    checked = preflight(Path(args.config), Path(args.reconciliation), now=now,
-                        declared_orders=args.declared_order)
+    checked = checkpoint_checked if checkpoint_checked is not None else preflight(
+        Path(args.config), Path(args.reconciliation), now=now, declared_orders=args.declared_order)
+    config_path = checked['config_path'] if checkpoint_checked is not None else Path(args.config)
     params = checked["params"]
     args.params = params
     if args.operations_mode != params["operations_mode"]:
@@ -300,7 +302,7 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
                   "gas_policy": {"payer_address": account["signer_address"],
                                  "minimum_balance_atoms": str(MIN_GAS_ATOMS),
                                  "maximum_consumption_atoms": str(MIN_GAS_ATOMS)},
-                  "takeover_ref": args.takeover_ref}
+                  "takeover_ref": checked['takeover_ref'] if checkpoint_checked is not None else args.takeover_ref}
     context = {"schema_version": "btc5m-live-context/1", "run_id": windows["run_id"],
                "risk_window_id": windows["risk_window_id"],
                "authorization_ref": windows["authorization_ref"],
@@ -329,7 +331,7 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
         "maximum_controller_invocations": 1, "automatic_retry": False})
     write_activation(activation)
     rotate_barrier(existing)
-    command = controller_arguments(args, Path(args.config), windows, account)
+    command = controller_arguments(args, config_path, windows, account)
     write_evidence("launch-dispatch.json", {
         "dispatched_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "launcher_pid": os.getpid(), "controller_argv": command,
@@ -410,6 +412,118 @@ def _old_activation(path: Path, existing: dict, account: dict) -> bytes:
                    ("authorization_ref", "risk_window_id", "candidate_digest"))):
         raise Refused("UNEXPECTED_ACTIVATION")
     return raw
+
+
+def _read_1d6a_approval() -> bytes:
+    """Read the fixed approval under the activation deployment's Unix trust boundary."""
+    import stat
+
+    import btc5m_live_events as live
+    import btc5m_live_guard as guard
+
+    parent = guard.ACTIVATION_PATH.absolute().parent
+    uid = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        directory = os.open(parent.anchor, flags)
+        try:
+            for component in parent.parts[1:]:
+                metadata = os.fstat(directory)
+                live.require(metadata.st_uid in (0, uid) and not metadata.st_mode & 0o022)
+                next_directory = os.open(component, flags, dir_fd=directory)
+                os.close(directory)
+                directory = next_directory
+            metadata = os.fstat(directory)
+            live.require(metadata.st_uid == uid and not metadata.st_mode & 0o022)
+            descriptor = os.open("btc5m-live-1d6a-checkpoint-approval.json",
+                                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                                 dir_fd=directory)
+            with os.fdopen(descriptor, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                live.require(stat.S_ISREG(before.st_mode) and before.st_uid == uid
+                             and before.st_nlink == 1 and not before.st_mode & 0o022
+                             and 0 < before.st_size <= 64 * 1024)
+                raw = stream.read(64 * 1024 + 1)
+                after = os.fstat(stream.fileno())
+                live.require(len(raw) == before.st_size == after.st_size and after.st_nlink == 1
+                             and before.st_ctime_ns == after.st_ctime_ns
+                             and before.st_mtime_ns == after.st_mtime_ns)
+            return raw
+        finally:
+            os.close(directory)
+    except (OSError, live.LiveInvalid):
+        raise Refused("CHECKPOINT_APPROVAL_UNAVAILABLE") from None
+
+
+def _load_1d6a_qualification(args: argparse.Namespace, existing: dict, old_bytes: bytes,
+                             account: dict, deployment_id: str) -> tuple[dict, dict, bytes]:
+    from btc5m_account_recovery import (
+        _1D6A_AUTH_PREFIX, _1D6A_BUDGET_ATOMS, _1D6A_OLD_RUN, _1D6A_RUN_PREFIX,
+        _1D6A_USDT, _qualify_1d6a,
+    )
+    import btc5m_control as control
+    import btc5m_live_events as live
+
+    if (not args.auto_prepare or args.evidence_root is not None
+            or existing['run_id'] != _1D6A_OLD_RUN
+            or not args.run_id.startswith(_1D6A_RUN_PREFIX)
+            or not args.authorization_ref.startswith(_1D6A_AUTH_PREFIX)
+            or args.takeover_ref != args.authorization_ref):
+        raise Refused('CHECKPOINT_SCOPE')
+    path = (ROOT / 'data/reports/2026-11-29-btc5m-takeover-evidence-sample/evidence'
+            / 'public-bsc-1d6a-checkpoint-current.json')
+    try:
+        approval_raw = _read_1d6a_approval()
+        manifest_raw = live._read_file(path, 1024 * 1024)
+        config_raw = live._read_file(Path(args.config).absolute(), 1024 * 1024)
+        config = live.strict_json(config_raw)
+        config['bot'].update(enable_trading=True, mock_trading=False)
+        config.pop('controlled_paper', None)
+        settings = config.get('controlled_run', {})
+        if settings and settings.get('operations_mode') != args.operations_mode:
+            raise Refused('LIVE_CONTEXT')
+        config['controlled_run'] = {
+            'budget_usdt': _atoms_text(_1D6A_BUDGET_ATOMS),
+            'duration_seconds': settings.get('duration_seconds', 86400),
+            'operations_mode': args.operations_mode,
+        }
+        control.check_fixed_values(config, control.MODE_SIGNED_FUTURE_LIVE)
+        params = control.parameters(config)
+        if params is None:
+            raise Refused('PARAMETERIZED_CONFIG_REQUIRED')
+        live.require(params['budget'] == _1D6A_BUDGET_ATOMS and params['loss'] == MAX_LOSS_ATOMS)
+        identity = control.public_identity({}, live=True, checkpoint_1d6a=True)
+        binding = {key: getattr(args, key) for key in ('run_id', 'risk_window_id', 'authorization_ref')}
+        binding['account_identity'] = account
+        expected = {
+            'old_run_id': _1D6A_OLD_RUN, 'old_guard_sha256': hashlib.sha256(live.canonical(existing)).hexdigest(),
+            'old_activation_sha256': hashlib.sha256(old_bytes).hexdigest(),
+            'deployment_id': deployment_id, 'budget_atoms': _1D6A_BUDGET_ATOMS,
+            'usdt_address': _1D6A_USDT,
+            'candidate_sha256': _candidate_digest(identity, public_config_identity(config, params)),
+            'public_config_sha256': hashlib.sha256(config_raw).hexdigest(),
+            'controller_sha256': identity['binary_sha256'],
+            'reconcile_sha256': control.local_signer.RECONCILE_SHA256,
+        }
+        now = dt.datetime.now(dt.timezone.utc)
+        lifetime = dt.timedelta(seconds=params['duration'] + MAX_RECONCILIATION_AGE_SECONDS)
+        manifest = _qualify_1d6a(approval_raw, manifest_raw, binding=binding,
+                                 expected=expected, now=now, required_until=now + lifetime)
+        # The source digest above binds the input bytes; this digest binds the
+        # exact derived bytes (including the trailing LF) that both slots must consume.
+        slot_config_bytes = live.canonical(config) + b'\n'
+        live.require(hashlib.sha256(slot_config_bytes).hexdigest() == manifest['slot_public_config_sha256'],
+                     'CHECKPOINT_SLOT_CONFIG')
+        slot_binding = dict(binding, deployment_id=deployment_id,
+                            approval_sha256=hashlib.sha256(approval_raw).hexdigest(),
+                            checkpoint_manifest_sha256=hashlib.sha256(manifest_raw).hexdigest())
+        slot_binding.update({key: manifest[key] for key in ('slot_public_config_sha256', 'C', 'declared_orders')})
+        slot_binding.update({key: str(manifest[key]) for key in ('budget_atoms', 'cash_C', 'U_old_atoms', 'L_old_atoms')})
+        return manifest, slot_binding, slot_config_bytes
+    except live.LiveInvalid as error:
+        raise Refused(error.reason) from None
+    except (OSError, KeyError, TypeError, ValueError, OverflowError):
+        raise Refused('CHECKPOINT_INPUTS') from None
 
 
 def _check_old_guard(existing: dict, account: dict, now: dt.datetime) -> None:
@@ -1130,6 +1244,178 @@ def _pre_send_fresh(result: dict, output: Path, orders: list[str], stopped: dict
         raise Refused('RECONCILIATION_FACTS') from None
 
 
+def _read_checkpoint_slot(config: Path, output: Path, rpc_url: str, environment: dict,
+                          binding: dict, slot: int, previous: dict | None = None) -> tuple[dict, str]:
+    """Run a single pinned read, then validate the exact receipt it wrote."""
+    import btc5m_control as control
+    import btc5m_live_events as live
+
+    label = 'CHECKPOINT_SLOT_RECEIPT'
+    envelope = dict(schema_version='btc5m-checkpoint-slot-input-1d6a.v1', binding=binding, slot=slot)
+    if slot == 2 and previous is not None:
+        envelope['previous'] = previous
+    if (slot, previous is None) not in {(1, True), (2, False)}:
+        raise Refused(label)
+    stdin = live.canonical(envelope) + b'\n'
+    earliest = dt.datetime.now(dt.timezone.utc)
+    c = binding['C']
+    if not dt.timedelta(0) <= earliest - _parse_time(c['timestamp']) < dt.timedelta(seconds=60):
+        raise Refused('CHECKPOINT_STALE')
+    result = control.local_signer.reconcile_account(config, rpc_url, binding['declared_orders'], output,
+        environment=environment, checkpoint_input=stdin)
+    now = dt.datetime.now(dt.timezone.utc)
+    try:
+        raw = live._read_file(output, 1024 * 1024)
+        body = live.strict_json(raw)
+        keys = 'schema_version read_only binding slot input_sha256 account reconciliation observation proof'
+        live.exact(body, keys + (' previous' if slot == 2 else ''))
+        live.require(type(result['exit_code']) is int and result['exit_code'] == 0
+            and live.canonical(body) == live.canonical(result['projection'])
+            and body['schema_version'] == 'btc5m-reconciliation-1d6a.v1' and body['read_only'] is True
+            and type(body['slot']) is int and body['slot'] == slot
+            and live.canonical(body['binding']) == live.canonical(binding)
+            and body['input_sha256'] == hashlib.sha256(stdin).hexdigest()
+            and (previous is None or live.canonical(body['previous']) == live.canonical(previous)))
+        obs, account, rec, proof = (body[key] for key in ('observation', 'account', 'reconciliation', 'proof'))
+        live.exact(obs, 'started_at finished_at finalized')
+        f = obs['finalized']
+        live.exact(f, 'number hash timestamp')
+        start, finish = map(_parse_time, (obs['started_at'], obs['finished_at']))
+        live.require(all(obs[key].endswith('Z') for key in ('started_at', 'finished_at'))
+            and max(earliest.replace(microsecond=earliest.microsecond // 1000 * 1000),
+                    now - dt.timedelta(seconds=MAX_RECONCILIATION_AGE_SECONDS)) <= start <= finish <= now
+            and type(f['number']) is int and 0 <= f['number'] - c['number'] <= 96
+            and re.fullmatch(r'0x[0-9a-f]{64}', f['hash']) is not None
+            and type(f['timestamp']) is int and int(_parse_time(c['timestamp']).timestamp()) <= f['timestamp']
+            <= int(finish.timestamp()))
+        if f['number'] == c['number']:
+            live.require(f['hash'] == c['hash'] and f['timestamp'] == int(_parse_time(c['timestamp']).timestamp()))
+        if previous is not None:
+            prior = previous['finalized']
+            live.require(f['number'] >= prior['number'] and f['timestamp'] >= prior['timestamp']
+                and (f['number'] != prior['number'] or f == prior))
+        live.exact(account, 'collateral_atoms gas_atoms positions open_orders positions_explained '
+                            'settled_zero claimed_win pagination_complete')
+        live.exact(rec, 'declared_orders positions_match_history complete')
+        live.require(account['positions'] == account['open_orders'] == []
+            and account['positions_explained'] is account['pagination_complete'] is True
+            and rec['complete'] is rec['positions_match_history'] is True
+            and rec['declared_orders'] == binding['declared_orders']
+            and _atoms(account['collateral_atoms']) >= _atoms(binding['budget_atoms'])
+            and _atoms(account['gas_atoms']) >= MIN_GAS_ATOMS)
+        for item, extra in (('settled_zero', ''), ('claimed_win', ' inventory_atoms claim_atoms')):
+            live.require(type(account[item]) is list)
+            for row in account[item]:
+                live.exact(row, 'token market_id oracle_status trading_status outcome_status payout_millionths' + extra)
+        live.exact(proof, 'cash_F legs state declared_receipts legs_sha256 witness_sha256')
+        live.require(proof['cash_F'] == account['collateral_atoms']
+            and all(type(proof[key]) is list for key in ('legs', 'state', 'declared_receipts')))
+        witness = dict(finalized=f, state=proof['state'], declared_receipts=proof['declared_receipts'])
+        live.require(proof['legs_sha256'] == hashlib.sha256(live.canonical(proof['legs'])).hexdigest()
+            and proof['witness_sha256'] == hashlib.sha256(live.canonical(witness)).hexdigest())
+        # Verify the cash equation again without using net balance to decide attribution.
+        owner = binding['account_identity']['trading_address']
+        cash = _atoms(binding['cash_C'])
+        position = (-1, -1, -1)
+        for leg in proof['legs']:
+            live.exact(leg, 'block_number block_hash tx_hash tx_index log_index from to atoms attribution')
+            fact = leg['attribution']
+            live.exact(fact, 'kind market_id token_id order_hash')
+            key = leg['block_number'], leg['tx_index'], leg['log_index']
+            live.require(all(type(item) is int and 0 <= item < 2**64 for item in key)
+                and position < key and c['number'] < key[0] <= f['number']
+                and (key[0] != f['number'] or leg['block_hash'] == f['hash'])
+                and all(re.fullmatch(r'0x[0-9a-f]{64}', leg[name]) is not None for name in ('block_hash', 'tx_hash'))
+                and all(re.fullmatch(r'0x[0-9a-f]{40}', leg[name]) is not None for name in ('from', 'to'))
+                and owner in (leg['from'], leg['to'])
+                and type(fact['market_id']) is int and 0 < fact['market_id'] < 2**64
+                and fact['kind'] in ('fill', 'claim', 'fee') and 0 <= _atoms(fact['token_id']) < 2**256
+                and (fact['order_hash'] in binding['declared_orders']
+                     or fact['kind'] == 'claim' and fact['order_hash'] is None))
+            position = key
+            atoms = _atoms(leg['atoms'])
+            live.require(0 <= atoms < 2**256 and str(atoms) == leg['atoms'])
+            cash += atoms * ((leg['to'] == owner) - (leg['from'] == owner))
+            live.require(0 <= cash < 2**256)
+        live.require(str(cash) == proof['cash_F'])
+        return body, hashlib.sha256(raw).hexdigest()
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        raise Refused(label) from None
+
+
+def _prepare_checkpoint_pair(directory: Path, rpc_url: str, environment: dict,
+                             manifest: dict, binding: dict, config_bytes: bytes) -> tuple[dict, str, dict, str]:
+    import btc5m_live_events as live
+    import btc5m_live_guard as guard
+
+    descriptor = guard._directory(directory.parent)
+    os.close(descriptor)
+    directory.mkdir(mode=0o700, exist_ok=False)
+    first_config = directory / 'account-read-config.json'
+    second_config = directory / 'public-config.json'
+    live._create_file(first_config, config_bytes)
+    first, first_sha = _read_checkpoint_slot(first_config, directory / 'reconciliation-pass-1.json',
+                                             rpc_url, environment, binding, 1)
+    expiry = max(row['expiration'] for row in manifest['signed_expiries'])
+    first_obs = first['observation']
+    if first_obs['finalized']['timestamp'] <= expiry:
+        raise Refused('CHECKPOINT_SLOT_RECEIPT')
+    live._create_file(second_config, config_bytes)
+    previous = dict(receipt_sha256=first_sha, finalized=first_obs['finalized'])
+    second, second_sha = _read_checkpoint_slot(second_config, directory / 'reconciliation-pass-2.json',
+                                               rpc_url, environment, binding, 2, previous)
+    second_obs = second['observation']
+    if (_parse_time(second_obs['started_at']) < _parse_time(first_obs['finished_at'])
+            or second_obs['finalized']['timestamp'] <= expiry):
+        raise Refused('CHECKPOINT_SLOT_RECEIPT')
+    return first, first_sha, second, second_sha
+
+
+def _checkpoint_handoff(binding: dict, first: dict, first_sha: str,
+                        second: dict, second_sha: str) -> bytes:
+    import btc5m_live_events as live
+
+    def slot(receipt: dict, digest: str) -> dict:
+        return dict(receipt_sha256=digest, finalized=receipt['observation']['finalized'],
+                    legs_sha256=receipt['proof']['legs_sha256'])
+
+    body = dict(schema_version='btc5m-checkpoint-1d6a-handoff.v1', binding=binding,
+                first=slot(first, first_sha), second=slot(second, second_sha),
+                cash_F=second['proof']['cash_F'], witness_sha256=second['proof']['witness_sha256'])
+    raw = live.canonical(body) + b'\n'
+    live.require(len(raw) <= 65536, 'CHECKPOINT_HANDOFF_LIMIT')
+    return raw
+
+
+def checkpoint_lock_fd(lock: Any, account: dict) -> int:
+    """Check the borrowed lock without taking or releasing it."""
+    import stat
+    import btc5m_live_guard as guard
+
+    try:
+        fd = lock.descriptor if isinstance(lock, guard.AccountLock) else None
+        if fd is None or fd <= 2 or lock.unsigned or lock.scope != guard.scope_id(account):
+            raise guard.GuardRefused('CHECKPOINT_LOCK_HANDOFF')
+        path = guard.LOCK_DIRECTORY / f'predict_fun-56-{account["trading_address"]}-predict-account.lock'
+        linked, held = path.lstat(), os.fstat(fd)
+        with open(f'/proc/self/fdinfo/{fd}', encoding='ascii') as info:
+            exclusive = any(line.startswith('lock:') and line.split()[2:5] == ['FLOCK', 'ADVISORY', 'WRITE']
+                            for line in info)
+        if (not exclusive or not stat.S_ISREG(linked.st_mode) or not stat.S_ISREG(held.st_mode)
+                or held.st_uid != os.getuid() or held.st_nlink != 1
+                or stat.S_IMODE(held.st_mode) != 0o600
+                or (linked.st_dev, linked.st_ino) != (held.st_dev, held.st_ino)):
+            raise guard.GuardRefused('CHECKPOINT_LOCK_HANDOFF')
+        return fd
+    except OSError:
+        raise guard.GuardRefused('CHECKPOINT_LOCK_HANDOFF') from None
+
+
+def _checkpoint_takeover_ref(raw: bytes) -> str:
+    from base64 import b32encode
+    return '1d6a-cp-' + b32encode(hashlib.sha256(raw).digest()).decode('ascii').rstrip('=').lower()
+
+
 def prepare_account(args: argparse.Namespace, directory: Path, environment: dict,
                    stopped: dict[str, Any] | None = None) -> None:
     """Two fixed native reads, exact C0 and one declaration list; no order calls."""
@@ -1289,6 +1575,13 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
     for value in (args.run_id, args.authorization_ref, args.risk_window_id, args.takeover_ref):
         if not isinstance(value, str) or control.RUN_ID_PATTERN.fullmatch(value) is None:
             raise Refused("BAD_ARGUMENTS")
+    from btc5m_account_recovery import _1D6A_AUTH_PREFIX, _1D6A_OLD_RUN, _1D6A_RUN_PREFIX
+
+    marked = (args.run_id.startswith(_1D6A_RUN_PREFIX)
+              or args.authorization_ref.startswith(_1D6A_AUTH_PREFIX)
+              or args.takeover_ref.startswith(_1D6A_AUTH_PREFIX))
+    if marked and not args.auto_prepare:
+        raise Refused('CHECKPOINT_SCOPE')
     if args.collection != "07_trading_btc5m_live_guard":
         raise Refused("STORAGE_BINDING")
     for value in args.declared_order or ():
@@ -1358,7 +1651,19 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
         if args.deployment_id is not None and args.deployment_id != binding["deployment_id"]:
             raise Refused("STORAGE_BINDING")
         stopped = None
-        if args.auto_prepare:
+        checkpoint = None
+        if marked or existing['run_id'] == _1D6A_OLD_RUN:
+            checkpoint = _load_1d6a_qualification(args, existing, old_bytes, account,
+                                                  binding['deployment_id'])
+            if args.declared_order is not None and args.declared_order != checkpoint[0]['declared_orders']:
+                raise Refused('DECLARED_ORDERS_MISMATCH')
+            try:
+                control.local_signer._validate_pinned_binary(control.LIVE_BINARY, control.LIVE_BINARY_SHA256)
+                control.local_signer._validate_pinned_binary(control.local_signer.RECONCILE_BINARY,
+                                                             control.local_signer.RECONCILE_SHA256)
+            except (OSError, ValueError):
+                raise Refused('CHECKPOINT_BINARY_IDENTITY') from None
+        elif args.auto_prepare:
             if existing["run_id"] == "btc5m-live-4d0577d73dee4106":
                 stopped = _stopped_window(existing, account, old_bytes=old_bytes, now=now)
             else:
@@ -1375,6 +1680,68 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
                       if control.API_SOURCE_ENV in os.environ else {})
         environment.update(PATH="/usr/bin:/bin",
                            YQUANT_PREDICT_FUN_TOKEN=control.check_environment(api_source))
+        if checkpoint is not None:
+            first, first_sha, second, second_sha = _prepare_checkpoint_pair(
+                directory, args.rpc_url, environment, *checkpoint)
+            # Recheck the inputs at the publication boundary, without another native read.
+            for name, expected_sha in (
+                ('account-read-config.json', checkpoint[1]['slot_public_config_sha256']),
+                ('public-config.json', checkpoint[1]['slot_public_config_sha256']),
+                ('reconciliation-pass-1.json', first_sha),
+                ('reconciliation-pass-2.json', second_sha),
+            ):
+                raw = live._read_file(directory / name, 1024 * 1024)
+                if hashlib.sha256(raw).hexdigest() != expected_sha:
+                    raise Refused('CHECKPOINT_HANDOFF_DRIFT')
+            with pymongo.timeout(20):
+                current = collection.find_one({'_id': scope})
+            if current != existing:
+                raise Refused('BARRIER_DRIFT')
+            if _old_activation(guard.ACTIVATION_PATH, current, account) != old_bytes:
+                raise Refused('ACTIVATION_DRIFT')
+            if _load_1d6a_qualification(args, current, old_bytes, account,
+                                       binding['deployment_id']) != checkpoint:
+                raise Refused('CHECKPOINT_HANDOFF_DRIFT')
+            handoff = _checkpoint_handoff(checkpoint[1], first, first_sha, second, second_sha)
+        else:
+            handoff = None
+        checked = None
+        if checkpoint is not None:
+            data = live.strict_json(checkpoint[2])
+            params = control.parameters(data)
+            if params is None or any(params[k] > limit for k, limit in (
+                ('order', MAX_ORDER_ATOMS), ('market', MAX_MARKET_ATOMS),
+                ('total', MAX_TOTAL_ATOMS), ('loss', MAX_LOSS_ATOMS),
+            )):
+                raise Refused('LIMITS_EXCEEDED')
+            args.declared_order = checkpoint[1]['declared_orders']
+            args.deployment_id = binding['deployment_id']
+            reference = _checkpoint_takeover_ref(handoff)
+            live._scalar(reference, 'public')
+            checked = dict(data=data, params=params, config_path=directory / 'public-config.json',
+                           takeover_ref=reference, reconciliation_sha256=second_sha)
+
+        def recheck_checkpoint() -> None:
+            if checkpoint is None:
+                return
+            checkpoint_lock_fd(lock, account)
+            current_time = dt.datetime.now(dt.timezone.utc)
+            if not (dt.timedelta(0) <= current_time - _parse_time(first['observation']['started_at'])
+                    < dt.timedelta(seconds=MAX_RECONCILIATION_AGE_SECONDS)):
+                raise Refused('STALE_RECONCILIATION')
+            if _load_1d6a_qualification(args, existing, old_bytes, account, binding['deployment_id']) != checkpoint:
+                raise Refused('CHECKPOINT_HANDOFF_DRIFT')
+            for name, expected_sha in (
+                ('account-read-config.json', checkpoint[1]['slot_public_config_sha256']),
+                ('public-config.json', checkpoint[1]['slot_public_config_sha256']),
+                ('reconciliation-pass-1.json', first_sha), ('reconciliation-pass-2.json', second_sha),
+            ):
+                if hashlib.sha256(live._read_file(directory / name, 1024 * 1024)).hexdigest() != expected_sha:
+                    raise Refused('CHECKPOINT_HANDOFF_DRIFT')
+            for binary, digest in ((control.LIVE_BINARY, control.LIVE_BINARY_SHA256),
+                                   (control.local_signer.RECONCILE_BINARY, control.local_signer.RECONCILE_SHA256)):
+                control.local_signer._validate_pinned_binary(binary, digest)
+
         os.environ[guard.CREDENTIAL_ENV] = uri
 
         def evidence(name: str, value: Any) -> None:
@@ -1384,8 +1751,14 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
                 directory.mkdir(mode=0o700, exist_ok=False)
             live._create_file(directory / name, live.canonical(value) + b"\n")
 
+        published = None
+
         def activate(value: dict) -> None:
+            nonlocal published
             guard._uri_matches(uri, value["storage_binding"])
+            if checkpoint is not None:
+                recheck_checkpoint()
+                read_barrier(account['trading_address'])
             if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != old_bytes:
                 raise Refused("ACTIVATION_DRIFT")
             live._create_file(directory / "superseded-activation.json", old_bytes)
@@ -1400,19 +1773,28 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
             live._sync_directory(directory)
             if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != raw:
                 raise Refused("ACTIVATION_WRITE")
+            published = raw
 
         def rotate(record: dict) -> None:
             evidence("barrier-before-rotation.json", record)
+            predicate = record
+            if checkpoint is not None:
+                recheck_checkpoint()
+                if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != published:
+                    raise Refused('ACTIVATION_DRIFT')
+                predicate = {**record, '$expr': {'$eq': ['$$ROOT', {'$literal': record}]}}
             with pymongo.timeout(20):
-                deleted = collection.delete_one(record)
+                deleted = (collection.delete_one(predicate, collation={'locale': 'simple'})
+                           if checkpoint is not None else collection.delete_one(predicate))
                 if deleted.deleted_count != 1 or collection.find_one({"_id": scope}) is not None:
                     raise Refused("BARRIER_ROTATION")
             evidence("barrier-rotation.json", {"previous_run_id": record["run_id"],
                      "new_run_id": args.run_id, "deleted_count": 1, "readback_absent": True})
 
         def dispatch(command: list[str], *, environment: dict) -> dict:
-            # The controller owns the same cooperative account lock thereafter.
-            # During this handoff, no other launcher can rotate an absent barrier.
+            if handoff is not None:
+                return control.run(command, environment=environment, evidence_root=root,
+                                   checkpoint_handoff=handoff, account_lock=lock)
             lock.close()
             return control.run(command, environment=environment, evidence_root=root)
 
@@ -1423,14 +1805,15 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
                 raise Refused("BARRIER_DRIFT")
             return observed
 
-        if args.auto_prepare:
+        if args.auto_prepare and checkpoint is None:
             prepare_account(args, directory, environment, stopped)
         return launch(args, fetch_account=lambda: account,
                       read_barrier=read_barrier,
                       rotate_barrier=rotate, write_activation=activate, write_evidence=evidence,
                       controller=dispatch, read_secret=lambda: environment,
-                      candidate_identity=lambda: control.public_identity({}, live=True),
-                      validate=guard.validate_activation)
+                      candidate_identity=lambda: control.public_identity({}, live=True, checkpoint_1d6a=True)
+                      if checkpoint is not None else control.public_identity({}, live=True),
+                      validate=guard.validate_activation, checkpoint_checked=checked)
     finally:
         lock.close()
         if previous_uri is None:

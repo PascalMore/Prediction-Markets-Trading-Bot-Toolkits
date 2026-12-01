@@ -375,6 +375,115 @@ sys.exit(int(sys.argv[2]))
                 "--authorization-ref", activation["authorization_ref"], "--deadline-at", activation["deadline_at"]]
         return args, evidence, child, loader, collection, activation_path, driver, database, builder
 
+    def test_checkpoint_companion_reaches_original_dispatch_only_after_readback(self):
+        from btc5m_launch import _checkpoint_handoff, _checkpoint_takeover_ref
+
+        # The protected approval rejects group-writable ancestors, including tmp.
+        scratch = self.root.parent
+        self.assertIn('/.hermes/profiles/', str(scratch))
+        self.assertIn('scratch', scratch.parts)
+        protected = tempfile.TemporaryDirectory(dir=scratch.parent if scratch.name == 'tmp' else scratch)
+        self.addCleanup(protected.cleanup)
+        self.root = Path(protected.name)
+        argv, root, _, loader, collection, activation_path, *_ = self.launch_fixture()
+        args = control.build_parser().parse_args(argv)
+        args.run_id, args.authorization_ref = 'btc5m-live-1d6a-cp-fixture', '1d6a-cp-fixture'
+        data = json.loads(Path(args.config).read_bytes())
+        activation = json.loads(activation_path.read_bytes())
+        activation['authorization_ref'] = args.authorization_ref
+        digest = lambda raw: hashlib.sha256(raw).hexdigest()
+        encode = lambda body: self.live.canonical(body) + b'\n'
+        config = encode(data)
+        started = datetime.datetime.now(datetime.timezone.utc)
+        identity = {key: activation[key] for key in ('account_identity', 'risk_window_id', 'authorization_ref')}
+        manifest = dict(identity, run_id=args.run_id, deployment_id=activation['storage_binding']['deployment_id'],
+                        C={'number': 1}, declared_orders=[], slot_public_config_sha256=digest(config),
+                        budget_atoms=66872000000000000002, cash_C=90000000000000000000,
+                        U_old_atoms=1, L_old_atoms=20000000000000000000)
+        bot = self.root / 'skills/trading/auto-trading/prediction-markets/BOT'
+        bot.mkdir(parents=True)
+        manifest_path = self.root / ('data/reports/2026-11-29-btc5m-takeover-evidence-sample/evidence/'
+                                     'public-bsc-1d6a-checkpoint-current.json')
+        manifest_path.parent.mkdir(parents=True)
+        manifest_raw = encode(manifest)
+        manifest_path.write_bytes(manifest_raw)
+        executable = Path('/usr/bin/true')
+        pin = digest(executable.read_bytes())
+        approval = encode(dict(identity, run_id=args.run_id, deployment_id=manifest['deployment_id'],
+            schema='btc5m-1d6a-checkpoint-approval.v1', effective_at_utc=activation['not_before'],
+            valid_until_utc=activation['deadline_at'], controller_sha256=pin,
+            reconcile_sha256=local_signer.RECONCILE_SHA256, candidate_sha256=activation['candidate_digest'],
+            checkpoint_manifest_sha256=digest(manifest_raw), checkpoint_manifest_bytes=len(manifest_raw)))
+        approval_path = activation_path.with_name('btc5m-live-1d6a-checkpoint-approval.json')
+        approval_path.write_bytes(approval)
+        approval_path.chmod(0o600)
+        binding = dict(manifest, approval_sha256=digest(approval), checkpoint_manifest_sha256=digest(manifest_raw))
+        for key in ('budget_atoms', 'cash_C', 'U_old_atoms', 'L_old_atoms'):
+            binding[key] = str(binding[key])
+        attempt = root / 'launch-attempts' / args.run_id
+        attempt.mkdir(parents=True)
+        pair = []
+        for slot, name in ((1, 'account-read-config.json'), (2, 'public-config.json')):
+            (attempt / name).write_bytes(config)
+            receipt = dict(schema_version='btc5m-reconciliation-1d6a.v1', read_only=True,
+                           slot=slot, binding=binding, observation={'finalized': {'number': slot + 1}},
+                           proof=dict(cash_F=binding['cash_C'], legs_sha256='a' * 64, witness_sha256='b' * 64))
+            original = encode(receipt)
+            (attempt / f'reconciliation-pass-{slot}.json').write_bytes(original)
+            pair.extend((receipt, digest(original)))
+        raw = _checkpoint_handoff(binding, *pair)
+        activation['takeover_ref'] = _checkpoint_takeover_ref(raw)
+        activation_path.write_bytes(encode(activation))
+        directory = root / args.run_id
+        companion = directory / 'checkpoint-1d6a-handoff.json'
+        class AtDispatch(Exception):
+            pass
+        def dispatch(command, **kwargs):
+            self.assertEqual(command[0], str(executable))
+            self.assertEqual(companion.read_bytes(), raw)
+            self.assertEqual(json.loads((directory / 'live-context.json').read_bytes())['run_id'], args.run_id)
+            raise AtDispatch
+        popen = MagicMock(side_effect=dispatch)
+        loader.side_effect = None
+        with patch.object(control, 'BOT', bot), patch.object(control, 'LIVE_BINARY', executable), \
+                patch.object(control, 'LIVE_BINARY_SHA256', pin):
+            for supplied, reason in ((None, 'CHECKPOINT_HANDOFF_REQUIRED'),
+                                     (raw + b' ', 'CHECKPOINT_HANDOFF_BINDING')):
+                with self.assertRaises(control.Refused) as refused:
+                    control.run_live(args, data, {}, started, control.boottime(), root, popen,
+                                     checkpoint_handoff=supplied)
+                self.assertEqual(refused.exception.reason, reason)
+                self.assertFalse(directory.exists())
+                self.assertEqual(collection.calls, [])
+                loader.assert_not_called()
+                popen.assert_not_called()
+            second_receipt = attempt / 'reconciliation-pass-2.json'
+            second_original = second_receipt.read_bytes()
+            second_receipt.write_bytes(second_original + b' ')
+            with self.assertRaises(control.Refused) as refused:
+                control.run_live(args, data, {}, started, control.boottime(), root, popen,
+                                 checkpoint_handoff=raw)
+            self.assertEqual(refused.exception.reason, 'CHECKPOINT_HANDOFF_BINDING')
+            self.assertEqual(collection.calls, [])
+            loader.assert_not_called()
+            popen.assert_not_called()
+            second_receipt.write_bytes(second_original)
+            import btc5m_live_guard as guard
+            with self.assertRaises(control.Refused) as refused:
+                control.run_live(args, data, {}, started, control.boottime(), root, popen, checkpoint_handoff=raw)
+            self.assertEqual(refused.exception.reason, 'CHECKPOINT_LOCK_HANDOFF')
+            self.assertEqual(collection.calls, [])
+            with guard.AccountLock(activation['account_identity'], args.mode) as held:
+                descriptor = held.descriptor
+                with self.assertRaises(AtDispatch):
+                    control.run_live(args, data, {}, started, control.boottime(), root, popen,
+                                     checkpoint_handoff=raw, account_lock=held)
+                self.assertEqual(held.descriptor, descriptor)
+                self.assertEqual(popen.call_args.kwargs['pass_fds'], (descriptor,))
+                self.assertEqual(popen.call_args.kwargs['env']['YQUANT_BTC5M_CHECKPOINT_LOCK_FD'], str(descriptor))
+        popen.assert_called_once()
+        loader.assert_called_once()
+
     def test_deadline_window_cap_is_mode_bound_at_original_dispatch(self):
         """Accepted windows reach fake dispatch; refused windows never read secrets/storage."""
         instant = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)

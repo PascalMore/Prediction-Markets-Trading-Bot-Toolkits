@@ -182,6 +182,44 @@ impl Cli {
     }
 }
 
+/// Validate, but never acquire or unlock, the launcher's inherited OFD.
+#[cfg(target_os = "linux")]
+fn require_checkpoint_lock() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    const ERROR: &str = "CHECKPOINT_LOCK_HANDOFF";
+    const F_SETFD: std::ffi::c_int = 2;
+    const FD_CLOEXEC: std::ffi::c_int = 1;
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        fn fcntl(fd: std::ffi::c_int, cmd: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+    let raw = std::env::var("YQUANT_BTC5M_CHECKPOINT_LOCK_FD").map_err(|_| anyhow::anyhow!(ERROR))?;
+    let fd = raw.parse::<i32>().map_err(|_| anyhow::anyhow!(ERROR))?;
+    anyhow::ensure!(fd > 2 && fd.to_string() == raw, ERROR);
+    let bot = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = bot.ancestors().nth(5).expect("fixed bot repository layout");
+    let path = root.join("data/runtime/btc5m-live/locks/predict_fun-56-0xfc9eb66e6f22f96608058c0a711ed048eed8c2e2-predict-account.lock");
+    for ancestor in path.ancestors() {
+        let entry = std::fs::symlink_metadata(ancestor).map_err(|_| anyhow::anyhow!(ERROR))?;
+        anyhow::ensure!(!entry.file_type().is_symlink(), ERROR);
+    }
+    let linked = std::fs::symlink_metadata(path).map_err(|_| anyhow::anyhow!(ERROR))?;
+    let held = std::fs::metadata(format!("/proc/self/fd/{fd}")).map_err(|_| anyhow::anyhow!(ERROR))?;
+    anyhow::ensure!(held.is_file() && held.uid() == unsafe { geteuid() }
+        && held.nlink() == 1 && held.mode() & 0o7777 == 0o600
+        && linked.is_file() && (held.dev(), held.ino()) == (linked.dev(), linked.ino()), ERROR);
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+        .map_err(|_| anyhow::anyhow!(ERROR))?;
+    anyhow::ensure!(info.lines().any(|line| {
+        let mut fields = line.split_whitespace();
+        fields.next() == Some("lock:") && fields.next().is_some()
+            && fields.take(3).eq(["FLOCK", "ADVISORY", "WRITE"])
+    }), ERROR);
+    // Only this process keeps the inherited descriptor; do not pass it to any exec.
+    anyhow::ensure!(unsafe { fcntl(fd, F_SETFD, FD_CLOEXEC) } == 0, ERROR);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -212,6 +250,10 @@ async fn main() -> Result<()> {
     let mut controlled = cli.controlled_run()?;
     if let (Some(run), Some(path)) = (controlled.as_mut(), cli.controlled_live_manifest.as_deref()) {
         polymarket_toolkits::config::controlled_live::read_live_context(run, path)?;
+        #[cfg(target_os = "linux")]
+        if run.run_id.starts_with("btc5m-live-1d6a-cp-") {
+            require_checkpoint_lock()?;
+        }
     }
 
     // The confirmation is parsed before any credential is read, and it holds
@@ -283,11 +325,16 @@ async fn main() -> Result<()> {
             } else if cli.predict_budget_confirmation.is_some() || cli.predict_rpc_url.is_some() {
                 anyhow::bail!("CONTROLLED_MODE: LIVE_OPTION_REFUSED");
             }
-            let mut cfg = AppConfig::load_controlled(&cli.config, run.mode)?;
+            let checkpoint = run.run_id.starts_with("btc5m-live-1d6a-cp-");
+            let mut cfg = if checkpoint {
+                polymarket_toolkits::config::controlled_live::prebind_checkpoint_1d6a_controller_config(&mut run, &cli.config)?
+            } else {
+                AppConfig::load_controlled(&cli.config, run.mode)?
+            };
             // A parameterized live run binds its frozen money and duration from
             // the same public file the checks above read. Legacy files keep the
             // historical values, exactly as before.
-            if let Some(options) = run.live.as_mut() {
+            if let Some(options) = run.live.as_mut().filter(|_| !checkpoint) {
                 use polymarket_toolkits::config::RunParameters;
                 let raw = std::fs::read_to_string(&cli.config)
                     .map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;

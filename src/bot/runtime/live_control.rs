@@ -1887,6 +1887,7 @@ mod tests {
     fn options() -> ControlledLiveOptions {
         ControlledLiveOptions {
             account_identity: None,
+            #[cfg(target_os = "linux")] checkpoint_startup: None,
             contract: crate::config::controlled_live::LIVE_CONTRACT.into(),
             operations_mode: OperationsMode::Supervised,
             risk_window_id: "window-1".into(),

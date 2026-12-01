@@ -42,6 +42,48 @@ async fn fixture(
     (broker, clock, trader, transport)
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn checkpoint_f2_seed_installs_cash_and_commits_old_history_before_risk_stop() {
+    use crate::service::predict_fun::account::startup_history_tests::with_f2_seed_fixture;
+    for (fault, expected) in [("", "CHECKPOINT_RISK_REQUIRED"),
+        ("one_atom", "CHECKPOINT_F2_STATE_CHANGED"), ("reorg", "SYNTHETIC_NONCANONICAL_F2")] {
+        let (mut broker, _, trader, transport) = fixture("history_claimed_win").await;
+        broker.controlled.as_mut().unwrap().run_id = "btc5m-live-1d6a-cp-seed".into();
+        let budget = U256::from(66_872_000_000_000_000_002u128);
+        with_f2_seed_fixture(&trader, &transport, fault, |handoff, cash| async move {
+            {
+                let mut state = broker.state.lock();
+                let options = &mut state.live.controlled.as_mut().unwrap().options;
+                options.authorization_ref = "1d6a-cp-fixture".into();
+                options.params.budget = budget;
+                options.checkpoint_startup = Some(handoff);
+            }
+            let err = live::seed_predict(&broker).await.unwrap_err();
+            assert!(err.to_string().contains(expected), "{fault}: {err:#}");
+            let state = broker.state.lock();
+            assert!(state.live.attempts.is_empty());
+            if fault.is_empty() {
+                let snapshot = state.live.baseline.as_ref().unwrap();
+                assert_eq!(snapshot.collateral_atoms, Some(cash));
+                assert_eq!(snapshot.claimed_win.len(), 1);
+                assert_ne!(cash, budget);
+                let run = state.live.controlled.as_ref().unwrap();
+                assert_eq!(run.options.params.budget, budget);
+                assert_eq!(run.opening_claim_cash, U256::ZERO);
+                assert!(state.live.claims.is_empty() && state.live.pending_claims.is_empty());
+            } else {
+                assert!(state.live.baseline.is_none());
+            }
+        }).await;
+        // A hot read uses the committed audit, whereas a refused seed stays cold.
+        let before = transport.counts();
+        let _ = trader.account_snapshot().await.unwrap();
+        let after = transport.counts();
+        if fault.is_empty() { assert_eq!(after.1, before.1); } else { assert!(after.1 > before.1); }
+    }
+}
+
 #[tokio::test]
 async fn startup_history_survives_ticks_markets_and_generations() {
     let (broker, clock, _, transport) = fixture("history_settled_zero").await;
@@ -167,6 +209,50 @@ async fn opening_claims_are_not_credited_again() {
         }
         assert_eq!(transport.counts().0, before.0);
     }
+}
+
+#[tokio::test]
+async fn fresh_window_pnl_stays_zero_through_first_reservation() {
+    use crate::bot::runtime::live_accounting::{
+        project_window, AccountingStatus, Marks, SignedAtoms, StateFacts,
+    };
+    use crate::service::venue::{AttemptPhase, AttemptRecord, OrderIdentity, Submission};
+
+    const SCALE: u128 = 1_000_000_000_000_000_000;
+    let (broker, _, trader, _) = fixture("history_claimed_win").await;
+    live::seed_predict(&broker).await.unwrap();
+    let mut state = broker.state.lock();
+    assert!(state.live.attempts.is_empty());
+    assert!(state.live.controlled.as_ref().unwrap().opening_claim_cash > U256::ZERO);
+    let marks = Marks::default();
+    let opening = project_window(&StateFacts { state: &state.live }, &marks, None);
+    assert_eq!(opening.status, AccountingStatus::Complete);
+    assert_eq!(opening.net_pnl, SignedAtoms::zero());
+
+    let reservation = U256::from(2 * SCALE);
+    live::reserve_attempt(&mut state.live, AttemptRecord {
+        identity: OrderIdentity {
+            local_attempt_id: 1,
+            signed_hash: None,
+            venue_order_id: None,
+            market_id: 1,
+            token_id: "77".into(),
+            side: crate::models::Side::Buy,
+            account: trader.identity(),
+        },
+        request_gross_atoms: U256::from(5 * SCALE),
+        r0: reservation,
+        reserved_sell: U256::ZERO,
+        phase: AttemptPhase::Prepared,
+        submission: Submission::NotSubmitted,
+        last_reason: None,
+    });
+    let prepared = project_window(&StateFacts { state: &state.live }, &marks, None);
+    assert_eq!(prepared.status, AccountingStatus::Complete);
+    assert_eq!(prepared.reserved, reservation);
+    assert_eq!(prepared.net_pnl, SignedAtoms::zero());
+    let limit = U256::from(20 * SCALE);
+    assert!(limit - U256::from(1) < limit);
 }
 
 async fn seeded_group() -> (

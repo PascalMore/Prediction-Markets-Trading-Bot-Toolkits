@@ -117,6 +117,89 @@ fn project_fill_receipt(receipt: &Value, identity: &OrderIdentity,
     })
 }
 
+#[derive(Default)]
+pub(super) struct CheckpointSettlements(BTreeMap<B256, (OrderIdentity, Option<FillCashLeg>)>);
+
+tokio::task_local! {
+    pub(super) static CHECKPOINT_SETTLEMENTS: RefCell<CheckpointSettlements>;
+}
+
+pub(super) fn record_checkpoint_settlement(tx: B256, receipt: &Value, identity: &OrderIdentity,
+    route: [Address; 4], token: U256, expected: &Accounting) -> Result<(), VenueError> {
+    let leg = project_fill_receipt(receipt, identity, route, token, expected);
+    CHECKPOINT_SETTLEMENTS.try_with(|evidence| {
+        use std::collections::btree_map::Entry;
+        match evidence.borrow_mut().0.entry(tx) {
+            Entry::Vacant(entry) => { entry.insert((identity.clone(), leg)); Ok(()) }
+            Entry::Occupied(_) => Err(read_error("CHECKPOINT_TAIL_REUSED")),
+        }
+    }).map_err(|_| read_error("CHECKPOINT_TAIL_UNATTRIBUTED"))?
+}
+
+impl CheckpointSettlements {
+    pub(super) fn proof(&self, view: &super::checkpoint_1d6a::FrozenRead, owner: Address,
+        cash: U256, old_spend: U256, old_risk: U256) -> anyhow::Result<Value> {
+        use anyhow::{anyhow, ensure};
+        fn digest(value: &Value) -> anyhow::Result<String> {
+            Ok(hex::encode(crate::service::clob::sha256(&serde_json::to_vec(value)?)))
+        }
+        let mut spend = old_spend;
+        let mut legs = Vec::new();
+        let mut prior = None;
+        for (block, leg) in &view.tail.legs {
+            let (order, evidence) = self.0.get(&leg.transaction)
+                .and_then(|(order, leg)| Some((order, leg.as_ref()?)))
+                .ok_or_else(|| anyhow!("CHECKPOINT_TAIL_UNATTRIBUTED"))?;
+            let incoming = leg.to == owner;
+            ensure!(incoming != (leg.from == owner) && evidence.incoming == incoming
+                && evidence.tx == leg.transaction && evidence.block_hash == block.hash
+                && evidence.block_number == U256::from(block.number)
+                && evidence.log_index == U256::from(leg.log_index) && evidence.atoms == leg.atoms,
+                "CHECKPOINT_TAIL_UNATTRIBUTED");
+            let receipt = &view.tail.receipts[&leg.transaction].0;
+            let tx_index: u64 = rpc_quantity(&receipt["transactionIndex"])?.try_into()?;
+            let index = (block.number, tx_index, leg.log_index);
+            ensure!(prior.is_none_or(|previous| previous < index), "CHECKPOINT_TAIL_REUSED");
+            prior = Some(index);
+            if !incoming { spend = spend.checked_add(leg.atoms).ok_or_else(|| anyhow!("CHECKPOINT_OLD_RISK"))?; }
+            legs.push(json!({"block_number":block.number,"block_hash":block.hash,"tx_hash":leg.transaction,
+                "tx_index":tx_index,"log_index":leg.log_index,"from":leg.from,"to":leg.to,"atoms":leg.atoms.to_string(),
+                "attribution":{"kind":"fill","market_id":order.market_id,"token_id":order.token_id,"order_hash":order.signed_hash}}));
+        }
+        ensure!(spend <= old_risk, "CHECKPOINT_OLD_RISK");
+        let mut receipts = BTreeMap::new();
+        for (tx, (order, _)) in &self.0 {
+            let receipt = &view.tail.receipts[tx].0;
+            let number: u64 = rpc_quantity(&receipt["blockNumber"])?.try_into()?;
+            let index: u64 = rpc_quantity(&receipt["transactionIndex"])?.try_into()?;
+            let fields = ["transactionHash", "transactionIndex", "blockNumber", "blockHash"];
+            let project = |value: &Value, extra: &[&str]| -> Value {
+                Value::Object(fields.iter().chain(extra).map(|&key| (key.into(), value[key].clone())).collect())
+            };
+            let mut slice = project(receipt, &["status"]);
+            slice["logs"] = Value::Array(receipt["logs"].as_array().ok_or_else(|| anyhow!("CHECKPOINT_LOGS"))?
+                .iter().map(|log| project(log, &["removed", "logIndex", "address", "topics", "data"])).collect());
+            let row = json!({"tx_hash":tx,"block_number":number,"block_hash":slice["blockHash"],"tx_index":index,
+                "order_hashes":[order.signed_hash],"source_evidence_sha256":digest(&slice)?,"receipt":slice});
+            ensure!(receipts.insert((number, index), row).is_none(), "CHECKPOINT_TAIL_REUSED");
+        }
+        let mut state = BTreeMap::new();
+        for ((address, data), result) in &view.calls {
+            let (address, data) = (format!("{address:#x}"), format!("0x{}", hex::encode(data)));
+            state.insert(("eth_call", address, Some(data)), result);
+        }
+        state.insert(("eth_getBalance", format!("{:#x}", view.gas.0), None), &view.gas.1);
+        let state: Vec<_> = state.into_iter().map(|((method, address, data), result)|
+            json!({"method":method,"address":address,"data":data,"result":result})).collect();
+        let block = view.finalized;
+        let witness = json!({"finalized":{"number":block.number,"hash":block.hash,"timestamp":block.timestamp},
+            "state":state,"declared_receipts":receipts.into_values().collect::<Vec<_>>()});
+        let legs = json!(legs);
+        Ok(json!({"cash_F":cash.to_string(),"legs_sha256":digest(&legs)?,"witness_sha256":digest(&witness)?,
+            "legs":legs,"state":witness["state"],"declared_receipts":witness["declared_receipts"]}))
+    }
+}
+
 use futures_util::{stream, StreamExt};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;

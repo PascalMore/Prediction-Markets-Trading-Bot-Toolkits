@@ -688,8 +688,11 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         .identity
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("ACCOUNT_MISMATCH"))?;
+    let checkpoint_target = broker.controlled.as_ref().is_some_and(|run| run.run_id.starts_with("btc5m-live-1d6a-cp-"))
+        || broker.state.lock().live.controlled.as_ref().is_some_and(|run| run.options.authorization_ref.starts_with("1d6a-cp-"));
     let result = async {
         if broker.state.lock().live.baseline.is_some() {
+            anyhow::ensure!(!checkpoint_target, "CHECKPOINT_RISK_REQUIRED");
             if broker
                 .state
                 .lock()
@@ -705,10 +708,23 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         let history_scope = broker.controlled.as_ref().and_then(|controlled|
             broker.state.lock().live.controlled.as_ref()
                 .map(|run| (controlled.run_id.clone(), run.options.risk_window_id.clone())));
+        if checkpoint_target { anyhow::ensure!(history_scope.is_some(), "CHECKPOINT_SEED_BINDING"); }
+        #[cfg(target_os = "linux")]
+        let checkpoint = broker.state.lock().live.controlled.as_ref().and_then(|run|
+            run.options.checkpoint_startup.clone().map(|handoff| (handoff, run.options.authorization_ref.clone())));
         if let Some((run, window)) = &history_scope {
             venue.begin_startup_history(run, window)?;
         }
-        let snapshot = venue.account_snapshot().await?;
+        let snapshot = if checkpoint_target {
+            #[cfg(target_os = "linux")]
+            {
+                let (run, window) = history_scope.as_ref().ok_or_else(|| anyhow::anyhow!("CHECKPOINT_SEED_BINDING"))?;
+                let (handoff, authorization) = checkpoint.as_ref().ok_or_else(|| anyhow::anyhow!("CHECKPOINT_HANDOFF_REQUIRED"))?;
+                handoff.startup_snapshot(venue.as_ref(), run, window, authorization).await?
+            }
+            #[cfg(not(target_os = "linux"))]
+            anyhow::bail!("CHECKPOINT_HANDOFF_REQUIRED");
+        } else { venue.account_snapshot().await? };
         let checked = super::live_control::account_receipt(&broker.state.lock())?;
         let controlled_budget = broker
             .state
@@ -721,7 +737,10 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         crate::service::predict_fun::account::check_snapshot_complete(&snapshot)?;
         // A claimed payout the opening read explained is exact cash above the
         // pre-claim C0; the window may account for it, never for any other gap.
-        let claim_cash = if snapshot.positions_explained {
+        let claim_cash = if checkpoint_target {
+            // Old payout is already reflected in the independently verified F2 cash.
+            U256::ZERO
+        } else if snapshot.positions_explained {
             super::live_accounting::explained_claim_cash(&snapshot)
                 .ok_or_else(|| anyhow::anyhow!("CASH_CONFLICT"))?
         } else {
@@ -730,7 +749,7 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         // A controlled window's C0 is exactly the cash it accounts for. A
         // different observed balance is refused before any order, so the window
         // never trades first and then discovers an unclosable identity.
-        if controlled_budget.is_some_and(|budget| {
+        if !checkpoint_target && controlled_budget.is_some_and(|budget| {
             !super::live_accounting::cash_matches_budget_and_claims(
                 budget,
                 snapshot.collateral_atoms,
@@ -800,6 +819,9 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         if let Some((run, window)) = &history_scope {
             venue.commit_startup_history(run, window, &snapshot)?;
         }
+        // Do not let a validated seed enter the legacy risk path before the
+        // continuous lock/CAS and old-risk send consumer are implemented.
+        anyhow::ensure!(!checkpoint_target, "CHECKPOINT_RISK_REQUIRED");
         Ok(())
     }
     .await;

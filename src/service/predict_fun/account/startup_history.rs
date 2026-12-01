@@ -485,10 +485,14 @@ impl PredictFunTrader {
         }
         // Old cleared claims are already in the broker's opening cash. Current
         // cash may legitimately change; only unqualified claims still need C0.
-        let explained = claimed_win
-            .iter()
-            .all(|claim| cleared.contains_key(&claim.token))
-            || (!runtime && self.claimed_cash_matches(collateral_atoms, &claimed_win));
+        let explained = if !runtime && super::checkpoint_1d6a::read_frozen().await?.is_some() {
+            // Both native consumers receive a frozen view whose cash has
+            // already been verified: by the slot equation or the F2 replay.
+            true
+        } else {
+            claimed_win.iter().all(|claim| cleared.contains_key(&claim.token))
+                || (!runtime && self.claimed_cash_matches(collateral_atoms, &claimed_win))
+        };
         Ok(ExplainedPositions {
             settled_zero,
             claimed_win,
@@ -679,6 +683,8 @@ impl PredictFunTrader {
         let mut totals: HashMap<String, (U256, U256)> = HashMap::new();
         for hash in hashes {
             if self.bound_orders.read().contains_key(&hash) {
+                anyhow::ensure!(super::checkpoint_1d6a::FROZEN_READ.try_with(|_| ()).is_err(),
+                    "CHECKPOINT_HISTORY_NOT_FRESH");
                 continue;
             }
             if !declared
@@ -688,6 +694,8 @@ impl PredictFunTrader {
                 anyhow::bail!("RECONCILIATION_REQUIRED:UNEXPLAINED_HISTORY");
             }
             if let Some(proven) = self.history_proven.read().get(&hash).cloned() {
+                anyhow::ensure!(super::checkpoint_1d6a::FROZEN_READ.try_with(|_| ()).is_err(),
+                    "CHECKPOINT_HISTORY_NOT_FRESH");
                 add_history_total(
                     &mut totals,
                     &proven.token,
@@ -752,6 +760,9 @@ impl PredictFunTrader {
                 })
             {
                 return Err(mismatch("TOKEN_MISMATCH").into());
+            }
+            if let Some(view) = super::checkpoint_1d6a::read_frozen().await? {
+                view.expiries.verify_order(self, &hash, &data, &market)?;
             }
             self.client.remember_market(&market);
             let side = match contract.side {
