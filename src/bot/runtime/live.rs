@@ -727,18 +727,14 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         } else {
             U256::ZERO
         };
-        // A controlled window's C0 is exactly the cash it accounts for. A
-        // different observed balance is refused before any order, so the window
-        // never trades first and then discovers an unclosable identity.
-        if controlled_budget.is_some_and(|budget| {
-            !super::live_accounting::cash_matches_budget_and_claims(
-                budget,
-                snapshot.collateral_atoms,
-                claim_cash,
-            )
-        }) {
-            anyhow::bail!("CASH_BUDGET_MISMATCH");
-        }
+        // A controlled window's C0 is exactly the cash it accounts for. The
+        // restart leaf holds the one rule: the declared budget plus explained
+        // claims, or the approved cash K of this one restart. Any other
+        // observed balance is refused before any order.
+        let restart_approval = broker.state.lock().live.controlled.as_ref()
+            .and_then(|run| run.options.restart_approval.clone());
+        let opening_cash = crate::service::predict_fun::account::manual_restart_1d6a::seed_cash(
+            restart_approval.as_ref(), controlled_budget, identity, &snapshot, claim_cash)?;
         if checked.is_some() && (!snapshot.positions.is_empty()
             || !super::live_accounting::startup_funded(startup_budget, snapshot.collateral_atoms))
         {
@@ -790,7 +786,8 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         super::live_control::record_account_read(&mut state, &snapshot, checked)?;
         state.live.baseline = Some(snapshot.clone());
         if let Some(run) = state.live.controlled.as_mut() {
-            run.opening_claim_cash = claim_cash;
+            run.opening_claim_cash = crate::service::predict_fun::account::manual_restart_1d6a
+                ::opening_claim_cash(opening_cash, claim_cash);
         }
         let event = checked.map(|checked| super::live_events::prepare_reconciliation(
             &state, &snapshot, checked.utc, "STARTUP", true, "NONE")).transpose()

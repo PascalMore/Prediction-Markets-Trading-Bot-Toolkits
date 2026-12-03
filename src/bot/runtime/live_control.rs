@@ -1894,6 +1894,7 @@ mod tests {
             deadline_at: Utc::now() + chrono::Duration::seconds(3600),
             budget_secs: 3600,
             params: crate::config::RunParameters::legacy(),
+            restart_approval: None,
             gas_policy: GasPolicy {
                 payer_address: "0x1111111111111111111111111111111111111111".into(),
                 minimum_balance_atoms: U256::ZERO,

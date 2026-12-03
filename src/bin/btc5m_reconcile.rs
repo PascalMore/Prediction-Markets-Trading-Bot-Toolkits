@@ -579,6 +579,11 @@ async fn run(args: Args) -> Result<(String, bool), Failure> {
         .ok()
         .flatten()
         .and_then(|settings| settings.budget_atoms().ok());
+    // The same one-shot restart approval the live child installs, read from the
+    // same public file. It only travels: the cash decision stays in the leaf.
+    let restart_approval = polymarket_toolkits::service::predict_fun::account
+        ::manual_restart_1d6a::for_native(&raw, &args.reconciled_orders)
+        .map_err(|refusal| Failure::input(refusal.code()))?;
     let rpc_url =
         parse_rpc_url(&args.rpc_url).map_err(|error| classify(&error.into(), "rpc_input"))?;
     run_confirmation_slot().install_context(RunContext {
@@ -586,6 +591,7 @@ async fn run(args: Args) -> Result<(String, bool), Failure> {
         reconciled_orders: args.reconciled_orders.clone(),
         rpc_url: Some(rpc_url),
         budget_atoms,
+        restart_approval,
     });
     // Missing or unusable credentials are input problems, never reads: the
     // cause is not echoed so no key material can escape.

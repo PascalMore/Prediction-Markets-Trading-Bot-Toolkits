@@ -354,6 +354,7 @@ async fn bare_buy_in_controlled_phase1_live_never_reaches_original_adapter() {
         deadline_at: Utc::now() + chrono::Duration::hours(1),
         budget_secs: 3600,
         params: crate::config::RunParameters::legacy(),
+        restart_approval: None,
         gas_policy: crate::config::controlled_live::GasPolicy {
             payer_address: identity.signer_address.clone(),
             minimum_balance_atoms: U256::from(1),
@@ -394,6 +395,7 @@ pub(super) fn risk_fixture() -> (Broker, Arc<crate::service::observation::Fixtur
         operations_mode: OperationsMode::Supervised, risk_window_id: "risk-window".into(),
         authorization_ref: "offline-only".into(), deadline_at: now + chrono::Duration::hours(1),
         budget_secs: 3600, params: crate::config::RunParameters::legacy(),
+        restart_approval: None,
         gas_policy: crate::config::controlled_live::GasPolicy {
             payer_address: identity.signer_address.clone(), minimum_balance_atoms: U256::from(1),
             maximum_consumption_atoms: U256::from(100),

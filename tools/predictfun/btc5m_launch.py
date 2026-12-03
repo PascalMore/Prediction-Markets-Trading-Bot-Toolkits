@@ -132,6 +132,101 @@ def _anchor_budget_atoms(public_config: Any) -> int | None:
     return params["budget"]
 
 
+RESTART_OLD_RUN = "btc5m-live-1d6a37813fbe4b7e"
+RESTART_BUDGET = 66872000000000000002
+RESTART_KEY = "manual_restart_1d6a"
+
+
+def _restart_approval(data: dict, now: dt.datetime) -> dict | None:
+    """Validate the one finite approval inside the original public config.
+
+    Its config digest covers the config excluding this section (no self hash).
+    This is an operator assertion under the existing deployment boundary, not a
+    signature service or an inference from account cash or historical net loss.
+    """
+    import btc5m_control as control
+    import btc5m_live_events as live
+    if RESTART_KEY not in data:
+        return None
+    approval = data[RESTART_KEY]
+    fields = ("old_run_id old_risk_window_id old_authorization_ref old_candidate_digest "
+              "old_activation_sha256 account_identity deployment_id asset candidate_identity "
+              "public_config_sha256 declared_orders run_id risk_window_id authorization_ref "
+              "attempt_id not_before expires_at known_entrances_not_concurrent old_loss_latched "
+              "other_hard_stop occupancy_known_clear verified_evidence_sha256 cash_atoms "
+              "old_risk_atoms remaining_loss_atoms").split()
+    if type(approval) is not dict or set(approval) != set(fields):
+        raise Refused("RESTART_APPROVAL_REQUIRED")
+    for key in ("old_run_id", "old_risk_window_id", "old_authorization_ref", "deployment_id",
+                "run_id", "risk_window_id", "authorization_ref", "attempt_id"):
+        if type(approval[key]) is not str or control.RUN_ID_PATTERN.fullmatch(approval[key]) is None:
+            raise Refused("RESTART_APPROVAL_DRIFT")
+    if (approval["old_run_id"] != RESTART_OLD_RUN
+            or approval["attempt_id"] != approval["run_id"]
+            or approval["run_id"] == approval["old_run_id"]
+            or approval["risk_window_id"] == approval["old_risk_window_id"]
+            or approval["authorization_ref"] == approval["old_authorization_ref"]):
+        raise Refused("RESTART_APPROVAL_REPLAYED")
+    candidate = approval["candidate_identity"]
+    if type(candidate) is not dict or set(candidate) != {"binary_sha256"}:
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    for digest in [candidate["binary_sha256"], *(approval[key] for key in (
+            "old_candidate_digest", "old_activation_sha256", "public_config_sha256",
+            "verified_evidence_sha256"))]:
+        if type(digest) is not str or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise Refused("RESTART_APPROVAL_DRIFT")
+    if approval["asset"] != {"collateral_symbol": "USDT", "collateral_decimals": 18, "chain_id": 56}:
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    account = approval["account_identity"]
+    if (type(account) is not dict or set(account) != set(live.ACCOUNT_ID_KEYS.split())
+            or account["venue"] != "PREDICT_FUN" or type(account["chain_id"]) is not int
+            or account["chain_id"] != 56 or account["account_mode"] != "predict-account"
+            or any(type(account[key]) is not str or live.ADDRESS.fullmatch(account[key]) is None
+                   for key in ("trading_address", "signer_address"))):
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    orders = approval["declared_orders"]
+    if (type(orders) is not list or not orders or len(set(orders)) != len(orders)
+            or any(type(order) is not str or ORDER_HASH.fullmatch(order) is None for order in orders)):
+        raise Refused("DECLARED_ORDERS_MISMATCH")
+    if (approval["known_entrances_not_concurrent"] is not True
+            or approval["occupancy_known_clear"] is not True
+            or approval["old_loss_latched"] is not False or approval["other_hard_stop"] is not False):
+        raise Refused("RESTART_OCCUPANCY_UNKNOWN")
+    begins, expires = _parse_time(approval["not_before"]), _parse_time(approval["expires_at"])
+    if not begins <= now < expires:
+        raise Refused("RESTART_APPROVAL_EXPIRED")
+    public = {key: value for key, value in data.items() if key != RESTART_KEY}
+    if hashlib.sha256(_canonical(public)).hexdigest() != approval["public_config_sha256"]:
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    cash, old_risk, remaining = (_atoms(approval[key]) for key in
+                                ("cash_atoms", "old_risk_atoms", "remaining_loss_atoms"))
+    params = control.parameters(data)
+    if (params is None or params["budget"] != RESTART_BUDGET or cash < RESTART_BUDGET
+            or cash >= 2 ** 256 or not 0 < old_risk < MAX_LOSS_ATOMS
+            or remaining != (MAX_LOSS_ATOMS - old_risk) // 10 ** 12 * 10 ** 12
+            or remaining <= 0 or remaining != params["loss"]):
+        raise Refused("RESTART_RISK_NOT_EXPRESSIBLE")
+    return approval
+
+
+def _restart_binding(approval: dict | None, args: argparse.Namespace, account: dict,
+                     identity: dict) -> None:
+    """Bind the launch to its old guard and exactly one new attempt before writes."""
+    if approval is None:
+        if args.old_run == RESTART_OLD_RUN:
+            raise Refused("RESTART_APPROVAL_REQUIRED")
+        return
+    expected = {"old_run_id": args.old_run, "old_risk_window_id": args.old_risk_window,
+                "old_authorization_ref": args.old_authorization_ref,
+                "old_candidate_digest": args.old_digest, "run_id": args.run_id,
+                "risk_window_id": args.risk_window_id, "authorization_ref": args.authorization_ref,
+                "attempt_id": args.run_id, "deployment_id": args.deployment_id,
+                "account_identity": account, "declared_orders": list(args.declared_order or ())}
+    if (any(approval[key] != value for key, value in expected.items())
+            or approval["candidate_identity"]["binary_sha256"] != identity["binary_sha256"]):
+        raise Refused("RESTART_APPROVAL_DRIFT")
+
+
 def preflight(config_path: Path, reconciliation_path: Path, *,
               now: dt.datetime,
               declared_orders: list[str] | None = None) -> dict[str, Any]:
@@ -191,7 +286,18 @@ def preflight(config_path: Path, reconciliation_path: Path, *,
     age = (now - observed).total_seconds()
     if not 0 <= age <= MAX_RECONCILIATION_AGE_SECONDS:
         raise Refused("STALE_RECONCILIATION")
-    if cash != params["budget"] + claimed:
+    approval = _restart_approval(data, now)
+    if approval is not None:
+        observed_identity = reconciliation.get("account_identity")
+        expected_identity = {key: value for key, value in approval["account_identity"].items()
+                             if key != "venue"}
+        if (not _restart_identity_matches(observed_identity, expected_identity)
+                or explained != approval["declared_orders"]):
+            raise Refused("RESTART_APPROVAL_DRIFT")
+        expected_cash = _atoms(approval["cash_atoms"])
+    else:
+        expected_cash = params["budget"] + claimed
+    if cash != expected_cash:
         raise Refused("CASH_BUDGET_MISMATCH")
     if gas < MIN_GAS_ATOMS:
         raise Refused("GAS_BELOW_MINIMUM")
@@ -283,6 +389,7 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
     windows = identity_windows(args, started)
     data = checked["data"]
     identity = candidate_identity()
+    _restart_binding(_restart_approval(data, now), args, account, identity)
     activation = {"schema_version": "btc5m-live-activation/1",
                   "authorization_ref": windows["authorization_ref"],
                   "risk_window_id": windows["risk_window_id"],
@@ -1063,6 +1170,21 @@ def _reconciled_identity_matches(value: Any) -> bool:
     return True
 
 
+def _restart_identity_matches(observed: Any, expected: dict) -> bool:
+    """Compare validated fixed identities without changing native checksum spelling."""
+    import btc5m_live_events as live
+    try:
+        live.exact(observed, "chain_id account_mode trading_address signer_address")
+        live.require(type(observed['chain_id']) is int)
+        live.require(all(type(observed[key]) is str and live.ADDRESS.fullmatch(observed[key])
+                         for key in ('trading_address', 'signer_address')))
+    except live.LiveInvalid:
+        return False
+    normalized = lambda item: {key: value.lower() if key.endswith('_address') else value
+                               for key, value in item.items()}
+    return normalized(observed) == normalized(expected)
+
+
 def _cash_snapshot(value: dict, orders: list[str], *, require_complete: bool) -> tuple[int, int]:
     """Validate native read facts before deriving the exact new accounting C0."""
     if (value.get("read_only") is not True
@@ -1130,6 +1252,35 @@ def _pre_send_fresh(result: dict, output: Path, orders: list[str], stopped: dict
         raise Refused('RECONCILIATION_FACTS') from None
 
 
+def _restart_fresh(result: dict, output: Path, config: Path, orders: list[str],
+                   earliest: dt.datetime | None = None) -> dict:
+    """Require one complete, independent native sample of approved K, not CLI cash."""
+    import btc5m_live_events as live
+    if type(result.get("exit_code")) is not int or result["exit_code"] != 0:
+        raise Refused("RECONCILIATION_NOT_COMPLETE")
+    value = live.strict_json(live._read_file(output, 1024 * 1024))
+    if _canonical(value) != _canonical(result["projection"]):
+        raise Refused("RECONCILIATION_DRIFT")
+    observation = value["observation"]
+    started, finished = (_parse_time(observation[key]) for key in ("started_at", "finished_at"))
+    now = dt.datetime.now(dt.timezone.utc)
+    if not (earliest or started) <= started <= finished <= now:
+        raise Refused("STALE_RECONCILIATION")
+    # Preserve the native original read's time limit and preflight freshness.
+    if (finished - started).total_seconds() > 300:
+        raise Refused("STALE_RECONCILIATION")
+    cash, _claims = _cash_snapshot(value, orders, require_complete=True)
+    import btc5m_control as control
+    data = control.read_public_config(config)
+    approval = _restart_approval(data, now)
+    if approval is None or cash != _atoms(approval["cash_atoms"]):
+        raise Refused("CASH_BUDGET_MISMATCH")
+    expected = {key: item for key, item in approval["account_identity"].items() if key != "venue"}
+    if not _restart_identity_matches(value.get("account_identity"), expected):
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    return value
+
+
 def prepare_account(args: argparse.Namespace, directory: Path, environment: dict,
                    stopped: dict[str, Any] | None = None) -> None:
     """Two fixed native reads, exact C0 and one declaration list; no order calls."""
@@ -1138,6 +1289,11 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
     import btc5m_live_guard as guard
     import btc5m_payout_recovery as payout_recovery
     data = control.read_public_config(Path(args.config))
+    restart = _restart_approval(data, dt.datetime.now(dt.timezone.utc))
+    if (getattr(args, "old_run", None) == RESTART_OLD_RUN
+            or (stopped is not None and stopped["kind"] == "MANUAL_RESTART")) and restart is None:
+        raise Refused("RESTART_APPROVAL_REQUIRED")
+    original_settings = data.get("controlled_run")
     data["bot"].update(enable_trading=True, mock_trading=False)
     data.pop("controlled_paper", None)
     settings = data.pop("controlled_run", {})
@@ -1167,15 +1323,21 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
         if (stopped["kind"] in {"FILLED_INVENTORY", "PAYOUT_AUDIT", "ACCOUNT_READ", "EXECUTION_AUDIT"}
                 and int(stopped["recovery"]["net_loss_atoms"]) >= control.parameters(data)["loss"]):
             raise Refused("HISTORY_REQUIRES_TAKEOVER")
+    if restart is not None:
+        data["controlled_run"] = original_settings
+        _restart_approval(data, dt.datetime.now(dt.timezone.utc))
     first_config = directory / "account-read-config.json"
     live._create_file(first_config, live.canonical(data) + b"\n")
     first_path = directory / "reconciliation-pass-1.json"
-    first_started = dt.datetime.now(dt.timezone.utc) if anchored else None
+    first_started = dt.datetime.now(dt.timezone.utc) if anchored or restart else None
     fresh_digests: list[str] = []
     first = control.local_signer.reconcile_account(
         first_config, args.rpc_url, args.declared_order, first_path, environment=environment)
     first_value = first["projection"]
-    if anchored is not None and first_started is not None:
+    if restart is not None:
+        first_value = _restart_fresh(first, first_path, first_config, args.declared_order, first_started)
+        budget = settings["budget_usdt"]
+    elif anchored is not None and first_started is not None:
         first_digest, first_value = _pre_send_fresh(first, first_path, args.declared_order,
                                                     anchored, first_started)
         fresh_digests.append(first_digest)
@@ -1209,11 +1371,16 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
     config = directory / "public-config.json"
     live._create_file(config, live.canonical(data) + b"\n")
     second_path = directory / "reconciliation-pass-2.json"
-    second_started = dt.datetime.now(dt.timezone.utc) if anchored else None
+    second_started = dt.datetime.now(dt.timezone.utc) if anchored or restart else None
     second = control.local_signer.reconcile_account(
         config, args.rpc_url, args.declared_order, second_path, environment=environment)
     value = second["projection"]
-    if anchored is not None and second_started is not None:
+    if restart is not None:
+        value = _restart_fresh(second, second_path, config, args.declared_order,
+                               max(second_started, _parse_time(first_value["observation"]["finished_at"])))
+        if first_path.read_bytes() == second_path.read_bytes():
+            raise Refused("STALE_RECONCILIATION")
+    elif anchored is not None and second_started is not None:
         second_digest, value = _pre_send_fresh(second, second_path, args.declared_order, anchored,
             max(second_started, _parse_time(first_value["observation"]["finished_at"])))
         if second_digest in fresh_digests:
@@ -1279,6 +1446,9 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
     import btc5m_live_events as live
     import btc5m_live_guard as guard
 
+    source_data = control.read_public_config(Path(args.config))
+    if (args.old_run == RESTART_OLD_RUN or RESTART_KEY in source_data) and not args.auto_prepare:
+        raise Refused("RESTART_TWO_NATIVE_READS_REQUIRED")
     if args.auto_prepare:
         import uuid
         args.run_id = args.run_id or "btc5m-live-" + uuid.uuid4().hex[:16]
@@ -1359,7 +1529,22 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
             raise Refused("STORAGE_BINDING")
         stopped = None
         if args.auto_prepare:
-            if existing["run_id"] == "btc5m-live-4d0577d73dee4106":
+            restart = _restart_approval(source_data, now)
+            if existing["run_id"] == RESTART_OLD_RUN or restart is not None:
+                if restart is None:
+                    raise Refused("RESTART_APPROVAL_REQUIRED")
+                args.deployment_id = args.deployment_id or binding["deployment_id"]
+                if args.declared_order is None:
+                    args.declared_order = list(restart["declared_orders"])
+                _restart_binding(restart, args, account, control.public_identity({}, live=True))
+                if hashlib.sha256(old_bytes).hexdigest() != restart["old_activation_sha256"]:
+                    raise Refused("RESTART_APPROVAL_DRIFT")
+                # This one manually checked takeover is not an old automated
+                # recovery qualification. Native readers still prove all old
+                # orders final, settled and paid before any activation or CAS.
+                stopped = {"kind": "MANUAL_RESTART", "orders": list(restart["declared_orders"]),
+                           "budget_atoms": RESTART_BUDGET}
+            elif existing["run_id"] == "btc5m-live-4d0577d73dee4106":
                 stopped = _stopped_window(existing, account, old_bytes=old_bytes, now=now)
             else:
                 stopped = _stopped_window(existing, account)

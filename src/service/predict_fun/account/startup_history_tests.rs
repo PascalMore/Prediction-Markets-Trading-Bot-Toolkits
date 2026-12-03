@@ -135,6 +135,7 @@ pub(crate) struct HistoryTransport {
     pub(crate) calls: Lock<Vec<String>>,
     pub(crate) fault: Lock<&'static str>,
     cash: Lock<Option<U256>>,
+    gas: Lock<Option<U256>>,
     positions: std::sync::atomic::AtomicUsize,
     hashes: Vec<String>,
 }
@@ -162,6 +163,11 @@ impl SyntheticTransport for HistoryTransport {
         self.inner.auth_token()
     }
     fn rpc(&self, method: &str, params: &Value) -> Result<Value, VenueError> {
+        if method == "eth_getBalance" {
+            if let Some(gas) = *self.gas.lock() {
+                return Ok(json!(format!("0x{gas:x}")));
+            }
+        }
         if method == "eth_call"
             && params[0]["data"]
                 .as_str()
@@ -321,11 +327,69 @@ pub(crate) async fn history_fixture(
         calls: Lock::new(vec![]),
         fault: Lock::new(""),
         cash: Lock::new(None),
+        gas: Lock::new(None),
         positions: Default::default(),
         hashes: hashes.to_vec(),
     });
     Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(transport.clone());
     (trader, transport, hashes)
+}
+
+pub(crate) fn restart_entry_trader(
+    transport: Arc<HistoryTransport>, orders: &[String],
+) -> PredictFunTrader {
+    let (mut trader, _) = super::tests::synthetic_trader("fills");
+    *transport.gas.lock() = Some(U256::from(3_000_000_000_000_000u128));
+    Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(transport);
+    trader.run_context.write().as_mut().unwrap().reconciled_orders = orders.to_vec();
+    trader
+}
+
+/// Test-only explicit installation from the Python entry's prepared public bytes.
+pub(crate) fn install_restart_entry_context(
+    trader: &PredictFunTrader, budget: U256,
+    approval: super::manual_restart_1d6a::RestartApproval, orders: &[String],
+) {
+    let mut context = trader.run_context.write();
+    let context = context.as_mut().unwrap();
+    assert_eq!(context.reconciled_orders, orders);
+    context.budget_atoms = Some(budget);
+    context.restart_approval = Some(approval);
+}
+
+/// Bind only the synthetic R24 fixture through the same raw-config consumer.
+pub(crate) async fn restart_1d6a_fixture() -> (
+    PredictFunTrader, Arc<HistoryTransport>,
+    super::manual_restart_1d6a::RestartApproval, crate::config::RunParameters,
+) {
+    use super::manual_restart_1d6a as restart;
+    let (trader, transport, hashes) = history_fixture("history_claimed_win").await;
+    let mut wire = restart::tests::approval();
+    let identity = trader.identity();
+    wire["account_identity"] = json!({
+        "venue": "PREDICT_FUN", "chain_id": identity.chain_id,
+        "account_mode": "predict-account", "trading_address": identity.trading_address,
+        "signer_address": identity.signer_address,
+    });
+    wire["declared_orders"] = json!(hashes);
+    wire["run_id"] = json!("risk-test");
+    wire["attempt_id"] = json!("risk-test");
+    wire["risk_window_id"] = json!("risk-window");
+    wire["authorization_ref"] = json!("offline-only");
+    wire["cash_atoms"] = json!("95380000000000000000");
+    wire["not_before"] = json!((chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339());
+    wire["expires_at"] = json!((chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339());
+    let raw = restart::tests::public_raw(Some(wire), "66.872000000000000002", 13.0618);
+    let params = crate::config::RunParameters::from_raw(&raw).unwrap();
+    let approval = restart::for_live(&raw, &hashes, "risk-test", "risk-window", "offline-only")
+        .unwrap().unwrap();
+    {
+        let mut context = trader.run_context.write();
+        let context = context.as_mut().unwrap();
+        context.budget_atoms = Some(params.budget);
+        context.restart_approval = Some(approval.clone());
+    }
+    (trader, transport, approval, params)
 }
 
 #[tokio::test]

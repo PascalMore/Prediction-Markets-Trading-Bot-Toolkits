@@ -445,7 +445,7 @@ impl PredictFunTrader {
         history: &HashMap<String, U256>,
         observed: &HashMap<String, U256>,
         collateral_atoms: U256,
-        runtime: bool,
+        read: manual_restart_1d6a::PositionRead,
     ) -> anyhow::Result<ExplainedPositions> {
         let cleared = self.cleared_history(history, observed)?;
         if observed
@@ -488,7 +488,8 @@ impl PredictFunTrader {
         let explained = claimed_win
             .iter()
             .all(|claim| cleared.contains_key(&claim.token))
-            || (!runtime && self.claimed_cash_matches(collateral_atoms, &claimed_win));
+            || (read == manual_restart_1d6a::PositionRead::Startup
+                && self.claimed_cash_matches(collateral_atoms, &claimed_win));
         Ok(ExplainedPositions {
             settled_zero,
             claimed_win,
@@ -497,21 +498,16 @@ impl PredictFunTrader {
         })
     }
 
+    /// The opening cash rule, delegated to the restart leaf: the old rule is
+    /// the declared budget plus the claims the read explained; an approved
+    /// restart is its approved cash `K` alone, because the old payouts already
+    /// landed inside it.
     fn claimed_cash_matches(&self, collateral_atoms: U256, claims: &[ClaimedWin]) -> bool {
-        let Some(budget) = self
-            .run_context
-            .read()
-            .as_ref()
-            .and_then(|context| context.budget_atoms)
-        else {
-            return false;
-        };
-        let Some(claimed) = claims.iter().try_fold(U256::ZERO, |total, claim| {
-            total.checked_add(claim.claim_atoms)
-        }) else {
-            return false;
-        };
-        budget.checked_add(claimed) == Some(collateral_atoms)
+        let context = self.run_context.read();
+        let Some(context) = context.as_ref() else { return false };
+        manual_restart_1d6a::opening_cash_matches(
+            context.restart_approval.as_ref(), context.budget_atoms, &self.identity(),
+            claims, collateral_atoms, chrono::Utc::now())
     }
 
     pub(super) async fn official_settlement(

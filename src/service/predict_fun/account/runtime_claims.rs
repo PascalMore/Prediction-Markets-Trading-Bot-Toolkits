@@ -782,7 +782,7 @@ impl PredictFunTrader {
                 .filter(|(_, amount)| !amount.is_zero()).cloned().collect();
             let (collateral_atoms, gas_atoms) = chain.balances().await?;
             let mut explanation = self.explain_positions_mode(
-                &history.totals, &observed, collateral_atoms, closed.is_some(),
+                &history.totals, &observed, collateral_atoms, super::manual_restart_1d6a::read_scope(closed.is_some()),
             ).await?;
             let inspect_lag = closed.is_some() && POSITION_LAG_READ.try_with(|_| ()).is_ok();
             let frozen_owner = LAG_OWNER.try_with(Clone::clone).ok().flatten();

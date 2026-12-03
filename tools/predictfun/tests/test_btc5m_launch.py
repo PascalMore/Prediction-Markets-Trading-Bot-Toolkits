@@ -208,6 +208,344 @@ def test_launch_orders_qualification_rotation_secret_and_one_child(tmp_path):
     assert launch.identity_windows(args, NOW)['operations_mode'] == 'unattended'
 
 
+def test_restart_only_1d6a_missing_approval_cannot_use_normal_launch(tmp_path):
+    """The fixed old-window marker must require approval even with balanced cash."""
+    data = configured()
+    data['controlled_run']['budget_usdt'] = '66.872000000000000002'
+    config, record = write(tmp_path, data=data,
+                           facts=reconciliation(cash='66872000000000000002'))
+    args = arguments(config, record, old_run='btc5m-live-1d6a37813fbe4b7e')
+    barrier = {'state': 'ARMED', 'run_id': args.old_run,
+               'risk_window_id': args.old_risk_window,
+               'authorization_ref': args.old_authorization_ref,
+               'candidate_digest': args.old_digest}
+    calls = []
+    # All collaborators are in memory; a regression cannot write or send.
+    with pytest.raises(launch.Refused):
+        launch.launch(
+            args, now=NOW,
+            fetch_account=lambda: {'venue': 'PREDICT_FUN', 'chain_id': 56,
+                'account_mode': 'predict-account', 'trading_address': '0x' + '1' * 40,
+                'signer_address': '0x' + '2' * 40},
+            read_barrier=lambda address: barrier,
+            rotate_barrier=lambda value: calls.append('rotate'),
+            write_activation=lambda value: calls.append('activation'),
+            write_evidence=lambda name, value: calls.append(name),
+            controller=lambda command, environment: calls.append('child') or {'launcher_exit': 0},
+            read_secret=lambda: calls.append('secret') or {},
+            candidate_identity=lambda: {'binary_sha256': 'b' * 64},
+            validate=lambda *values: None)
+    assert not calls, 'missing approval must stop before durable actions or dispatch'
+
+
+def restart_only_cash_fixture():
+    """Synthetic approval only; no production K, U, account or authorization."""
+    import hashlib
+    data = configured()
+    data['controlled_run']['budget_usdt'] = '66.872000000000000002'
+    data['strategies']['limits']['max_loss_usd'] = 13.0618
+    account = {'venue': 'PREDICT_FUN', 'chain_id': 56, 'account_mode': 'predict-account',
+               'trading_address': '0x' + '1' * 40, 'signer_address': '0x' + '2' * 40}
+    data['manual_restart_1d6a'] = {
+        'old_run_id': 'btc5m-live-1d6a37813fbe4b7e',
+        'old_risk_window_id': 'synthetic-old-window',
+        'old_authorization_ref': 'synthetic-old-auth', 'old_candidate_digest': 'a' * 64,
+        'old_activation_sha256': 'c' * 64, 'account_identity': account,
+        'deployment_id': 'synthetic-deployment',
+        'asset': {'collateral_symbol': 'USDT', 'collateral_decimals': 18,
+                  'chain_id': 56},
+        'candidate_identity': {'binary_sha256': 'b' * 64},
+        'declared_orders': ['0x' + 'd' * 64],
+        'run_id': 'synthetic-restart-run', 'risk_window_id': 'synthetic-restart-window',
+        'authorization_ref': 'synthetic-restart-auth', 'attempt_id': 'synthetic-restart-run',
+        'not_before': (NOW - dt.timedelta(minutes=1)).isoformat(),
+        'expires_at': (NOW + dt.timedelta(minutes=5)).isoformat(),
+        'known_entrances_not_concurrent': True, 'old_loss_latched': False,
+        'other_hard_stop': False, 'occupancy_known_clear': True,
+        'verified_evidence_sha256': 'e' * 64,
+        'cash_atoms': '70000000000000000003',
+        'old_risk_atoms': '6938200000000000000',
+        'remaining_loss_atoms': '13061800000000000000'}
+    stable = {key: value for key, value in data.items() if key != launch.RESTART_KEY}
+    data['manual_restart_1d6a']['public_config_sha256'] = hashlib.sha256(launch._canonical(stable)).hexdigest()
+    facts = reconciliation(cash=data['manual_restart_1d6a']['cash_atoms'])
+    facts['account_identity'] = {key: value for key, value in account.items() if key != 'venue'}
+    facts['account']['positions'] = []
+    facts['account']['claimed_win'] = [{
+        'token': '77', 'market_id': 1, 'oracle_status': 'RESOLVED',
+        'trading_status': 'CLOSED', 'outcome_status': 'WON',
+        'payout_millionths': 1000000, 'inventory_atoms': '1000000000000000000',
+        'claim_atoms': '1000000000000000000'}]
+    facts['account']['settled_zero'] = []
+    facts['reconciliation']['declared_orders'] = data['manual_restart_1d6a']['declared_orders']
+    return data, facts
+
+
+def test_restart_only_1d6a_preflight_uses_approved_k_not_budget_plus_old_claim(tmp_path):
+    """K is independent of B and old payout; native history facts remain present."""
+    data, facts = restart_only_cash_fixture()
+    config, record = write(tmp_path, data=data, facts=facts)
+    checked = launch.preflight(config, record, now=NOW,
+                               declared_orders=data['manual_restart_1d6a']['declared_orders'])
+    assert checked['params']['budget'] == 66872000000000000002
+    assert checked['params']['loss'] == 13061800000000000000
+    assert json.loads(config.read_text()) == data
+    assert json.loads(record.read_text())['account']['claimed_win'] == facts['account']['claimed_win']
+
+
+@pytest.mark.parametrize('delta', [-1, 1])
+def test_restart_only_1d6a_preflight_refuses_one_atom_k_drift(tmp_path, delta):
+    data, facts = restart_only_cash_fixture()
+    facts['account']['collateral_atoms'] = str(int(data['manual_restart_1d6a']['cash_atoms']) + delta)
+    config, record = write(tmp_path, data=data, facts=facts)
+    with pytest.raises(launch.Refused):
+        launch.preflight(config, record, now=NOW,
+                         declared_orders=data['manual_restart_1d6a']['declared_orders'])
+
+
+def test_restart_only_1d6a_native_read_must_carry_the_same_approved_k(tmp_path):
+    """Each native read must return exactly K, never B plus the old payout."""
+    import hashlib
+    data, _ = restart_only_cash_fixture()
+    now = dt.datetime.now(dt.timezone.utc)
+    account = launch.account_identity()
+    approval = data['manual_restart_1d6a']
+    approval['account_identity'] = dict(account)
+    approval['not_before'] = (now - dt.timedelta(minutes=1)).isoformat()
+    approval['expires_at'] = (now + dt.timedelta(minutes=5)).isoformat()
+    approval['public_config_sha256'] = hashlib.sha256(launch._canonical(
+        {key: value for key, value in data.items() if key != launch.RESTART_KEY})).hexdigest()
+    config = tmp_path / 'config.json'
+    config.write_text(json.dumps(data))
+    path = tmp_path / 'reconciliation-pass-1.json'
+
+    def native(cash, *, finished=None, orders=None):
+        finished = finished or now
+        return {'read_only': True,
+                'account_identity': {key: value for key, value in account.items()
+                                     if key != 'venue'},
+                'reconciliation': {'complete': True, 'positions_match_history': True,
+                                   'declared_orders': approval['declared_orders']
+                                   if orders is None else orders},
+                'account': {'pagination_complete': True, 'positions_explained': True,
+                            'open_orders': [], 'positions': [],
+                            'collateral_atoms': cash, 'gas_atoms': '3000000000000000',
+                            'claimed_win': facts_claim(), 'settled_zero': []},
+                'observation': {'started_at': (finished - dt.timedelta(seconds=20)).isoformat(),
+                                'finished_at': finished.isoformat()}}
+
+    def facts_claim():
+        return [{'token': '77', 'market_id': 1, 'oracle_status': 'RESOLVED',
+                 'trading_status': 'CLOSED', 'outcome_status': 'WON',
+                 'payout_millionths': 1000000, 'inventory_atoms': '1000000000000000000',
+                 'claim_atoms': '1000000000000000000'}]
+
+    def check(value):
+        path.write_text(json.dumps(value))
+        return launch._restart_fresh({'exit_code': 0, 'projection': value}, path, config,
+                                     approval['declared_orders'])
+
+    assert check(native(approval['cash_atoms']))['account']['collateral_atoms'] == approval['cash_atoms']
+    # The old rule would want B + claim here; K alone is the opened cash.
+    assert int(approval['cash_atoms']) != 66872000000000000002 + 1000000000000000000
+    for drift in (-1, 1):
+        with pytest.raises(launch.Refused) as refused:
+            check(native(str(int(approval['cash_atoms']) + drift)))
+        assert refused.value.reason == 'CASH_BUDGET_MISMATCH'
+    with pytest.raises(launch.Refused) as refused:
+        check(native(approval['cash_atoms'], finished=now - dt.timedelta(hours=1)))
+    assert refused.value.reason == 'STALE_RECONCILIATION'
+    with pytest.raises(launch.Refused) as refused:
+        check(native(approval['cash_atoms'], orders=[]))
+    assert refused.value.reason == 'RECONCILIATION_FACTS'
+
+
+def test_restart_only_1d6a_original_main_two_reads_then_one_controller(native_main, monkeypatch):
+    _restart_only_main_chain(native_main, monkeypatch)
+
+
+def test_restart_only_1d6a_checksum_binding_rejects_real_identity_drift():
+    """Address case is not identity drift; type/shape/account changes still are."""
+    expected = {key: value for key, value in launch.account_identity().items() if key != 'venue'}
+    observed = {**expected, 'signer_address': '0x' + expected['signer_address'][2:].upper()}
+    assert launch._restart_identity_matches(observed, expected)
+    for changed in (
+        {**observed, 'chain_id': '56'}, {**observed, 'chain_id': 56.0},
+        {**observed, 'chain_id': True}, {**observed, 'account_mode': 'eoa'},
+        {**observed, 'signer_address': '0x' + '1' * 40},
+        {**observed, 'trading_address': '0x' + '2' * 40},
+        {**observed, 'venue': 'PREDICT_FUN'},
+        {key: value for key, value in observed.items() if key != 'chain_id'}, None,
+    ):
+        assert not launch._restart_identity_matches(changed, expected)
+
+
+def test_restart_only_1d6a_native_entry_chain(native_main, monkeypatch):
+    """Real Python reconcile launcher -> lib-test reader twice -> original seed."""
+    import os
+    binary = os.environ.get('R24_NATIVE_TEST_BINARY')
+    if not binary:
+        pytest.skip('requires the explicitly built isolated native test binary')
+    _restart_only_main_chain(native_main, monkeypatch, Path(binary))
+
+
+def _restart_only_main_chain(native_main, monkeypatch, native_binary=None):
+    """Original entry/lock/files/CAS/controller; external boundaries are explicit."""
+    import hashlib
+    import btc5m_control as control
+    import btc5m_live_events as live
+    env = native_main
+    data, _ = restart_only_cash_fixture()
+    approval = data[launch.RESTART_KEY]
+    native_receipts = []
+    if native_binary is not None:
+        import os
+        import subprocess
+        selector = 'bot::runtime::live_control::startup_history::r24_entry_native_probe'
+        native_log = env.config.parent / 'native-invocations.jsonl'
+
+        native_argv = [str(native_binary), '--ignored', '--exact', selector, '--nocapture']
+        native_process = subprocess.Popen(native_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True, bufsize=1)
+        native_output = []
+        env.cleanup(lambda: native_process.kill() if native_process.poll() is None else None)
+
+        def response():
+            import select
+            while True:
+                assert select.select([native_process.stdout], [], [], 90)[0], 'native test timeout'
+                line = native_process.stdout.readline()
+                native_output.append(line)
+                assert line, ''.join(native_output)
+                if line.startswith('R24_RESPONSE='):
+                    return json.loads(line.removeprefix('R24_RESPONSE='))
+
+        def probe(operation, config, output):
+            native_process.stdin.write(json.dumps({'operation': operation, 'config': str(config),
+                                                   'output': str(output)}) + '\n')
+            native_process.stdin.flush()
+            assert response() == {'complete': True}
+            with native_log.open('a') as stream:
+                stream.write(json.dumps({'argv': native_argv, 'cwd': str(Path.cwd()),
+                    'operation': operation, 'config': str(config), 'output': str(output),
+                    'request_ack': True, 'process_exit': 'recorded after EOF'}) + '\n')
+            return json.loads(output.read_text())
+
+        metadata = response()
+        monkeypatch.setattr(control.local_signer, 'TRADING_ADDRESS', metadata['trading_address'])
+        monkeypatch.setattr(control.local_signer, 'SIGNER', metadata['signer_address'])
+        monkeypatch.setattr(live, 'TRADING_ADDRESS', metadata['trading_address'].lower())
+        monkeypatch.setattr(live, 'SIGNER_ADDRESS', metadata['signer_address'].lower())
+        env.account.update(trading_address=metadata['trading_address'].lower(),
+                           signer_address=metadata['signer_address'].lower())
+        env.collection.record['scope'].update(env.account)
+        import btc5m_live_guard as guard
+        env.collection.record['_id'] = guard.scope_id(env.account)
+        activation = json.loads(env.activation.read_text())
+        activation['account_identity'] = env.account
+        env.activation.write_text(json.dumps(activation))
+        approval.update(declared_orders=metadata['orders'], cash_atoms='95380000000000000000')
+    now = dt.datetime.now(dt.timezone.utc)
+    old = env.collection.record
+    assert old is not None
+    old['run_id'] = launch.RESTART_OLD_RUN
+    old_activation = json.loads(env.activation.read_bytes())
+    env.activation.write_bytes(json.dumps(old_activation).encode())
+    old_bytes = env.activation.read_bytes()
+    approval.update(old_run_id=old['run_id'], old_risk_window_id=old['risk_window_id'],
+                    old_authorization_ref=old['authorization_ref'],
+                    old_candidate_digest=old['candidate_digest'],
+                    old_activation_sha256=hashlib.sha256(old_bytes).hexdigest(),
+                    account_identity=env.account, deployment_id='dep-1',
+                    run_id='btc5m-unattended-live-012',
+                    attempt_id='btc5m-unattended-live-012',
+                    risk_window_id='btc5m-unattended-24h-20261122-012',
+                    authorization_ref='pascal-unattended-24h-20261122-012',
+                    not_before=(now - dt.timedelta(minutes=1)).isoformat(),
+                    expires_at=(now + dt.timedelta(minutes=5)).isoformat())
+    approval['public_config_sha256'] = hashlib.sha256(launch._canonical(
+        {key: value for key, value in data.items() if key != launch.RESTART_KEY})).hexdigest()
+    env.config.write_text(json.dumps(data))
+    # The deployed identity lookup is an external boundary in this offline
+    # filesystem, not a production pin update or a claim about deployed bytes.
+    identity = {'main_head': 'a' * 40, 'bot_head': 'b' * 40,
+                'binary_sha256': 'b' * 64,
+                'files': {'src/main.rs': hashlib.sha256((control.BOT / 'src/main.rs').read_bytes()).hexdigest()}}
+    monkeypatch.setattr(control, 'public_identity', lambda *a, **k: identity)
+    reads = []
+
+    def read(config, rpc, orders, output, *, environment):
+        observed = dt.datetime.now(dt.timezone.utc)
+        facts = restart_only_cash_fixture()[1]
+        facts.pop('finished_at')
+        facts['account_identity'] = {key: value for key, value in env.account.items() if key != 'venue'}
+        facts['observation'] = {'started_at': observed.isoformat(), 'finished_at': observed.isoformat()}
+        assert control.parameters(control.read_public_config(config))['budget'] == launch.RESTART_BUDGET
+        assert orders == approval['declared_orders']
+        output.write_bytes(live.canonical(facts))
+        reads.append((config, output))
+        return {'projection': facts, 'exit_code': 0}
+
+    if native_binary is None:
+        monkeypatch.setattr(control.local_signer, 'reconcile_account', read)
+    else:
+        # Test executable/argv adapter only. The original Python validation,
+        # child environment, process status and projection reader remain active.
+        # This is a lib-test harness, explicitly not btc5m_reconcile release CLI.
+        real_subprocess_run = subprocess.run
+        monkeypatch.setattr(control.local_signer, 'REPORT_ROOT', env.config.parent)
+        monkeypatch.setattr(control.local_signer, 'RECONCILE_BINARY', native_binary)
+        monkeypatch.setattr(control.local_signer, 'RECONCILE_SHA256',
+                            hashlib.sha256(native_binary.read_bytes()).hexdigest())
+
+        def native_exec(command, **kwargs):
+            if command[0] == str(native_binary) and '--config' in command:
+                config = Path(command[command.index('--config') + 1])
+                output = Path(command[command.index('--output') + 1])
+                assert command.count('--predict-reconciled-order') == len(approval['declared_orders'])
+                native_receipts.append(probe('read', config, output))
+                reads.append((config, output))
+                return subprocess.CompletedProcess(command, 0)
+            return real_subprocess_run(command, **kwargs)
+
+        monkeypatch.setattr(subprocess, 'run', native_exec)
+
+        def child(command, **kwargs):
+            env.calls.append('child')
+            env.children.append((command, kwargs))
+            config = Path(command[command.index('--config') + 1])
+            native_receipts.append(probe('seed', config, env.config.parent / 'native-seed.json'))
+            return SimpleNamespace(poll=lambda: 0)
+
+        monkeypatch.setattr(control, 'run', lambda argv, **kwargs: env.real_run(argv, popen=child, **kwargs))
+    argv = ['--config', str(env.config), '--auto-prepare',
+            '--run-id', approval['run_id'], '--risk-window-id', approval['risk_window_id'],
+            '--authorization-ref', approval['authorization_ref'], '--evidence-root', str(env.root)]
+    result = launch._main(launch.build_parser().parse_args(argv))
+    assert result['facts']['launcher_exit'] == 0
+    assert len(reads) == 2
+    assert env.calls == ['delete', 'arm', 'child']
+    assert len(env.children) == 1
+    prepared = json.loads(reads[-1][0].read_bytes())
+    assert prepared == data, 'approved public config must not be rewritten or rebalanced'
+    assert launch.main(argv) == 1, 'same attempt must never be replayed'
+    assert len(env.children) == 1 and len(reads) == 2
+    if native_binary is not None:
+        native_process.stdin.close()
+        assert native_process.wait(timeout=90) == 0
+        native_output.append(native_process.stdout.read())
+        assert '1 passed; 0 failed' in ''.join(native_output)
+        print('R24_NATIVE_TEST_EXIT=0\n' + ''.join(native_output))
+        assert len(native_receipts) == 3
+        assert [r['test_receipt']['operation'] for r in native_receipts] == ['read', 'read', 'seed']
+        assert sum(r['test_receipt']['seed_count'] for r in native_receipts) == 1
+        assert all(r['account']['collateral_atoms'] == approval['cash_atoms'] for r in native_receipts)
+        assert all(r['test_receipt']['budget_atoms'] == str(launch.RESTART_BUDGET) for r in native_receipts)
+        assert native_receipts[-1]['test_receipt']['opening_claim_cash'] == '0'
+        print('R24_NATIVE_ENTRY_RECEIPTS=' + json.dumps(native_receipts, sort_keys=True))
+        print('R24_NATIVE_ENTRY_ARGV=' + native_log.read_text())
+
+
 def test_launch_refuses_an_unexpected_barrier(tmp_path):
     config, record = write(tmp_path)
     args = arguments(config, record)
@@ -228,7 +566,7 @@ def test_launch_refuses_an_unexpected_barrier(tmp_path):
 
 
 @pytest.fixture
-def native_main(tmp_path, monkeypatch):
+def native_main(tmp_path, monkeypatch, request):
     """Real files/parser/controller/lock/guard, fake only external service and child."""
     import os
     from types import SimpleNamespace
@@ -339,7 +677,8 @@ def native_main(tmp_path, monkeypatch):
     argv += ['--evidence-root', str(root)]
     return SimpleNamespace(argv=argv, root=root, config=config, record=record, calls=calls,
                            children=child_calls, collection=collection, old=barrier,
-                           activation=activation, old_bytes=old_bytes, account=account, uri=uri)
+                           activation=activation, old_bytes=old_bytes, account=account, uri=uri,
+                           real_run=real_run, cleanup=request.addfinalizer)
 
 
 def test_main_real_files_guard_and_controller_reach_one_no_send_child(native_main):

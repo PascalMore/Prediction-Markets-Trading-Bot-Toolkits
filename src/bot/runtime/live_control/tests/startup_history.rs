@@ -42,6 +42,311 @@ async fn fixture(
     (broker, clock, trader, transport)
 }
 
+/// Test-binary subprocess seam, not a production executable or release pin.
+/// The Python entry supplies the exact prepared public file. Only transport DTOs
+/// come from the existing fixture; account/history/approval/seed are real.
+#[tokio::test]
+#[ignore = "invoked only by the isolated Python restart entry test"]
+async fn r24_entry_native_probe() {
+    use crate::service::predict_fun::account::startup_history_tests::history_fixture;
+    use serde_json::{json, Value};
+    use std::io::{BufRead, Write};
+    let (trader, transport, hashes) = history_fixture("history_claimed_win").await;
+    let identity = trader.identity();
+    println!("R24_RESPONSE={}", json!({"trading_address":identity.trading_address,
+        "signer_address":identity.signer_address,"orders":hashes}));
+    std::io::stdout().flush().unwrap();
+    let mut operations = Vec::new();
+    for line in std::io::stdin().lock().lines() {
+        let request: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let operation = request["operation"].as_str().unwrap();
+        let config = request["config"].as_str().unwrap();
+        let output = request["output"].as_str().unwrap();
+        operations.push(operation.to_string());
+        r24_entry_one_probe(config, output, operation, transport.clone(), &hashes).await;
+        println!("R24_RESPONSE={{\"complete\":true}}");
+        std::io::stdout().flush().unwrap();
+    }
+    assert_eq!(operations, ["read", "read", "seed"]);
+}
+
+async fn r24_entry_one_probe(
+    config: &str, output: &str, operation: &str,
+    transport: Arc<HistoryTransport>, hashes: &[String],
+) {
+    use crate::service::predict_fun::account::manual_restart_1d6a as restart;
+    use crate::service::predict_fun::account::startup_history_tests::restart_entry_trader;
+    use serde_json::{json, Value};
+    let trader = restart_entry_trader(transport.clone(), hashes);
+    transport.calls.lock().clear();
+    let raw = std::fs::read_to_string(config).unwrap();
+    let wire: Value = serde_json::from_str(&raw).unwrap();
+    let approved = &wire["manual_restart_1d6a"];
+    let params = crate::config::RunParameters::from_raw(&raw).unwrap();
+    let approval = if operation == "read" {
+        restart::for_native(&raw, &hashes).unwrap().unwrap()
+    } else {
+        assert_eq!(operation, "seed");
+        restart::for_live(&raw, &hashes, approved["run_id"].as_str().unwrap(),
+            approved["risk_window_id"].as_str().unwrap(),
+            approved["authorization_ref"].as_str().unwrap()).unwrap().unwrap()
+    };
+    crate::service::predict_fun::account::startup_history_tests::install_restart_entry_context(
+        &trader, params.budget, approval.clone(), &hashes,
+    );
+    let started = chrono::Utc::now();
+    let snapshot;
+    let mut seed_count = 0;
+    if operation == "read" {
+        snapshot = trader.account_snapshot().await.unwrap();
+    } else {
+        let (mut broker, _) = candidate_tests::risk_fixture();
+        broker.identity = Some(trader.identity());
+        broker.gate = Some(trader.gate.clone());
+        let trader = Arc::new(trader);
+        broker.taker = Some(trader.clone());
+        broker.limit = Some(trader.clone());
+        broker.controlled.as_mut().unwrap().run_id = approved["run_id"].as_str().unwrap().into();
+        {
+            let mut state = broker.state.lock();
+            state.live.baseline = None;
+            let run = state.live.controlled.as_mut().unwrap();
+            run.identity = trader.identity();
+            run.options.risk_window_id = approved["risk_window_id"].as_str().unwrap().into();
+            run.options.authorization_ref = approved["authorization_ref"].as_str().unwrap().into();
+            run.options.params = params.clone();
+            run.options.restart_approval = Some(approval);
+            run.options.gas_policy.payer_address = trader.identity().signer_address;
+            run.account_read = None;
+        }
+        live::seed_predict(&broker).await.unwrap();
+        seed_count = 1;
+        let state = broker.state.lock();
+        let run = state.live.controlled.as_ref().unwrap();
+        assert_eq!(run.opening_claim_cash, U256::ZERO);
+        assert!(state.live.claims.is_empty());
+        snapshot = state.live.baseline.clone().unwrap();
+        assert_eq!(run.options.params.budget, params.budget);
+    }
+    let finished = chrono::Utc::now();
+    let identity = &snapshot.identity;
+    assert_eq!(snapshot.collateral_atoms.unwrap().to_string(), approved["cash_atoms"].as_str().unwrap());
+    assert_eq!(params.budget, U256::from(66_872_000_000_000_000_002u128));
+    assert_eq!(params.loss, U256::from(13_061_800_000_000_000_000u128));
+    assert!(snapshot.positions_explained && snapshot.complete);
+    assert!(snapshot.positions.is_empty() && snapshot.open_orders.is_empty());
+    assert!(!snapshot.claimed_win.is_empty());
+    let counts = transport.counts();
+    let account_reads = transport.calls.lock().iter().filter(|path| path.as_str() == "/account").count();
+    assert_eq!(account_reads, 1, "one complete native observation per request");
+    assert!(counts.0 > 0 && counts.1 > 0 && counts.2 > 0, "native cold history legs");
+    let value = json!({
+        "read_only": true,
+        "account_identity": {"chain_id":identity.chain_id, "account_mode":"predict-account",
+            "trading_address":identity.trading_address, "signer_address":identity.signer_address},
+        "account": {"collateral_atoms":snapshot.collateral_atoms.map(|n| n.to_string()),
+            "gas_atoms":snapshot.gas_atoms.map(|n| n.to_string()),
+            "positions":[], "open_orders":snapshot.open_orders,
+            "positions_explained":snapshot.positions_explained, "pagination_complete":snapshot.complete,
+            "settled_zero":snapshot.settled_zero.iter().map(|n| json!({"token":n.token,
+                "market_id":n.market_id,"oracle_status":n.oracle_status,
+                "trading_status":n.trading_status,"outcome_status":n.outcome_status,
+                "payout_millionths":n.payout_millionths})).collect::<Vec<_>>(),
+            "claimed_win":snapshot.claimed_win.iter().map(|n| json!({"token":n.token,
+                "market_id":n.market_id,"oracle_status":n.oracle_status,
+                "trading_status":n.trading_status,"outcome_status":n.outcome_status,
+                "payout_millionths":n.payout_millionths,"inventory_atoms":n.inventory_atoms.to_string(),
+                "claim_atoms":n.claim_atoms.to_string()})).collect::<Vec<_>>()},
+        "reconciliation":{"complete":snapshot.complete && snapshot.positions_explained,
+            "positions_match_history":snapshot.positions_explained,"declared_orders":hashes},
+        "observation":{"started_at":started.to_rfc3339(),"finished_at":finished.to_rfc3339()},
+        "test_receipt":{"operation":operation,"seed_count":seed_count,"account_reads":account_reads,
+            "budget_atoms":params.budget.to_string(),"cold_history_counts":counts,
+            "opening_claim_cash":if seed_count == 1 { Some("0") } else { None },
+            "identity_kind":"lib-test-binary; synthetic transport DTOs; not release"}
+    });
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output).unwrap();
+    file.write_all(serde_json::to_string(&value).unwrap().as_bytes()).unwrap();
+}
+
+#[tokio::test]
+async fn r24_original_seed_approved_k_does_not_credit_old_claims() {
+    use crate::service::predict_fun::account::startup_history_tests::restart_1d6a_fixture;
+    let (trader, transport, approval, params) = restart_1d6a_fixture().await;
+    let (mut broker, clock) = candidate_tests::risk_fixture();
+    broker.identity = Some(trader.identity());
+    broker.gate = Some(trader.gate.clone());
+    let trader = Arc::new(trader);
+    broker.taker = Some(trader.clone());
+    broker.limit = Some(trader.clone());
+    {
+        let mut state = broker.state.lock();
+        state.live.baseline = None;
+        let run = state.live.controlled.as_mut().unwrap();
+        run.identity = trader.identity();
+        run.options.params = params.clone();
+        run.options.restart_approval = Some(approval);
+        run.options.gas_policy.payer_address = trader.identity().signer_address;
+        run.account_read = None;
+    }
+    live::seed_predict(&broker).await.unwrap();
+    let before = transport.counts();
+    {
+        let state = broker.state.lock();
+        let run = state.live.controlled.as_ref().unwrap();
+        let baseline = state.live.baseline.as_ref().unwrap();
+        assert_eq!(baseline.collateral_atoms, Some(U256::from(95_380_000_000_000_000_000u128)));
+        assert!(!baseline.claimed_win.is_empty(), "old official claims still verified");
+        assert_eq!(run.opening_claim_cash, U256::ZERO);
+        assert_eq!(run.options.params.budget, U256::from(66_872_000_000_000_000_002u128));
+        assert_eq!(run.options.params.loss, U256::from(13_061_800_000_000_000_000u128));
+        let projected = crate::bot::runtime::live_events::state_accounting(&state);
+        assert_eq!(projected.cash, Some(params.budget));
+        assert!(state.live.claims.is_empty(), "old payout is not a new window claim");
+    }
+    clock.advance(1);
+    live::check_runtime_account(&broker, false).await.unwrap();
+    let after = transport.counts();
+    assert_eq!((before.0, before.1), (after.0, after.1), "history committed by original seed");
+    assert!(after.2 > before.2);
+}
+
+fn r24_apply_loss_fill(broker: &Broker, cash: u128, mark: f64) {
+    use crate::models::Side;
+    use crate::service::venue::{Accounting, AttemptPhase, AttemptRecord, Closure, ExecutionSnapshot,
+                               Field, OrderIdentity, Quantity, QuantityClass, Submission};
+    let mut state = broker.state.lock();
+    let run = state.live.controlled.as_ref().unwrap();
+    let now = run.phase1.clock.now().unwrap();
+    let account = run.identity.clone();
+    let id = live::next_attempt_id(&mut state.live);
+    let identity = OrderIdentity { local_attempt_id: id, signed_hash: Some(format!("0x{id:064x}")),
+        venue_order_id: None, market_id: 1, token_id: "1".into(), side: Side::Buy, account };
+    let gross = U256::from(5_000_000_000_000_000_000u128);
+    let net = U256::from(4_900_000_000_000_000_000u128);
+    let cash = U256::from(cash);
+    state.marks.insert("1".into(), mark);
+    state.live.controlled.as_mut().unwrap().mark_receipts.insert("1".into(), now);
+    live::reserve_attempt(&mut state.live, AttemptRecord { identity: identity.clone(),
+        request_gross_atoms: gross, r0: cash, reserved_sell: U256::ZERO,
+        phase: AttemptPhase::MayHaveSubmitted, submission: Submission::Accepted, last_reason: None });
+    let reading = ExecutionSnapshot {
+        identity, submission: Submission::Accepted,
+        quantity: Quantity::Known { gross_q_atoms: gross, class: QuantityClass::Partial },
+        accounting: Accounting { gross_cash: Field::Known(cash), collateral_fee: Field::Known(U256::ZERO),
+            share_fee: Field::Known(gross - net), net_cash: Field::Known(cash),
+            net_inventory: Field::Known(net), vwap: Field::Known(U256::from(400_000_000_000_000_000u128)) },
+        accounting_gross_q: Some(gross),
+        closure: Closure::Final { final_gross_q: gross, evidence: "synthetic-authoritative".into() },
+        generation: 1, pages_complete: true, gross_q_before: U256::ZERO, observed_at: now.utc,
+        gross_q_after: gross, source: "offline-r24-loss-regression".into(), tx_hash: None,
+    };
+    live::apply_snapshot_detailed(&mut state, &reading).unwrap();
+    let mut account = state.live.baseline.clone().unwrap();
+    account.collateral_atoms = account.collateral_atoms.map(|opening| opening - cash);
+    let receipt = account_receipt(&state).unwrap();
+    record_account_read(&mut state, &account, receipt).unwrap();
+}
+
+#[test]
+fn r24_original_loss_projection_consumes_remaining_r_at_atom_boundary() {
+    use crate::service::predict_fun::account::manual_restart_1d6a as restart;
+    let raw = restart::tests::public_raw(Some(restart::tests::approval()),
+                                       "66.872000000000000002", 13.0618);
+    let params = crate::config::RunParameters::from_raw(&raw).unwrap();
+    for (extra, latched) in [(0u128, false), (1, true), (2, true)] {
+        let (broker, _) = candidate_tests::risk_fixture();
+        broker.state.lock().live.controlled.as_mut().unwrap().options.params = params.clone();
+        // Original authoritative fill: net 4.9 shares at the original .5 mark
+        // means 2.45 value; exact cost minus that value reaches R +/- one atom.
+        r24_apply_loss_fill(&broker, 15_511_800_000_000_000_000u128 - 1 + extra, 0.5);
+        let mut state = broker.state.lock();
+        assert_eq!(state.live.controlled.as_ref().unwrap().loss_latched, latched);
+        let accounting = crate::bot::runtime::live_events::state_accounting(&state);
+        assert_eq!(accounting.net_pnl, Some(crate::bot::runtime::live_accounting::SignedAtoms::negative(
+            params.loss - U256::from(1) + U256::from(extra))));
+        state.marks.insert("1".into(), 0.9);
+        refresh_live_risk(&mut state);
+        assert_eq!(state.live.controlled.as_ref().unwrap().loss_latched, latched,
+                   "later valuation or a restart approval must never clear an existing latch");
+    }
+}
+
+#[tokio::test]
+async fn r24_original_send_permit_rechecks_r_unknown_and_existing_latch() {
+    use crate::service::venue::{AttemptPhase, AttemptRecord, ControlledSendGuard, OrderIdentity, Submission};
+    use crate::models::Side;
+    use crate::service::predict_fun::account::manual_restart_1d6a as restart;
+    use crate::bot::runtime::live_accounting::minimum_net_shares;
+    for case in ["below", "equal", "above", "unknown", "latched"] {
+        let (broker, _, market, _, candidate, transport, _) =
+            candidate_tests::sending_fixture_with_trace("terminal").await;
+        let raw = restart::tests::public_raw(Some(restart::tests::approval()),
+                                           "66.872000000000000002", 13.0618);
+        let mut params = crate::config::RunParameters::from_raw(&raw).unwrap();
+        // Isolate the loss gate from the independently tested exposure caps;
+        // these synthetic limits are never written to a production config.
+        params.market = U256::from(60_000_000_000_000_000_000u128);
+        params.total = params.market;
+        broker.state.lock().live.controlled.as_mut().unwrap().options.params = params;
+        r24_apply_loss_fill(&broker, 15_511_800_000_000_000_000u128, 0.6);
+        let q = crate::service::predict_fun::controlled::quantity_atoms(candidate.gross_shares()).unwrap();
+        let cash = crate::service::predict_fun::controlled::cash_at_limit_atoms(q, candidate.limit_price()).unwrap();
+        let route = broker.taker.as_ref().unwrap().controlled_route(candidate.token()).unwrap();
+        let hash = format!("0x{}", "d".repeat(64));
+        let (handle, id, control, emitter) = {
+            let mut state = broker.state.lock();
+            let id = live::next_attempt_id(&mut state.live);
+            let account = state.live.controlled.as_ref().unwrap().identity.clone();
+            let handle = live::reserve_attempt(&mut state.live, AttemptRecord {
+                identity: OrderIdentity { local_attempt_id: id, signed_hash: Some(hash.clone()),
+                    venue_order_id: None, market_id: market.id, token_id: candidate.token().into(),
+                    side: Side::Buy, account },
+                request_gross_atoms: q, r0: cash, reserved_sell: U256::ZERO,
+                phase: AttemptPhase::Prepared, submission: Submission::NotSubmitted, last_reason: None });
+            let run = state.live.controlled.as_mut().unwrap();
+            run.pending_candidate.as_mut().unwrap().worst_cash_atoms = cash;
+            run.attempt_candidates.insert(id, candidate.candidate_id().into());
+            (handle, id, run.control.clone(), run.emitter.clone())
+        };
+        let gate = broker.gate.as_ref().unwrap();
+        gate.reserve(&handle.lock().identity.account, id).unwrap();
+        let guard = LiveCandidateGuard::new(control, id, candidate.candidate_id().into(), emitter)
+            .bind(broker.state.clone(), candidate.clone(), handle.clone(), route.clone());
+        let bound = SignedExecutionBound {
+            account: handle.lock().identity.account.clone(), market_id: market.id,
+            token_id: candidate.token().into(), route, fee_rate_bps: candidate.fee_rate_bps(),
+            request_gross_atoms: q, gross_cash_atoms: cash, max_cash_atoms: cash,
+            min_net_shares_atoms: minimum_net_shares(q, candidate.fee_rate_bps()).unwrap(),
+            expiration: Utc::now().timestamp() + 60, signed_hash: hash };
+        guard.check_facts(&bound).unwrap();
+        let ack = candidate_tests::ack_next(broker.clone(), false);
+        guard.await_durable_ack(&bound).unwrap();
+        ack.join().unwrap();
+        {
+            let mut state = broker.state.lock();
+            if case == "equal" { state.marks.insert("1".into(), 0.5); }
+            if case == "above" { state.marks.insert("1".into(), 0.49); }
+            if case == "unknown" { state.marks.remove("1"); }
+            if case == "latched" { state.live.controlled.as_mut().unwrap().loss_latched = true; }
+            refresh_live_risk(&mut state);
+        }
+        let mut polls = 0;
+        let result = guard.with_send_permit(&handle, &mut |record, check_clock| {
+            gate.with_checked_prepared_attempt(record, &mut || check_clock().map_err(|_| {
+                crate::service::venue::VenueError::new(crate::service::venue::VenueErrorCode::InvalidInput,
+                                                      "controlled_send", "INPUT_CHANGED")
+            }), &mut || { polls += 1; })?;
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), case == "below", "{case}: {result:?}");
+        assert_eq!(polls, usize::from(case == "below"), "{case}");
+        assert_eq!(transport.posts.load(std::sync::atomic::Ordering::SeqCst), 0,
+                   "only the original first-poll callback is exercised; no HTTP");
+    }
+}
+
 #[tokio::test]
 async fn startup_history_survives_ticks_markets_and_generations() {
     let (broker, clock, _, transport) = fixture("history_settled_zero").await;

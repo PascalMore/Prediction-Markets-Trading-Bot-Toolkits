@@ -239,6 +239,7 @@ async fn main() -> Result<()> {
         reconciled_orders: cli.predict_reconciled_order,
         rpc_url,
         budget_atoms: None,
+        restart_approval: None,
     };
 
     let mut cfg = match controlled.clone() {
@@ -287,6 +288,7 @@ async fn main() -> Result<()> {
             // A parameterized live run binds its frozen money and duration from
             // the same public file the checks above read. Legacy files keep the
             // historical values, exactly as before.
+            let run_id = run.run_id.clone();
             if let Some(options) = run.live.as_mut() {
                 use polymarket_toolkits::config::RunParameters;
                 let raw = std::fs::read_to_string(&cli.config)
@@ -299,6 +301,14 @@ async fn main() -> Result<()> {
                     }
                     options.params = RunParameters::from_raw(&raw)?;
                 }
+                // The one-shot restart approval travels with the same public
+                // file. It is bound to this account, this attempt and the
+                // window's own remaining loss allowance before it is installed.
+                let approval = predict_fun::account::manual_restart_1d6a::for_live(
+                    &raw, &run_context.reconciled_orders, &run_id,
+                    &options.risk_window_id, &options.authorization_ref)?;
+                run_context.restart_approval = approval.clone();
+                options.restart_approval = approval;
             }
             cfg.controlled_live = run.live.clone();
             cfg.controlled = Some(run.clone());

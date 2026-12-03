@@ -98,6 +98,7 @@ LIVE_PATHS = (
     "src/bot/runtime/live_control/tests/r16_cash_drive.rs",
     "src/bot/runtime/live_control/tests/r16_diagnostics.rs",
     "src/service/predict_fun/account/runtime_claims.rs",
+    "src/service/predict_fun/account/manual_restart_1d6a.rs",
     "src/service/predict_fun/account/r16_tests.rs",
     "src/service/predict_fun/controlled/r16_fixture.rs",
     "tools/predictfun/tests/test_btc5m_r16_integrated.py",

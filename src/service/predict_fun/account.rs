@@ -296,6 +296,7 @@ impl ChainRead<'_> {
 }
 
 pub(super) mod startup_history;
+pub mod manual_restart_1d6a;
 pub(super) use startup_history::ProvenHistoryOrder;
 
 impl PredictFunTrader {
@@ -1288,6 +1289,7 @@ pub struct RunContext {
     /// With no declared budget the reader cannot separate a claimed win from a
     /// foreign cash increase, so the position stays unexplained.
     pub budget_atoms: Option<U256>,
+    pub restart_approval: Option<manual_restart_1d6a::RestartApproval>,
 }
 
 /// The one-shot hand-off between the command line and the running bot.
@@ -1325,6 +1327,7 @@ impl ConfirmationSlot {
             confirmation: Some(confirmation),
             rpc_url: None,
             budget_atoms: None,
+            restart_approval: None,
         });
     }
 
@@ -2097,7 +2100,7 @@ pub(crate) mod tests {
             confirmation: Some(confirmation),
             rpc_url: Some(url),
             reconciled_orders: vec![hash.clone()],
-            budget_atoms: None,
+            ..RunContext::default()
         });
         let context = slot.claim_context(&identity()).unwrap().unwrap();
         assert_eq!(context.reconciled_orders, vec![hash]);
@@ -2107,7 +2110,7 @@ pub(crate) mod tests {
             confirmation: Some(parse_confirmation("97:0xABC:eoa").unwrap()),
             rpc_url: None,
             reconciled_orders: vec![],
-            budget_atoms: None,
+            ..RunContext::default()
         });
         assert_eq!(
             slot.claim_context(&identity()).unwrap_err().code,

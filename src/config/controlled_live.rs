@@ -80,6 +80,8 @@ pub struct ControlledLiveOptions {
     /// the historical values; a parameterized launch carries its own.
     pub params: super::RunParameters,
     pub gas_policy: GasPolicy,
+    /// The one-shot restart approval, the same typed value as RunContext's.
+    pub restart_approval: Option<crate::service::predict_fun::account::manual_restart_1d6a::RestartApproval>,
 }
 
 /// Whether a short public identifier is well formed.
@@ -161,6 +163,7 @@ impl ControlledLiveOptions {
             deadline_at,
             budget_secs,
             params: super::RunParameters::legacy(),
+            restart_approval: None,
             gas_policy: GasPolicy {
                 payer_address: String::new(),
                 minimum_balance_atoms: U256::ZERO,
