@@ -52,10 +52,14 @@ EFFECTIVE_START_SKEW_SECONDS = 120
 PAPER72_SECONDS = 259_200
 PAPER72_FINAL_BYTES = 1024 * 1024
 PAPER72_BINARY = BOT.parents[4] / "data/reports/2026-11-19-btc5m-live-parity-and-operations/evidence/candidate-v2/polymarket-toolkits"
-LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-11-29-btc5m-partial-fill-release/evidence"
-               / "release-r3-partial-takeover-4248/polymarket-toolkits")
-LIVE_BINARY_SHA256 = "e6bcf0db4e85ba25b7a3f1b154f3ae12892682eb87d1e99f87b1bf8f07cf458d"
+LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-04-btc5m-r25-local-landing/evidence"
+               / "landing-4392/artifacts/polymarket-toolkits")
+LIVE_BINARY_SHA256 = "796ac6d50ac7a0b290c02c52972b626c36d215f44a2055e9792fb4b07af23d05"
 LIVE_PATHS = (
+    "tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
+    "src/service/predict_fun/account/manual_restart_1d6a/percent.rs",
+    "src/service/predict_fun/account/manual_restart_1d6a/observation.rs",
+    "src/service/predict_fun/account/runtime_claims/startup_settlement.rs",
     "src/config/controlled_live.rs", "src/bot/runtime/taker.rs",
     "src/bot/runtime/phase1_control.rs", "src/bot/runtime/live.rs",
     "src/bot/runtime/timing.rs",
@@ -248,6 +252,20 @@ def read_public_config(path: Path) -> dict[str, Any]:
 
 def check_fixed_values(data: dict[str, Any], mode: str) -> None:
     """Check the values this mode fixes, before anything else happens."""
+    _check_fixed_input(data, mode, "FINAL")
+
+
+def check_startup_intent(data: dict[str, Any]) -> None:
+    """Check readonly inputs without manufacturing a loss or trade parameters."""
+    import btc5m_startup_equity as equity
+    try:
+        equity.parse_intent(data)
+    except (ValueError, KeyError, TypeError):
+        raise Refused("PUBLIC_CONFIG", "config", "CONTROLLED_RUN") from None
+    _check_fixed_input(data, MODE_SIGNED_FUTURE_LIVE, "OBSERVATION")
+
+
+def _check_fixed_input(data: dict[str, Any], mode: str, stage: str) -> None:
     # Mirror AppConfig's required fields and serde scalar shapes before any secret read.
     groups = {
         "bot": {"wallets_to_track": "strings", "enable_trading": "bool", "mock_trading": "bool"},
@@ -359,7 +377,8 @@ def check_fixed_values(data: dict[str, Any], mode: str) -> None:
     caps = []
     for name in ("max_order_usd", "max_market_usd", "max_total_usd"):
         caps.append(_positive(limits.get(name), "LIMITS"))
-    _positive(limits.get("max_loss_usd"), "LIMITS")
+    if stage == "FINAL":
+        _positive(limits.get("max_loss_usd"), "LIMITS")
     settings = data.get("controlled_run")
     if settings is not None and type(settings) is not dict:
         raise Refused("PUBLIC_CONFIG", "config", "CONTROLLED_RUN")
@@ -380,7 +399,7 @@ def check_fixed_values(data: dict[str, Any], mode: str) -> None:
         raise Refused("PUBLIC_CONFIG", "config", "PARAMETERS")
     if not float(order) <= caps[0] <= caps[1] <= caps[2]:
         raise Refused("PUBLIC_CONFIG", "config", "MONEY_RELATION")
-    if settings is not None:
+    if settings is not None and stage == "FINAL":
         parameters(data)
     if btc.get("symbols") != ["BTCUSDT"]:
         raise Refused("PUBLIC_CONFIG", "config", "SYMBOLS")
@@ -454,6 +473,15 @@ def parameters(data: dict[str, Any]) -> dict[str, Any] | None:
     parameterized entry declares all of them, and its relation
     `target<=order<=market<=total<=budget` must hold exactly.
     """
+    import btc5m_startup_equity as equity
+    try:
+        phase = equity.classify_public_run(data)
+        if phase == "INTENT":
+            raise Refused("RESTART_APPROVAL_REQUIRED", "config", "CONTROLLED_RUN")
+        if phase == "FINAL":
+            return {key: value for key, value in equity.validate_final(data).items() if key != "bps"}
+    except (ValueError, KeyError, TypeError):
+        raise Refused("PUBLIC_CONFIG", "config", "CONTROLLED_RUN") from None
     settings = data.get("controlled_run")
     if settings is None:
         return None
@@ -2008,6 +2036,7 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
     """Thin explicit 07-007 lifecycle; the original supervisor owns the sole child."""
     import btc5m_live_events as live
     import btc5m_live_guard as guard
+    entry_utc = started_at
     store = None
     lock = None
     process = None
@@ -2045,6 +2074,15 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
                 raise Refused("CONTROLLED_MODE", "args", "BAD_ARGUMENTS") from None
         local_signer._check_environment(environment)
         identity = public_identity(environment, live=True)
+        if data.get("manual_restart_1d6a", {}).get("schema_version") == "btc5m-manual-restart/2":
+            import btc5m_startup_equity as equity
+            try:
+                started_boot = equity.bind_controller(data, run=args.run_id, window=args.risk_window_id,
+                    authorization=args.authorization_ref, mode=args.operations_mode, deadline=deadline,
+                    entry_utc=entry_utc, entry_boot=started_boot, identity=identity,
+                    declared=list(args.predict_reconciled_order or ()))
+            except (ValueError, KeyError, TypeError):
+                raise Refused("RESTART_APPROVAL_DRIFT", "config", "LIVE_CONTEXT") from None
         if os.path.lexists(BOT / "tools/predictfun/.keyring-no-credentials"):
             raise Refused("CONTROLLED_MODE", "paths", "CREDENTIAL_PATH_PRESENT")
         activation = live.strict_json(live._read_file(guard.ACTIVATION_PATH, MAX_LINE_BYTES))

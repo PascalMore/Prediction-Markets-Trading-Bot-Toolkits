@@ -1,6 +1,7 @@
 //! One account observation, with evidence referring only to sync-consumed generations.
 
 use super::*;
+pub(in crate::service::predict_fun::account) mod startup_settlement;
 use crate::service::venue::{Accounting, BoundClaimEvidence, ExecutionSnapshot, OrderIdentity,
     RuntimeAccountObservation, RuntimeClaimInventory};
 use crate::models::Side;
@@ -917,6 +918,10 @@ impl PredictFunTrader {
             }
             // Recheck the whole batch: an earlier owner must not race a later await.
             self.commit_at_claim_read_generation(closed.unwrap_or_default(), &mut || Ok(()))?;
+            if closed.is_none() {
+                startup_settlement::qualify_cold_read(&chain, &history.totals, &mut explanation,
+                    &positions, &open_orders, collateral_atoms).await?;
+            }
             let observation = RuntimeAccountObservation {
                 snapshot: AccountSnapshot {
                     identity: identity.clone(), collateral_atoms: Some(collateral_atoms),

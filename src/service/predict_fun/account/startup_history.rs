@@ -107,6 +107,15 @@ fn history_conflict() -> anyhow::Error {
     .into()
 }
 impl PredictFunTrader {
+    pub(super) fn startup_proof_required(&self, run: &str, window: &str) -> anyhow::Result<bool> {
+        self.check_history_scope()?;
+        let state = self.startup_history.read();
+        if let Some(scope) = &state.scope {
+            if scope.run != run || scope.window != window { return Err(mismatch("STARTUP_SCOPE").into()); }
+        }
+        Ok(state.committed.is_none())
+    }
+
     fn history_scope(&self, run: &str, window: &str) -> HistoryScope {
         let d = self.client.deployment;
         HistoryScope {
@@ -485,11 +494,12 @@ impl PredictFunTrader {
         }
         // Old cleared claims are already in the broker's opening cash. Current
         // cash may legitimately change; only unqualified claims still need C0.
-        let explained = claimed_win
+        let explained = (read != manual_restart_1d6a::PositionRead::Startup
+            || !runtime_claims::startup_settlement::cold_proof_required(self)?) && (claimed_win
             .iter()
             .all(|claim| cleared.contains_key(&claim.token))
             || (read == manual_restart_1d6a::PositionRead::Startup
-                && self.claimed_cash_matches(collateral_atoms, &claimed_win));
+                && self.claimed_cash_matches(collateral_atoms, &claimed_win)));
         Ok(ExplainedPositions {
             settled_zero,
             claimed_win,

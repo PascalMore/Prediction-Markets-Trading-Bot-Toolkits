@@ -1,4 +1,6 @@
 //! R18 exercises the original seed/account lane, never an injected eligibility flag.
+#[path = "startup_history/startup_equity.rs"]
+mod startup_equity;
 use super::*;
 use crate::bot::runtime::live;
 use crate::service::observation::{Clock, FixtureClock};

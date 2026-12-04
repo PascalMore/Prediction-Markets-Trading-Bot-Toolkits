@@ -565,77 +565,85 @@ fn verify_heads(before: &BlockIdentity, after: &BlockIdentity) -> Result<(), Fai
 }
 
 async fn run(args: Args) -> Result<(String, bool), Failure> {
+    use polymarket_toolkits::config::{run_parameters::{public_run_phase, PublicRunPhase},
+        startup_observation::RestartReadSettings, Credentials, RunParameters};
+    use polymarket_toolkits::service::predict_fun::account::manual_restart_1d6a::{
+        self, RestartObservation, ReadOnlyRestartReader};
+    use std::io::{IsTerminal, Read};
     check_rpc_url(&args.rpc_url)?;
     for hash in &args.reconciled_orders {
         validate_order_hash(hash).map_err(|error| classify(&error.into(), "reconciled_order"))?;
     }
-    let config = AppConfig::load_controlled(&args.config, ControlledMode::SignedFutureLive)
-        .map_err(|error| classify(&error, "public_config"))?;
-    // The declared C0 lets the native reader explain a claimed payout against
-    // the exact pre-claim cash. A file without a controlled_run declares none.
-    let raw = std::fs::read_to_string(&args.config)
-        .map_err(|_| Failure::input("PUBLIC_CONFIG"))?;
-    let budget_atoms = polymarket_toolkits::config::RunParameters::declared_settings(&raw)
-        .ok()
-        .flatten()
-        .and_then(|settings| settings.budget_atoms().ok());
-    // The same one-shot restart approval the live child installs, read from the
-    // same public file. It only travels: the cash decision stays in the leaf.
-    let restart_approval = polymarket_toolkits::service::predict_fun::account
-        ::manual_restart_1d6a::for_native(&raw, &args.reconciled_orders)
-        .map_err(|refusal| Failure::input(refusal.code()))?;
-    let rpc_url =
-        parse_rpc_url(&args.rpc_url).map_err(|error| classify(&error.into(), "rpc_input"))?;
-    run_confirmation_slot().install_context(RunContext {
-        confirmation: None,
-        reconciled_orders: args.reconciled_orders.clone(),
-        rpc_url: Some(rpc_url),
-        budget_atoms,
-        restart_approval,
-    });
-    // Missing or unusable credentials are input problems, never reads: the
-    // cause is not echoed so no key material can escape.
-    let client =
-        PredictFunClient::new(&config).map_err(|_| Failure::credentials("CONTEXT_MISSING"))?;
-    let trader = PredictFunTrader::new(client, &config)
-        .map_err(|_| Failure::credentials("CONTEXT_MISSING"))?;
-    let identity = trader.identity();
-    let http = reqwest::Client::builder()
-        .timeout(RPC_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| Failure::read("RPC_CLIENT"))?;
-    let chain = ChainHead {
-        http: &http,
-        url: &args.rpc_url,
+    let raw = std::fs::read_to_string(&args.config).map_err(|_| Failure::input("PUBLIC_CONFIG"))?;
+    let phase = public_run_phase(&raw).map_err(|error| classify(&error, "public_config"))?;
+    if phase != PublicRunPhase::Legacy && raw.len() > 131072 { return Err(Failure::input("PUBLIC_CONFIG")); }
+    let mut frame = Vec::new();
+    if !std::io::stdin().is_terminal() {
+        std::io::stdin().take(65537).read_to_end(&mut frame).map_err(|_| Failure::input("RESTART_APPROVAL_DRIFT"))?;
+    }
+    let observation = if phase == PublicRunPhase::StartupEquityIntent {
+        Some(RestartObservation::from_frame(&raw, &frame, &args.reconciled_orders,
+            &args.config, &args.output, Utc::now()).map_err(|refusal| Failure::input(refusal.code()))?)
+    } else {
+        if !frame.is_empty() { return Err(Failure::input("RESTART_APPROVAL_DRIFT")); }
+        None
     };
+    let read_settings = if observation.is_some() { Some(RestartReadSettings::from_raw(&raw)
+        .map_err(|error| classify(&error, "public_config"))?) } else { None };
+    let config = if observation.is_none() { Some(AppConfig::load_controlled(&args.config, ControlledMode::SignedFutureLive)
+        .map_err(|error| classify(&error, "public_config"))?) } else { None };
+    let budget_atoms = RunParameters::declared_settings(&raw)
+        .map_err(|error| classify(&error, "public_config"))?.map(|settings| settings.budget_atoms())
+        .transpose().map_err(|error| classify(&error, "public_config"))?;
+    let restart_approval = if observation.is_some() { None } else {
+        manual_restart_1d6a::for_native(&raw, &args.reconciled_orders)
+            .map_err(|refusal| Failure::input(refusal.code()))?
+    };
+    let rpc_url = parse_rpc_url(&args.rpc_url).map_err(|error| classify(&error.into(), "rpc_input"))?;
+    run_confirmation_slot().install_context(RunContext {
+        confirmation: None, reconciled_orders: args.reconciled_orders.clone(), rpc_url: Some(rpc_url), budget_atoms,
+        restart_approval: restart_approval.clone(), restart_observation: observation.clone(),
+    });
+    let readonly = if let (Some(settings), Some(observation)) = (read_settings, observation) {
+        let credentials = Credentials { predict_api_key: std::env::var("PM_PREDICT_API_KEY").ok(),
+            private_key: std::env::var("PM_PRIVATE_KEY").unwrap_or_default(),
+            predict_account: std::env::var("PM_PREDICT_ACCOUNT").ok(), ..Default::default() };
+        if credentials.predict_account.as_deref().map(str::to_ascii_lowercase).as_deref()
+            != Some("0xfc9eb66e6f22f96608058c0a711ed048eed8c2e2") { return Err(Failure::credentials("CONTEXT_MISSING")); }
+        Some(ReadOnlyRestartReader::new(settings, observation, credentials)
+            .map_err(|_| Failure::credentials("CONTEXT_MISSING"))?)
+    } else { None };
+    let trader = if let Some(config) = &config {
+        let client = PredictFunClient::new(config).map_err(|_| Failure::credentials("CONTEXT_MISSING"))?;
+        Some(PredictFunTrader::new(client, config).map_err(|_| Failure::credentials("CONTEXT_MISSING"))?)
+    } else { None };
+    let identity = readonly.as_ref().map(|reader| reader.identity()).or_else(|| trader.as_ref().map(|trader| trader.identity()))
+        .ok_or_else(|| Failure::credentials("CONTEXT_MISSING"))?;
+    let http = reqwest::Client::builder().timeout(RPC_TIMEOUT).redirect(reqwest::redirect::Policy::none())
+        .build().map_err(|_| Failure::read("RPC_CLIENT"))?;
+    let chain = ChainHead { http: &http, url: &args.rpc_url };
     if chain.chain_id().await? != identity.chain_id {
         return Err(Failure::new("ACCOUNT_MISMATCH", "chain", "CHAIN_MISMATCH"));
     }
     let started_at = Utc::now();
     let before = chain.head().await?;
-    let snapshot = trader
-        .account_snapshot()
-        .await
-        .map_err(|error| classify(&error, "account_snapshot"))?;
+    let prepared = if let Some(reader) = &readonly { Some(reader.observe().await) }
+        else if let (Some(approval), Some(trader)) = (&restart_approval, &trader) {
+            if phase == PublicRunPhase::StartupEquityFinal { Some(approval.read_for_reconcile(trader).await) } else { None }
+        } else { None };
+    let prepared = prepared.transpose().map_err(|error| classify(&error, "account_snapshot"))?;
+    let snapshot = if let Some(prepared) = &prepared { prepared.snapshot().clone() } else {
+        trader.as_ref().ok_or_else(|| Failure::input("RESTART_APPROVAL_REQUIRED"))?
+            .account_snapshot().await.map_err(|error| classify(&error, "account_snapshot"))?
+    };
     let after = chain.head().await?;
     let finished_at = Utc::now();
     verify_read(&identity, &snapshot)?;
     verify_heads(&before, &after)?;
-    let projection = project(
-        &identity,
-        &snapshot,
-        &args.reconciled_orders,
-        &before,
-        &after,
-        started_at,
-        finished_at,
-    );
+    let mut projection = project(&identity, &snapshot, &args.reconciled_orders, &before, &after, started_at, finished_at);
+    if let Some(prepared) = prepared { projection["restart_preparation"] = prepared.preparation().clone(); }
     write_projection(&args.output, &projection)?;
-    Ok((
-        args.output.display().to_string(),
-        snapshot.positions_explained,
-    ))
+    Ok((args.output.display().to_string(), snapshot.positions_explained))
 }
 
 #[tokio::main]
@@ -1037,6 +1045,42 @@ mod tests {
         assert!(second.is_err());
         assert_eq!(second.unwrap_err().reason, "OUTPUT_EXISTS");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn r25_original_bin_intent_requires_bound_frame_before_credentials() {
+        use polymarket_toolkits::config::{run_parameters::{public_run_phase, PublicRunPhase},
+            startup_observation::RestartReadSettings, RunParameters};
+        let mut raw: Value = serde_json::from_str(include_str!("../../tools/predictfun/btc5m-controlled-paper.json")).unwrap();
+        raw["bot"]["enable_trading"] = json!(true);
+        raw["bot"]["mock_trading"] = json!(false);
+        raw.as_object_mut().unwrap().remove("controlled_paper");
+        raw["controlled_run"] = json!({"budget_usdt":"66.872000000000000002",
+            "loss_policy":"startup_equity_percent_v1","max_loss_bps":2000,
+            "operations_mode":"supervised","duration_seconds":21600});
+        raw["strategies"]["limits"].as_object_mut().unwrap().remove("max_loss_usd");
+        let text = serde_json::to_string(&raw).unwrap();
+        assert_eq!(public_run_phase(&text).unwrap(), PublicRunPhase::StartupEquityIntent);
+        RestartReadSettings::from_raw(&text).unwrap();
+        assert!(RunParameters::from_raw(&text).is_err());
+        let directory = std::env::temp_dir().join(format!("r25-bin-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let config = directory.join("intent.json");
+        let output = directory.join("output.json");
+        std::fs::write(&config, text).unwrap();
+        let error = run(Args { config:config.clone(), output:output.clone(),
+            rpc_url:"https://synthetic.invalid".into(), reconciled_orders:vec![] }).await.unwrap_err();
+        assert_eq!(error.exit_code(), EXIT_INPUT);
+        assert!(!output.exists());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn r25_original_bin_incomplete_never_reports_success() {
+        let outcome = ExitOutcome::Completed { projection_path:"offline".into(), complete:false };
+        assert_eq!(outcome.exit_code(), EXIT_RECONCILE);
+        assert_eq!(outcome.public_json()["complete"], false);
+        assert_eq!(outcome.public_json()["ok"], false);
     }
 
     /// Static read-only proof: this source may reuse the native snapshot but

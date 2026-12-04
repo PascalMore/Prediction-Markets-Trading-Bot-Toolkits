@@ -64,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--authorization-ref", required=True)
     parser.add_argument("--risk-window-id")
     parser.add_argument("--operations-mode", choices=("supervised", "unattended"),
-                        default="unattended")
+                        default=None)
     parser.add_argument("--declared-order", action="append", default=None, metavar="HASH")
     parser.add_argument("--rpc-url", default="https://bsc-dataseed.bnbchain.org")
     parser.add_argument("--evidence-root")
@@ -148,6 +148,13 @@ def _restart_approval(data: dict, now: dt.datetime) -> dict | None:
     import btc5m_live_events as live
     if RESTART_KEY not in data:
         return None
+    import btc5m_startup_equity as equity
+    if equity.classify_public_run(data) == "FINAL":
+        try:
+            equity.validate_final(data, now)
+        except (ValueError, KeyError, TypeError):
+            raise Refused("RESTART_APPROVAL_DRIFT") from None
+        return data[RESTART_KEY]
     approval = data[RESTART_KEY]
     fields = ("old_run_id old_risk_window_id old_authorization_ref old_candidate_digest "
               "old_activation_sha256 account_identity deployment_id asset candidate_identity "
@@ -252,7 +259,8 @@ def preflight(config_path: Path, reconciliation_path: Path, *,
     # The operator's own limits are a ceiling, not a suggestion: a window that
     # asks for more is refused, never quietly narrowed.
     if (params["order"] > MAX_ORDER_ATOMS or params["market"] > MAX_MARKET_ATOMS
-            or params["total"] > MAX_TOTAL_ATOMS or params["loss"] > MAX_LOSS_ATOMS):
+            or params["total"] > MAX_TOTAL_ATOMS
+            or (data.get("controlled_run", {}).get("loss_policy") is None and params["loss"] > MAX_LOSS_ATOMS)):
         raise Refused("LIMITS_EXCEEDED")
     try:
         reconciliation = json.loads(Path(reconciliation_path).read_text(encoding="utf-8"))
@@ -288,6 +296,12 @@ def preflight(config_path: Path, reconciliation_path: Path, *,
         raise Refused("STALE_RECONCILIATION")
     approval = _restart_approval(data, now)
     if approval is not None:
+        if approval.get("schema_version") == "btc5m-manual-restart/2":
+            import btc5m_startup_equity as equity
+            try:
+                equity.verify_preparation(reconciliation.get("restart_preparation"), "FINAL", approval=approval)
+            except (ValueError, KeyError, TypeError):
+                raise Refused("RESTART_APPROVAL_DRIFT") from None
         observed_identity = reconciliation.get("account_identity")
         expected_identity = {key: value for key, value in approval["account_identity"].items()
                              if key != "venue"}
@@ -312,6 +326,9 @@ def preflight(config_path: Path, reconciliation_path: Path, *,
 def identity_windows(args: argparse.Namespace, started: dt.datetime) -> dict[str, Any]:
     """The run's public identity; the duration is the configuration's own."""
     deadline = started + dt.timedelta(seconds=args.params["duration"])
+    approval = getattr(args, "startup_equity_approval", None)
+    if approval is not None:
+        started, deadline = (_parse_time(approval[key]) for key in ("started_at", "deadline_at"))
     return {"run_id": args.run_id, "authorization_ref": args.authorization_ref,
             "risk_window_id": args.risk_window_id,
             "operations_mode": args.operations_mode,
@@ -375,11 +392,14 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
     ARMED record is rotated, the trading secret is read or a child is
     dispatched. A failure anywhere leaves the following steps untouched.
     """
+    import btc5m_live_events as live
     now = dt.datetime.now(dt.timezone.utc) if now is None else now
     checked = preflight(Path(args.config), Path(args.reconciliation), now=now,
                         declared_orders=args.declared_order)
     params = checked["params"]
     args.params = params
+    if checked["data"].get(RESTART_KEY, {}).get("schema_version") == "btc5m-manual-restart/2":
+        args.startup_equity_approval = checked["data"][RESTART_KEY]
     if args.operations_mode != params["operations_mode"]:
         raise Refused("LIVE_CONTEXT")
     account = fetch_account()
@@ -429,11 +449,16 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
     if existing is None or {key: existing.get(key) for key in target} != target:
         raise Refused("UNEXPECTED_BARRIER")
     validate(activation, context, now)
-    write_evidence("attempt-reserved.json", {
-        "reserved_utc": now.isoformat(), "run_id": args.run_id,
-        "committed_budget_atoms": params["budget"], "declared_orders": list(args.declared_order or ()),
-        "reconciliation_sha256": checked["reconciliation_sha256"],
-        "maximum_controller_invocations": 1, "automatic_retry": False})
+    if getattr(args, "startup_equity_approval", None) is not None:
+        reserved = live._read_file(Path(args.config).parent / "attempt-reserved.json", 65536)
+        if hashlib.sha256(reserved).hexdigest() != args.startup_equity_approval["verified_evidence_sha256"]:
+            raise Refused("RESTART_APPROVAL_DRIFT")
+    else:
+        write_evidence("attempt-reserved.json", {
+            "reserved_utc": now.isoformat(), "run_id": args.run_id,
+            "committed_budget_atoms": params["budget"], "declared_orders": list(args.declared_order or ()),
+            "reconciliation_sha256": checked["reconciliation_sha256"],
+            "maximum_controller_invocations": 1, "automatic_retry": False})
     write_activation(activation)
     rotate_barrier(existing)
     command = controller_arguments(args, Path(args.config), windows, account)
@@ -1185,7 +1210,7 @@ def _restart_identity_matches(observed: Any, expected: dict) -> bool:
     return normalized(observed) == normalized(expected)
 
 
-def _cash_snapshot(value: dict, orders: list[str], *, require_complete: bool) -> tuple[int, int]:
+def _cash_snapshot(value: dict, orders: list[str], *, require_complete: bool, phase: str = "LEGACY") -> tuple[int, int]:
     """Validate native read facts before deriving the exact new accounting C0."""
     if (value.get("read_only") is not True
             or not _reconciled_identity_matches(value.get("account_identity"))
@@ -1204,7 +1229,7 @@ def _cash_snapshot(value: dict, orders: list[str], *, require_complete: bool) ->
     account = value["account"]
     cash = _atoms(account["collateral_atoms"])
     claims = sum(_atoms(claim["claim_atoms"]) for claim in account.get("claimed_win", []))
-    if cash <= claims or _atoms(account["gas_atoms"]) < MIN_GAS_ATOMS:
+    if cash <= (claims if phase == "LEGACY" else 0) or _atoms(account["gas_atoms"]) < MIN_GAS_ATOMS:
         raise Refused("CASH_OR_GAS_UNAVAILABLE")
     return cash, claims
 
@@ -1253,7 +1278,7 @@ def _pre_send_fresh(result: dict, output: Path, orders: list[str], stopped: dict
 
 
 def _restart_fresh(result: dict, output: Path, config: Path, orders: list[str],
-                   earliest: dt.datetime | None = None) -> dict:
+                   earliest: dt.datetime | None = None, observation_intent=None) -> dict:
     """Require one complete, independent native sample of approved K, not CLI cash."""
     import btc5m_live_events as live
     if type(result.get("exit_code")) is not int or result["exit_code"] != 0:
@@ -1269,9 +1294,16 @@ def _restart_fresh(result: dict, output: Path, config: Path, orders: list[str],
     # Preserve the native original read's time limit and preflight freshness.
     if (finished - started).total_seconds() > 300:
         raise Refused("STALE_RECONCILIATION")
-    cash, _claims = _cash_snapshot(value, orders, require_complete=True)
     import btc5m_control as control
+    import btc5m_startup_equity as equity
     data = control.read_public_config(config)
+    phase = equity.classify_public_run(data)
+    cash, _claims = _cash_snapshot(value, orders, require_complete=True, phase=phase)
+    if phase == "INTENT":
+        if type(observation_intent) is not equity.RestartObservationIntent:
+            raise Refused("RESTART_APPROVAL_REQUIRED")
+        equity.verify_preparation(value.get("restart_preparation"), "OBSERVATION", frame=observation_intent.frame)
+        return value
     approval = _restart_approval(data, now)
     if approval is None or cash != _atoms(approval["cash_atoms"]):
         raise Refused("CASH_BUDGET_MISMATCH")
@@ -1279,6 +1311,128 @@ def _restart_fresh(result: dict, output: Path, config: Path, orders: list[str],
     if not _restart_identity_matches(value.get("account_identity"), expected):
         raise Refused("RESTART_APPROVAL_DRIFT")
     return value
+
+
+def _read_startup_safety(root: Path, args, existing: dict, old_bytes: bytes,
+                         account: dict, now: dt.datetime) -> dict:
+    """Read only the fixed operator record and its finite, jointly bounded sources."""
+    import btc5m_control as control
+    import btc5m_live_events as live
+    import btc5m_startup_equity as equity
+    import stat
+    source_root = root / args.takeover_ref
+    if (not source_root.is_dir() or source_root.is_symlink()
+            or source_root.stat().st_uid != os.getuid()
+            or not source_root.absolute().is_relative_to(ROOT / "data/reports")):
+        raise Refused("RESTART_OCCUPANCY_UNKNOWN")
+    raw = live._read_file(source_root / "attempt-reserved.json", 49152)
+    safety = live.strict_json(raw)
+    equity.validate_safety(safety, now)
+    if raw != equity.canonical(safety) + b"\n":
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    expected = {"old_run_id":args.old_run, "old_risk_window_id":args.old_risk_window,
+        "old_authorization_ref":args.old_authorization_ref, "old_candidate_digest":args.old_digest,
+        "old_activation_sha256":hashlib.sha256(old_bytes).hexdigest(), "account_identity":account,
+        "deployment_id":args.deployment_id, "takeover_ref":args.takeover_ref}
+    if any(safety[key] != value for key, value in expected.items()):
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    if args.declared_order is not None and args.declared_order != safety["declared_orders"]:
+        raise Refused("DECLARED_ORDERS_MISMATCH")
+    sources = safety["source_evidence_sha256"] + safety["startup_settlement_evidence"]["sources"]
+    unique, total = {}, 0
+    for source in sources:
+        path, digest = source["path"], source["sha256"]
+        if path in unique:
+            if unique[path] != digest:
+                raise Refused("RESTART_APPROVAL_DRIFT")
+            continue
+        unique[path] = digest
+        if len(unique) > 16:
+            raise Refused("RESTART_APPROVAL_DRIFT")
+        target = source_root / path
+        data = live._read_file(target, 1048576)
+        metadata = target.stat(follow_symlinks=False)
+        if metadata.st_uid != os.getuid() or not stat.S_ISREG(metadata.st_mode):
+            raise Refused("RESTART_APPROVAL_DRIFT")
+        total += len(data)
+        if total > 4194304 or hashlib.sha256(data).hexdigest() != digest:
+            raise Refused("RESTART_APPROVAL_DRIFT")
+    if (source_root / "attempt-reserved.json").stat().st_uid != os.getuid():
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    args.startup_old_bytes, args.startup_old_guard = old_bytes, dict(existing)
+    args.startup_candidate_identity = control.public_identity({}, live=True)
+    args.startup_source_root = root
+    return safety
+
+
+def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict) -> None:
+    """Original two slots; only proof-qualified first facts can materialize final."""
+    import btc5m_control as control
+    import btc5m_live_events as live
+    import btc5m_live_guard as guard
+    import btc5m_startup_equity as equity
+    import copy
+    safety = args.startup_safety
+    frozen_identity = copy.deepcopy(args.startup_candidate_identity)
+    data["bot"].update(enable_trading=True, mock_trading=False)
+    data.pop("controlled_paper", None)
+    control.check_startup_intent(data)
+    binding = {"run_id":args.run_id, "risk_window_id":args.risk_window_id,
+        "authorization_ref":args.authorization_ref, "attempt_id":args.run_id,
+        "candidate_identity":{"binary_sha256":args.startup_candidate_identity["binary_sha256"]}}
+    intent_bytes = equity.canonical(data) + b"\n"
+    request = equity.bind_observation(data, safety, binding, intent_bytes, dt.datetime.now(dt.timezone.utc))
+    descriptor = guard._directory(directory.parent)
+    os.close(descriptor)
+    directory.mkdir(mode=0o700, exist_ok=False)
+    first_config, first_path = directory / "account-read-config.json", directory / "reconciliation-pass-1.json"
+    live._create_file(first_config, intent_bytes)
+    first_start = dt.datetime.now(dt.timezone.utc)
+    first = control.local_signer.reconcile_account(first_config, args.rpc_url, args.declared_order,
+        first_path, environment=environment, observation_intent=request)
+    first_value = _restart_fresh(first, first_path, first_config, args.declared_order, first_start, request)
+    if equity.canonical(_read_startup_safety(args.startup_source_root, args, args.startup_old_guard,
+            args.startup_old_bytes, safety["account_identity"], dt.datetime.now(dt.timezone.utc))) != equity.canonical(safety):
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    if frozen_identity != args.startup_candidate_identity:
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    prepared = first_value["restart_preparation"]
+    record = {"reserved_utc":dt.datetime.now(dt.timezone.utc).isoformat(),"run_id":args.run_id,
+        "maximum_controller_invocations":1,"automatic_retry":False,
+        "restart_preparation":{"intent_sha256":prepared["intent_sha256"],"context_sha256":prepared["context_sha256"],
+            "safety_facts_sha256":prepared["safety_facts_sha256"],"source_evidence_sha256":safety["source_evidence_sha256"],
+            "first_read_sha256":hashlib.sha256(live._read_file(first_path, 1048576)).hexdigest(),
+            "settlement_set_sha256":prepared["settlement_set_sha256"],"settlement_facts_sha256":prepared["settlement_facts_sha256"],
+            "candidate_identity":binding["candidate_identity"],"old_guard_sha256":hashlib.sha256(_canonical(args.startup_old_guard)).hexdigest(),
+            "old_activation_sha256":safety["old_activation_sha256"]}}
+    reserved = equity.canonical(record) + b"\n"
+    live._create_file(directory / "attempt-reserved.json", reserved)
+    frozen = dt.datetime.now(dt.timezone.utc)
+    final = equity.materialize_final(data, safety, binding, _atoms(first_value["account"]["collateral_atoms"]),
+        prepared, hashlib.sha256(reserved).hexdigest(), frozen)
+    config, second_path = directory / "public-config.json", directory / "reconciliation-pass-2.json"
+    final_bytes = equity.canonical(final) + b"\n"
+    live._create_file(config, final_bytes)
+    if live._read_file(config, 131072) != final_bytes or live._read_file(directory / "attempt-reserved.json", 65536) != reserved:
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    second_start = dt.datetime.now(dt.timezone.utc)
+    second = control.local_signer.reconcile_account(config, args.rpc_url, args.declared_order, second_path, environment=environment)
+    second_value = _restart_fresh(second, second_path, config, args.declared_order,
+        max(second_start, _parse_time(first_value["observation"]["finished_at"]), _parse_time(final[RESTART_KEY]["started_at"])))
+    equity.verify_preparation(second_value["restart_preparation"], "FINAL", approval=final[RESTART_KEY])
+    if (_account_facts(first_value["account"]) != _account_facts(second_value["account"])
+            or first_value["restart_preparation"]["settlement_facts"] != second_value["restart_preparation"]["settlement_facts"]):
+        raise Refused("RECONCILIATION_DRIFT")
+    # Revalidate the same frozen local evidence after the second cold read,
+    # before preflight can lead to activation/CAS/controller handoff.
+    if (equity.canonical(_read_startup_safety(args.startup_source_root, args, args.startup_old_guard,
+            args.startup_old_bytes, safety["account_identity"], dt.datetime.now(dt.timezone.utc))) != equity.canonical(safety)
+            or args.startup_candidate_identity != frozen_identity):
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    record_path = directory / "reconciliation.json"
+    live._create_file(record_path, _canonical({**second_value,"finished_at":second_value["observation"]["finished_at"]}) + b"\n")
+    args.config, args.reconciliation = str(config), str(record_path)
+    preflight(config, record_path, now=dt.datetime.now(dt.timezone.utc), declared_orders=args.declared_order)
 
 
 def prepare_account(args: argparse.Namespace, directory: Path, environment: dict,
@@ -1289,6 +1443,9 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
     import btc5m_live_guard as guard
     import btc5m_payout_recovery as payout_recovery
     data = control.read_public_config(Path(args.config))
+    import btc5m_startup_equity as equity
+    if equity.classify_public_run(data) == "INTENT":
+        return _prepare_startup_equity(args, directory, environment, data)
     restart = _restart_approval(data, dt.datetime.now(dt.timezone.utc))
     if (getattr(args, "old_run", None) == RESTART_OLD_RUN
             or (stopped is not None and stopped["kind"] == "MANUAL_RESTART")) and restart is None:
@@ -1447,6 +1604,15 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
     import btc5m_live_guard as guard
 
     source_data = control.read_public_config(Path(args.config))
+    import btc5m_startup_equity as equity
+    source_phase = equity.classify_public_run(source_data)
+    public_mode = source_data.get("controlled_run", {}).get("operations_mode")
+    if args.operations_mode is None:
+        args.operations_mode = public_mode or "unattended"
+    if source_phase != "LEGACY" and args.operations_mode != public_mode:
+        raise Refused("LIVE_CONTEXT")
+    if source_phase == "FINAL" and args.auto_prepare:
+        raise Refused("RESTART_APPROVAL_REPLAYED")
     if (args.old_run == RESTART_OLD_RUN or RESTART_KEY in source_data) and not args.auto_prepare:
         raise Refused("RESTART_TWO_NATIVE_READS_REQUIRED")
     if args.auto_prepare:
@@ -1474,7 +1640,10 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
         template = control.read_public_config(Path(args.config))
         template["bot"].update(enable_trading=True, mock_trading=False)
         template.pop("controlled_paper", None)
-        control.check_fixed_values(template, control.MODE_SIGNED_FUTURE_LIVE)
+        if source_phase == "INTENT":
+            control.check_startup_intent(template)
+        else:
+            control.check_fixed_values(template, control.MODE_SIGNED_FUTURE_LIVE)
     control.local_signer._check_environment(os.environ)
     control.public_identity({}, live=True)  # Fail before account credentials on a bad deployment.
     account = account_identity()
@@ -1529,8 +1698,14 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
             raise Refused("STORAGE_BINDING")
         stopped = None
         if args.auto_prepare:
+            if source_phase == "INTENT":
+                args.deployment_id = args.deployment_id or binding["deployment_id"]
+                args.startup_safety = _read_startup_safety(root, args, existing, old_bytes, account, now)
+                stopped = {"kind":"MANUAL_RESTART", "orders":args.startup_safety["declared_orders"]}
             restart = _restart_approval(source_data, now)
-            if existing["run_id"] == RESTART_OLD_RUN or restart is not None:
+            if source_phase == "INTENT":
+                pass  # The fixed operator material above, not the old U recovery classifier.
+            elif existing["run_id"] == RESTART_OLD_RUN or restart is not None:
                 if restart is None:
                     raise Refused("RESTART_APPROVAL_REQUIRED")
                 args.deployment_id = args.deployment_id or binding["deployment_id"]

@@ -1,0 +1,364 @@
+"""R25 public parsing and original-entry regressions. Offline only."""
+import copy
+import datetime as dt
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import btc5m_startup_equity as equity
+import btc5m_control as control
+ORIGINAL_SUPERVISE = control.supervise
+ORIGINAL_PUBLIC_IDENTITY = control.public_identity
+from test_btc5m_launch import native_main  # Original fake lock/storage/secret boundary.
+
+
+@pytest.mark.parametrize("failure", [None, "read1", "materialize", "read2", "facts2", "source",
+    "safety2", "source2", "outer_source2", "identity1", "identity2"])
+def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, failure):
+    """Original Python entry -> two native cold reads -> actual original Broker seed."""
+    import hashlib
+    import os
+    import select
+    import subprocess
+    from types import SimpleNamespace
+    import btc5m_launch as launch
+    import btc5m_control as control
+    import btc5m_live_events as live
+    import btc5m_live_guard as guard
+    env = native_main
+    binary = Path(os.environ["R25_NATIVE_TEST_BINARY"])
+    assert binary.is_file(), "required native probe missing, never skip"
+    selector = "bot::runtime::live_control::startup_history::startup_equity::r25_entry_native_probe"
+    process = subprocess.Popen([str(binary), "--ignored", "--exact", selector, "--nocapture"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    env.cleanup(lambda: process.kill() if process.poll() is None else None)
+    transcript, receipts, observation_frames, native_calls = [], [], [], []
+
+    def response():
+        while True:
+            assert select.select([process.stdout], [], [], 60)[0], "native probe timeout"
+            line = process.stdout.readline()
+            transcript.append(line)
+            assert line, "".join(transcript)
+            if line.startswith("R25_RESPONSE="):
+                return json.loads(line.removeprefix("R25_RESPONSE="))
+
+    metadata = response()
+    monkeypatch.setattr(control.local_signer, "TRADING_ADDRESS", metadata["trading_address"])
+    monkeypatch.setattr(control.local_signer, "SIGNER", metadata["signer_address"])
+    monkeypatch.setattr(live, "TRADING_ADDRESS", metadata["trading_address"].lower())
+    monkeypatch.setattr(live, "SIGNER_ADDRESS", metadata["signer_address"].lower())
+    env.account.update(trading_address=metadata["trading_address"].lower(), signer_address=metadata["signer_address"].lower())
+    env.collection.record["scope"].update(env.account)
+    env.collection.record["_id"] = guard.scope_id(env.account)
+    env.collection.record["run_id"] = launch.RESTART_OLD_RUN
+    env.old.update(env.collection.record)
+    old_activation = json.loads(env.activation.read_bytes())
+    old_activation["account_identity"] = env.account
+    env.activation.write_bytes(live.canonical(old_activation) + b"\n")
+    old_bytes = env.activation.read_bytes()
+    data = control.read_public_config(env.config)
+    data["controlled_run"] = intent()["controlled_run"]
+    data["strategies"]["limits"].pop("max_loss_usd")
+    env.config.write_bytes(live.canonical(data) + b"\n")
+    identity = {"main_head":"a" * 40,"bot_head":"b" * 40,"binary_sha256":"b" * 64,
+                "files":{"src/main.rs":hashlib.sha256((control.BOT / "src/main.rs").read_bytes()).hexdigest()}}
+    if failure in ("identity1", "identity2"):
+        # Real public_identity on an isolated finite source/Git copy, never mutate
+        # the candidate under test or replace the computed identity with a stub.
+        import shutil
+        real_identity = ORIGINAL_PUBLIC_IDENTITY({}, live=True)
+        identity_root = env.config.parent / "identity-root"
+        identity_bot = identity_root / control.BOT.relative_to(control.BOT.parents[4])
+        for name in real_identity["files"]:
+            target = identity_bot / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(control.BOT / name, target)
+        for original, target in [(control.BOT.parents[4], identity_root), (control.BOT, identity_bot)]:
+            shutil.copytree(original / ".git", target / ".git")
+        def candidate_identity(*args, **kwargs):
+            with monkeypatch.context() as context:
+                context.setattr(control, "BOT", identity_bot)
+                return ORIGINAL_PUBLIC_IDENTITY(*args, **kwargs)
+        identity = candidate_identity({}, live=True)
+        monkeypatch.setattr(control, "public_identity", candidate_identity)
+    else:
+        monkeypatch.setattr(control, "public_identity", lambda *args, **kwargs: copy.deepcopy(identity))
+    now = dt.datetime.now(dt.timezone.utc)
+    source = env.root / "r25-takeover"
+    source.mkdir(parents=True)
+    payload = b"synthetic public payout transaction and receipt export\n"
+    (source / "payment.json").write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    safety = {"schema_version":"btc5m-restart-safety-facts/2","takeover_ref":"r25-takeover",
+        "old_run_id":env.old["run_id"],"old_risk_window_id":env.old["risk_window_id"],
+        "old_authorization_ref":env.old["authorization_ref"],"old_candidate_digest":env.old["candidate_digest"],
+        "old_activation_sha256":hashlib.sha256(old_bytes).hexdigest(),"account_identity":env.account,"deployment_id":"dep-1",
+        "asset":{"collateral_symbol":"USDT","collateral_decimals":18,"chain_id":56},"declared_orders":metadata["orders"],
+        "not_before":(now - dt.timedelta(minutes=1)).isoformat(),"expires_at":(now + dt.timedelta(minutes=5)).isoformat(),
+        "known_entrances_not_concurrent":True,"old_loss_latched":False,"other_hard_stop":False,"occupancy_known_clear":True,
+        "funds_ownership_confirmed":True,"source_evidence_sha256":[{"path":"payment.json","sha256":digest}],
+        "startup_settlement_evidence":{"schema_version":"btc5m-startup-settlements/1","chain_id":56,"account_identity":env.account,
+            "deployment_id":"dep-1","collateral_contract":"0x55d398326f99059ff775485246999027b3197955",
+            "ctf_contract":"0x22da1810b194ca018378464a58f6ac2b10c9d244",
+            "sources":[{"producer":"OPERATOR_REDEMPTION_RECORD","path":"payment.json","sha256":digest}],"entries":[metadata["entry"]]}}
+    (source / "outer.json").write_bytes(payload)
+    safety["source_evidence_sha256"] = [{"path":"outer.json", "sha256":digest}]
+    (source / "attempt-reserved.json").write_bytes(live.canonical(safety) + b"\n")
+    preserved = {}
+
+    def probe(operation, config, output, frame=None):
+        process.stdin.write(json.dumps({"operation":operation,"config":str(config),"output":str(output),"frame":frame}) + "\n")
+        process.stdin.flush()
+        assert response() == {"complete":True}
+        result = json.loads(output.read_bytes())
+        receipts.append(result)
+        return result
+
+    real_run = subprocess.run
+    monkeypatch.setattr(control.local_signer, "REPORT_ROOT", env.config.parent)
+    monkeypatch.setattr(control.local_signer, "RECONCILE_BINARY", binary)
+    monkeypatch.setattr(control.local_signer, "RECONCILE_SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
+
+    def native_exec(command, **kwargs):
+        if command[0] == str(binary) and "--config" in command:
+            native_calls.append(command)
+            if (failure == "read1" and len(native_calls) == 1) or (failure == "read2" and len(native_calls) == 2):
+                return subprocess.CompletedProcess(command, 3)
+            config = Path(command[command.index("--config") + 1])
+            output = Path(command[command.index("--output") + 1])
+            frame = kwargs.get("input")
+            if len(receipts) == 0:
+                assert "max_loss_usd" not in json.loads(config.read_bytes())["strategies"]["limits"]
+                assert frame is not None
+                observation_frames.append(frame)
+            probe("observe" if frame is not None else "verify", config, output, frame.decode() if frame is not None else None)
+            if failure == "facts2" and len(native_calls) == 2:
+                corrupt = json.loads(output.read_bytes())
+                corrupt["restart_preparation"]["settlement_facts_sha256"] = "0" * 64
+                output.write_bytes(live.canonical(corrupt) + b"\n")
+            if failure == "source" and len(native_calls) == 1:
+                (source / "payment.json").write_bytes(b"changed source\n")
+            if failure == f"identity{len(native_calls)}":
+                (identity_bot / "src/main.rs").write_bytes(b"// isolated real source drift\n")
+            if len(native_calls) == 2:
+                preserved.update({path:path.read_bytes() for path in [config, config.parent / "attempt-reserved.json"]})
+                if failure in ("source2", "outer_source2"):
+                    name = "payment.json" if failure == "source2" else "outer.json"
+                    (source / name).write_bytes(b"changed after successful second cold read\n")
+                if failure == "safety2":
+                    changed = copy.deepcopy(safety)
+                    changed["expires_at"] = (now + dt.timedelta(minutes=4)).isoformat()
+                    equity.validate_safety(changed, now)  # Valid schema; only frozen bytes drift.
+                    (source / "attempt-reserved.json").write_bytes(live.canonical(changed) + b"\n")
+            return subprocess.CompletedProcess(command, 0)
+        return real_run(command, **kwargs)
+    monkeypatch.setattr(subprocess, "run", native_exec)
+
+    def child(command, **kwargs):
+        env.calls.append("child")
+        env.children.append((command, kwargs))
+        config = Path(command[command.index("--config") + 1])
+        probe("seed", config, env.config.parent / "native-r25-seed.json")
+        return SimpleNamespace(poll=lambda:0)
+    monkeypatch.setattr(control, "run", lambda argv, **kwargs: env.real_run(argv, popen=child, **kwargs))
+    if failure == "materialize":
+        def refuse_materialization(*args, **kwargs):
+            raise ValueError("synthetic materialization refusal")
+        monkeypatch.setattr(equity, "materialize_final", refuse_materialization)
+    argv = ["--config", str(env.config), "--auto-prepare", "--run-id", "btc5m-unattended-live-012",
+        "--risk-window-id", "r25-window", "--authorization-ref", "r25-auth", "--takeover-ref", "r25-takeover",
+        "--operations-mode", "supervised", "--evidence-root", str(env.root)]
+    if failure is not None:
+        drift = failure in ("source", "safety2", "source2", "outer_source2", "identity1", "identity2")
+        expected = launch.Refused if drift else (launch.Refused, control.Refused, ValueError, control.local_signer.Failure)
+        with pytest.raises(expected, match="RESTART_APPROVAL_DRIFT" if drift else None):
+            launch._main(launch.build_parser().parse_args(argv))
+        assert len(native_calls) == (2 if failure in ("read2", "facts2", "safety2", "source2", "outer_source2", "identity2") else 1)
+        assert env.calls == [] and env.children == []
+        assert all(path.read_bytes() == raw for path, raw in preserved.items())
+        assert env.activation.read_bytes() == old_bytes
+        assert env.collection.record == env.old
+        process.kill()
+        process.wait(timeout=10)
+        return
+    result = launch._main(launch.build_parser().parse_args(argv))
+    assert result["facts"]["launcher_exit"] == 0
+    assert env.calls == ["delete", "arm", "child"] and len(env.children) == 1
+    assert [receipt["test_receipt"]["operation"] for receipt in receipts] == ["observe", "verify", "seed"]
+    prepared = env.root / "launch-attempts/btc5m-unattended-live-012"
+    final = json.loads((prepared / "public-config.json").read_bytes())
+    params = equity.validate_final(final)
+    assert params["budget"] == 66872000000000000002
+    assert params["loss"] == equity.derive_loss_atoms(int(final[equity.APPROVAL]["cash_atoms"]), 2000)
+    approved = final[equity.APPROVAL]
+    frozen_start = equity._time(approved["started_at"], millis=True)
+    binding_args = dict(run=approved["run_id"], window=approved["risk_window_id"],
+        authorization=approved["authorization_ref"], mode=approved["operations_mode"],
+        deadline=equity._time(approved["deadline_at"], millis=True), entry_utc=frozen_start + dt.timedelta(seconds=4),
+        entry_boot=100.0, identity=identity, declared=approved["declared_orders"])
+    assert equity.bind_controller(final, **binding_args) == 96.0
+    for key, value in [("mode", "unattended"), ("entry_utc", binding_args["deadline"]),
+                       ("deadline", binding_args["deadline"] + dt.timedelta(seconds=1))]:
+        with pytest.raises(ValueError):
+            equity.bind_controller(final, **{**binding_args, key:value})
+    for key, value in [("old_loss_latched", True), ("attempt_id", approved["old_run_id"]),
+                       ("remaining_loss_atoms", str(params["loss"] + 1)), ("operations_mode", "unattended")]:
+        broken = copy.deepcopy(final)
+        broken[equity.APPROVAL][key] = value
+        with pytest.raises(ValueError):
+            equity.validate_final(broken)
+    assert receipts[0]["restart_preparation"]["settlement_facts"] == receipts[1]["restart_preparation"]["settlement_facts"]
+    assert receipts[2]["test_receipt"]["opening_claim_cash"] == "0"
+    process.stdin.close()
+    assert process.wait(timeout=60) == 0
+    transcript.append(process.stdout.read())
+    assert "1 passed; 0 failed" in "".join(transcript), "exact ignored selector must execute"
+    print("R25_NATIVE_TEST_EXIT=0\n" + "".join(transcript))
+    (env.config.parent / "r25-native-transcript.log").write_text("".join(transcript))
+    # The native producer's bytes, not reconstructed events, enter the original
+    # supervisor's first durable write and the unchanged strict disk reader.
+    frames = [line.encode() + b"\n" for line in "".join(transcript).splitlines()
+              if line.startswith("BTC5M_EVENT ")
+              and json.loads(line.removeprefix("BTC5M_EVENT "))["run_id"] == approved["run_id"]]
+    directory = env.root / "btc5m-unattended-live-012"
+    started = json.loads((directory / "started.json").read_bytes())
+    public_identity = started["public_config_identity"]
+    assert frames and live.validate_live_event(frames[-1], public_identity)["event_kind"] == "final"
+    context = json.loads((directory / "live-context.json").read_bytes())
+    audit = env.config.parent / "r25-audit"
+    store = live.LiveEventStore(audit, started, final, context)
+    wire = env.config.parent / "r25-producer.txt"
+    wire.write_bytes(b"".join(frames))
+    replay = subprocess.Popen([sys.executable, "-B", "-c",
+        "import pathlib,sys;sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())", str(wire)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    facts, terminal = ORIGINAL_SUPERVISE(replay, store, dt.datetime.now(dt.timezone.utc), control.boottime(),
+                                          run_seconds=21600)
+    control.finish_live_evidence(store, facts, terminal)
+    store.close()
+    read = live.read_live_run(audit)
+    assert facts["launcher_exit"] == 0, (facts, read)
+    assert read["events"] == [live.validate_live_event(frame, public_identity) for frame in frames]
+    assert read["ended"]["final_accounting"]["net_pnl"] == "0"
+    assert started["public_config_identity"]["max_loss_usd"] == final["strategies"]["limits"]["max_loss_usd"]
+    startup = next(event for event in read["events"] if event["event_kind"] == "reconciliation"
+                   and event["payload"]["scope"] == "STARTUP")
+    assert startup["payload"]["collateral_atoms"] == final[equity.APPROVAL]["cash_atoms"]
+    for receipt, phase in zip(receipts[:2], ["OBSERVATION", "FINAL"]):
+        kwargs = {"frame": observation_frames[0]} if phase == "OBSERVATION" else {"approval": final[equity.APPROVAL]}
+        equity.verify_preparation(receipt["restart_preparation"], phase, **kwargs)
+        broken = copy.deepcopy(receipt["restart_preparation"])
+        broken["settlement_facts"]["paid"][0]["right_anchor"]["collateral_atoms"] = "1"
+        with pytest.raises(ValueError):
+            equity.verify_preparation(broken, phase, **kwargs)
+    for key in ["cash_atoms", "remaining_loss_atoms", "startup_settlement_facts_sha256", "startup_settlement_evidence"]:
+        broken = copy.deepcopy(final)
+        del broken[equity.APPROVAL][key]
+        with pytest.raises(ValueError):
+            equity.validate_final(broken)
+
+
+
+
+def intent():
+    return {"controlled_run": {"budget_usdt": "66.872000000000000002", "operations_mode": "supervised",
+            "duration_seconds": 21600, "loss_policy": "startup_equity_percent_v1", "max_loss_bps": 2000},
+            "strategies": {"btc_arb": {"order_usd": 1}, "limits": {
+                "max_order_usd": 1, "max_market_usd": 1, "max_total_usd": 10}}}
+
+
+def test_r25_raw_shapes_and_integer_tokens():
+    data = intent()
+    assert equity.classify_public_run(data) == "INTENT"
+    assert equity.parse_intent(data)["budget"] == 66872000000000000002
+    for rate in [0, 10001, -1, True, 2000.0, "2000", None]:
+        broken = copy.deepcopy(data)
+        broken["controlled_run"]["max_loss_bps"] = rate
+        with pytest.raises(ValueError):
+            equity.parse_intent(broken)
+    for key in ["loss_policy", "max_loss_bps", "operations_mode", "duration_seconds", "budget_usdt"]:
+        broken = copy.deepcopy(data)
+        del broken["controlled_run"][key]
+        with pytest.raises(ValueError):
+            equity.parse_intent(broken)
+    for token in ["2000.0", "2e3", "true", '"2000"']:
+        broken = json.loads(json.dumps(data).replace('"max_loss_bps": 2000', f'"max_loss_bps": {token}'))
+        with pytest.raises(ValueError):
+            equity.parse_intent(broken)
+    for rate in [1, 10000]:
+        good = copy.deepcopy(data)
+        good["controlled_run"]["max_loss_bps"] = rate
+        assert equity.parse_intent(good)["bps"] == rate
+
+
+def test_r25_checked_floor_and_final_mirror():
+    assert equity.derive_loss_atoms(87644512986227323800, 2000) == 17528902000000000000
+    assert equity.derive_loss_atoms(100 * 10**18, 10000) == 100 * 10**18
+    for cash, rate in [(1, 1), (0, 2000), (2**256 - 1, 10000), (10**30, 10000)]:
+        with pytest.raises(ValueError):
+            equity.derive_loss_atoms(cash, rate)
+
+
+def test_r25_mode_duration_and_frozen_deadline():
+    for mode, maximum in [("supervised", 21600), ("unattended", 86400)]:
+        data = intent()
+        data["controlled_run"].update(operations_mode=mode, duration_seconds=maximum)
+        assert equity.parse_intent(data)["duration"] == maximum
+        for duration in [0, maximum + 1, True, 1.0, "1"]:
+            data["controlled_run"]["duration_seconds"] = duration
+            with pytest.raises(ValueError):
+                equity.parse_intent(data)
+
+
+def test_r25_legacy_original_producer_supervisor_reader():
+    """Legacy producer remains readable without R25 objects or historical rewrites."""
+    import os
+    import subprocess
+    from test_btc5m_control import ControlledLiveSupervisorTests
+    import btc5m_live_events as live
+    binary = os.environ["R25_NATIVE_TEST_BINARY"]
+    selector = "bot::runtime::live_control::candidate_tests::live_shutdown_after_pending_post_cancellation_keeps_unknown_risk_and_one_hash"
+    result = subprocess.run([binary, "--exact", selector, "--nocapture"], capture_output=True, timeout=60)
+    assert result.returncode == 0 and b"1 passed; 0 failed" in result.stdout
+    frames = [line + b"\n" for line in result.stdout.splitlines() if line.startswith(live.EVENT_PREFIX)]
+    consumer = ControlledLiveSupervisorTests(methodName="runTest")
+    consumer.setUp()
+    try:
+        facts, terminal, read, store = consumer.consume(frames)
+        assert facts["launcher_exit"] == 0 and terminal is not None
+        assert read["events"] == [live.validate_live_event(frame) for frame in frames]
+        before = {path.name:path.read_bytes() for path in store.directory.iterdir() if path.is_file()}
+        live.read_live_run(store.directory)
+        assert before == {path.name:path.read_bytes() for path in store.directory.iterdir() if path.is_file()}
+        assert equity.APPROVAL not in json.loads((store.directory / "public-config.json").read_bytes())
+    finally:
+        consumer.doCleanups()
+
+
+def test_r25_actual_public_identity_and_ordinary_binaries():
+    """Read real Git/source/ordinary release identities; no identity stub or credentials."""
+    import hashlib
+    import os
+    import subprocess
+    binary = Path(os.environ["R25_LIVE_BINARY"])
+    reconcile = Path(os.environ["R25_RECONCILE_BINARY"])
+    assert control.LIVE_BINARY == binary
+    assert control.LIVE_BINARY_SHA256 == hashlib.sha256(binary.read_bytes()).hexdigest()
+    assert control.local_signer.RECONCILE_BINARY == reconcile
+    assert control.local_signer.RECONCILE_SHA256 == hashlib.sha256(reconcile.read_bytes()).hexdigest()
+    identity = control.public_identity({}, live=True)
+    assert identity["main_head"] == "810d27a264456a55826769e609575609d5b3677e"
+    assert identity["bot_head"] == "e27dd72d116bfc1d7bc3c424025773ebbcdf2d42"
+    for leaf in ["tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
+                 "src/service/predict_fun/account/runtime_claims/startup_settlement.rs"]:
+        assert identity["files"][leaf] == hashlib.sha256((control.BOT / leaf).read_bytes()).hexdigest()
+    for executable in [binary, reconcile]:
+        result = subprocess.run([str(executable), "--help"], capture_output=True, timeout=15,
+                                env={"PATH":"/usr/bin:/bin", "HOME":os.environ["HOME"]})
+        assert result.returncode == 0, result.stderr
+        assert b"Usage" in result.stdout or b"usage" in result.stdout
+

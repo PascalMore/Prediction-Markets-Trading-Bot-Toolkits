@@ -514,6 +514,10 @@ pub(crate) fn check_runtime_config(cfg: &super::AppConfig, strategy: &str) -> Re
     if selected.is_none() && cfg.controlled_live.is_none() { return Ok(()); }
     let run = cfg.controlled.as_ref().ok_or_else(|| anyhow::anyhow!("CONTROLLED_MODE: LIVE_CONTEXT"))?;
     let options = selected.ok_or_else(|| anyhow::anyhow!("CONTROLLED_MODE: LIVE_CONTEXT"))?;
+    if let Some(approval) = &options.restart_approval {
+        approval.check_window(options.operations_mode.as_str(), options.budget_secs,
+            run.started_at, options.deadline_at, &options.params)?;
+    }
     if cfg.controlled_live.as_ref() != Some(options)
         || run.mode != super::ControlledMode::SignedFutureLive
         || strategy != "BTC arbitrage" || !cfg.live_trading_allowed()

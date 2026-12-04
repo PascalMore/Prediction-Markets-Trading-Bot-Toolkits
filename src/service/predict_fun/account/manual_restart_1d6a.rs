@@ -19,6 +19,13 @@ use serde::Deserialize;
 use crate::config::controlled_live::ActivationAccountIdentity;
 use crate::service::venue::AccountIdentity;
 
+#[path = "manual_restart_1d6a/percent.rs"]
+mod percent;
+use percent::RiskBasis;
+#[path = "manual_restart_1d6a/observation.rs"]
+mod observation;
+pub use observation::{ReadOnlyRestartReader, RestartObservation, RestartReconcileRead};
+
 /// The one old window this approval may take over.
 pub const OLD_RUN_ID: &str = "btc5m-live-1d6a37813fbe4b7e";
 /// The old window's total supervised loss threshold `L`, in collateral atoms.
@@ -129,14 +136,13 @@ pub struct RestartApproval {
     expires_at: DateTime<Utc>,
     verified_evidence_sha256: String,
     cash_atoms: U256,
-    old_risk_atoms: U256,
+    risk_basis: RiskBasis,
     remaining_loss_atoms: U256,
 }
 
 /// The approval as the public configuration states it. Unknown members are a
 /// refusal, never ignored: a typo may not silently drop a binding.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ApprovalWire {
     old_run_id: String,
     old_risk_window_id: String,
@@ -161,8 +167,9 @@ struct ApprovalWire {
     occupancy_known_clear: bool,
     verified_evidence_sha256: String,
     cash_atoms: String,
-    old_risk_atoms: String,
     remaining_loss_atoms: String,
+    #[serde(flatten)]
+    risk: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -213,8 +220,8 @@ fn time(value: &str) -> Result<DateTime<Utc>, Refusal> {
 /// A file without the section is not a restart window and keeps the old path.
 /// A file with the section must state one complete, well-formed approval.
 pub fn parse(raw: &str) -> Result<Option<RestartApproval>, Refusal> {
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|_| Refusal::ApprovalDrift)?;
+    let value = crate::config::run_parameters::strict_value(raw)
+        .map_err(|_| Refusal::ApprovalDrift)?;
     let section = match value.get(APPROVAL_KEY) {
         None => return Ok(None),
         Some(serde_json::Value::Null) => return Err(Refusal::ApprovalRequired),
@@ -222,6 +229,7 @@ pub fn parse(raw: &str) -> Result<Option<RestartApproval>, Refusal> {
     };
     let wire: ApprovalWire =
         serde_json::from_value(section).map_err(|_| Refusal::ApprovalDrift)?;
+    let risk_basis = percent::parse_basis(raw, &wire.risk)?;
     if !valid_public_id(&wire.old_run_id)
         || !valid_public_id(&wire.old_risk_window_id)
         || !valid_public_id(&wire.old_authorization_ref)
@@ -272,7 +280,7 @@ pub fn parse(raw: &str) -> Result<Option<RestartApproval>, Refusal> {
     if expires_at <= not_before {
         return Err(Refusal::ApprovalDrift);
     }
-    Ok(Some(RestartApproval {
+    let approval = RestartApproval {
         old_run_id: wire.old_run_id,
         old_risk_window_id: wire.old_risk_window_id,
         old_authorization_ref: wire.old_authorization_ref,
@@ -291,9 +299,11 @@ pub fn parse(raw: &str) -> Result<Option<RestartApproval>, Refusal> {
         expires_at,
         verified_evidence_sha256: wire.verified_evidence_sha256,
         cash_atoms: atoms(&wire.cash_atoms)?,
-        old_risk_atoms: atoms(&wire.old_risk_atoms)?,
+        risk_basis,
         remaining_loss_atoms: atoms(&wire.remaining_loss_atoms)?,
-    }))
+    };
+    approval.risk_basis.check_structure(&approval)?;
+    Ok(Some(approval))
 }
 
 /// The remaining loss allowance `R = floor(L - U)` at the existing precision.
@@ -315,6 +325,28 @@ pub fn risk_allowance(old_risk_atoms: U256) -> Result<U256, Refusal> {
 }
 
 impl RestartApproval {
+    /// Bind the unchanged Broker options to the same final risk and fixed clocks.
+    pub fn check_window(&self, mode: &str, duration: i64, started_at: DateTime<Utc>,
+        deadline_at: DateTime<Utc>, params: &crate::config::RunParameters) -> Result<(), Refusal> {
+        if let RiskBasis::StartupEquity { mode: expected_mode, duration: expected_duration,
+            started, deadline, budget, .. } = &self.risk_basis {
+            if mode != expected_mode || u64::try_from(duration).ok() != Some(*expected_duration)
+                || started_at != *started || deadline_at != *deadline
+                || params.budget != *budget || params.loss != self.remaining_loss_atoms {
+                return Err(Refusal::ApprovalDrift);
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::service::predict_fun::account) fn startup_settlements(&self)
+        -> Option<&super::runtime_claims::startup_settlement::ValidatedStartupSettlements> {
+        match &self.risk_basis {
+            RiskBasis::StartupEquity { settlements, .. } => Some(settlements),
+            RiskBasis::LegacyAbsolute { .. } => None,
+        }
+    }
+
     /// The approval's own internal consistency: old window, identity, validity
     /// and the risk arithmetic. It never compares cash; that is [`Self::bind`].
     pub fn check(&self, identity: &AccountIdentity, now: DateTime<Utc>) -> Result<(), Refusal> {
@@ -337,9 +369,7 @@ impl RestartApproval {
         if now < self.not_before || now >= self.expires_at {
             return Err(Refusal::ApprovalExpired);
         }
-        if self.remaining_loss_atoms != risk_allowance(self.old_risk_atoms)? {
-            return Err(Refusal::RiskNotExpressible);
-        }
+        self.risk_basis.check(self, now)?;
         Ok(())
     }
 
@@ -381,6 +411,9 @@ impl RestartApproval {
         if self.cash_atoms < opening.budget {
             return Err(Refusal::OpeningCash);
         }
+        if matches!(self.risk_basis, RiskBasis::StartupEquity { .. }) {
+            self.risk_basis.check_budget(opening.budget)?;
+        }
         Ok(())
     }
 }
@@ -409,7 +442,7 @@ pub fn seed_cash(
 
 // Same dependency-free FIPS-180-4 primitive used by service/clob.rs; kept
 // private here because that service's helper is private and dependencies frozen.
-fn sha256_hex(input: &[u8]) -> String {
+pub(in crate::service::predict_fun::account) fn sha256_hex(input: &[u8]) -> String {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
         0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
@@ -513,10 +546,10 @@ pub fn for_native(raw: &str, declared: &[String]) -> Result<Option<RestartApprov
         }
         let params = crate::config::RunParameters::from_raw(raw)
             .map_err(|_| Refusal::ApprovalDrift)?;
-        if params.budget != U256::from(66_872_000_000_000_000_002u128)
-            || params.loss != approval.remaining_loss_atoms
-            || approval.remaining_loss_atoms != risk_allowance(approval.old_risk_atoms)?
+        if params.loss != approval.remaining_loss_atoms
+            || approval.remaining_loss_atoms != approval.risk_basis.allowance(approval.cash_atoms)?
         { return Err(Refusal::RiskNotExpressible); }
+        approval.risk_basis.check_budget(params.budget)?;
         approval.check_declaration(declared)?;
     }
     Ok(approval)
@@ -608,402 +641,6 @@ pub fn opening_cash_matches(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::config::controlled_live::ActivationAccountIdentity;
-    use crate::models::VenueId;
-    use crate::service::venue::AccountMode;
-
-    fn identity() -> AccountIdentity {
-        AccountIdentity {
-            chain_id: 56,
-            trading_address: format!("0x{}", "1".repeat(40)),
-            mode: AccountMode::PredictAccount,
-            signer_address: format!("0x{}", "2".repeat(40)),
-            venue: VenueId::PredictFun,
-        }
-    }
-
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-12-03T12:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-    }
-
-    /// One synthetic approval: no production K, U, account or authorization.
-    pub(crate) fn approval() -> serde_json::Value {
-        serde_json::json!({
-            "old_run_id": OLD_RUN_ID,
-            "old_risk_window_id": "synthetic-old-window",
-            "old_authorization_ref": "synthetic-old-auth",
-            "old_candidate_digest": "a".repeat(64),
-            "old_activation_sha256": "c".repeat(64),
-            "account_identity": {
-                "venue": "PREDICT_FUN", "chain_id": 56,
-                "account_mode": "predict-account",
-                "trading_address": format!("0x{}", "1".repeat(40)),
-                "signer_address": format!("0x{}", "2".repeat(40)),
-            },
-            "deployment_id": "synthetic-deployment",
-            "asset": {"collateral_symbol": "USDT", "collateral_decimals": 18, "chain_id": 56},
-            "candidate_identity": {"binary_sha256": "b".repeat(64)},
-            "public_config_sha256": "f".repeat(64),
-            "declared_orders": [format!("0x{}", "d".repeat(64))],
-            "run_id": "synthetic-restart-run",
-            "risk_window_id": "synthetic-restart-window",
-            "authorization_ref": "synthetic-restart-auth",
-            "attempt_id": "synthetic-restart-run",
-            "not_before": "2026-12-03T11:59:00Z",
-            "expires_at": "2026-12-03T12:05:00Z",
-            "known_entrances_not_concurrent": true,
-            "old_loss_latched": false,
-            "other_hard_stop": false,
-            "occupancy_known_clear": true,
-            "verified_evidence_sha256": "e".repeat(64),
-            "cash_atoms": "70000000000000000003",
-            "old_risk_atoms": "6938200000000000000",
-            "remaining_loss_atoms": "13061800000000000000",
-        })
-    }
-
-    fn raw(section: Option<serde_json::Value>) -> String {
-        let mut value = serde_json::json!({"controlled_run": {
-            "budget_usdt": "66.872000000000000002",
-            "duration_seconds": 86400,
-            "operations_mode": "unattended",
-        }});
-        if let Some(section) = section {
-            value[APPROVAL_KEY] = section;
-        }
-        value.to_string()
-    }
-
-    fn parsed() -> RestartApproval {
-        parse(&raw(Some(approval()))).unwrap().unwrap()
-    }
-
-    /// The same synthetic approval, valid around the real clock `seed_cash` reads.
-    fn live_valid() -> RestartApproval {
-        let mut value = approval();
-        let now = Utc::now();
-        value["not_before"] =
-            serde_json::json!((now - chrono::Duration::minutes(1)).to_rfc3339());
-        value["expires_at"] =
-            serde_json::json!((now + chrono::Duration::minutes(5)).to_rfc3339());
-        parse(&raw(Some(value))).unwrap().unwrap()
-    }
-
-    fn opening_for<'a>(who: &'a AccountIdentity, cash: u128) -> Opening<'a> {
-        Opening {
-            identity: who,
-            budget: U256::from(66_872_000_000_000_000_002u128),
-            collateral: U256::from(cash),
-            now: now(),
-        }
-    }
-
-    /// One complete public configuration that needs the approval: same B and R.
-    pub(crate) fn public_raw(approval: Option<serde_json::Value>, budget: &str, loss: f64) -> String {
-        let mut value = serde_json::json!({
-            "controlled_run": {
-                "budget_usdt": budget,
-                "duration_seconds": 86400,
-                "operations_mode": "unattended",
-            },
-            "strategies": {
-                "btc_arb": {"order_usd": 1},
-                "limits": {"max_order_usd": 1, "max_market_usd": 1, "max_total_usd": 10,
-                           "max_loss_usd": loss},
-            },
-        });
-        if let Some(mut approval) = approval {
-            
-            approval["public_config_sha256"] = serde_json::json!(sha256_hex(value.to_string().as_bytes()));
-            value[APPROVAL_KEY] = approval;
-        }
-        value.to_string()
-    }
-
-    const RESTART_BUDGET_TEXT: &str = "66.872000000000000002";
-    const RESTART_LOSS: f64 = 13.0618;
-
-    #[test]
-    fn native_config_digest_preserves_python_tokens_and_rejects_drift() {
-        assert_eq!(sha256_hex(b"abc"),
-                   "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-        let declared = vec![format!("0x{}", "d".repeat(64))];
-        let raw = public_raw(Some(approval()), RESTART_BUDGET_TEXT, RESTART_LOSS);
-        assert!(for_native(&(raw.clone() + "\n"), &declared).is_ok());
-        let mut changed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        changed["strategies"]["limits"]["max_total_usd"] = serde_json::json!(11);
-        assert_eq!(for_native(&changed.to_string(), &declared).unwrap_err(), Refusal::ApprovalDrift);
-        // Python-style exponent and escaped unicode are hashed as emitted,
-        // never rewritten through serde/f64 into another config identity.
-        let public = r#"{"description":"\\u4e2d","vol":5e-05}"#;
-        let raw = format!(r#"{{"description":"\\u4e2d","manual_restart_1d6a":{{}},"vol":5e-05}}"#);
-        assert_eq!(public_digest(&raw).unwrap(), sha256_hex(public.as_bytes()));
-    }
-
-    #[test]
-    fn the_native_binding_needs_the_budget_loss_and_declaration() {
-        let declared = vec![format!("0x{}", "d".repeat(64))];
-        let exact = public_raw(Some(approval()), RESTART_BUDGET_TEXT, RESTART_LOSS);
-        let bound = for_native(&exact, &declared).unwrap();
-        assert_eq!(bound.map(|value| value.cash_atoms), Some(parsed().cash_atoms));
-        // A different B, R or history is not this window's approval.
-        for raw in [public_raw(Some(approval()), "66.872000000000000003", RESTART_LOSS),
-                    public_raw(Some(approval()), RESTART_BUDGET_TEXT, 12.0)] {
-            assert_eq!(for_native(&raw, &declared).unwrap_err(), Refusal::RiskNotExpressible);
-        }
-        assert_eq!(for_native(&exact, &[]).unwrap_err(), Refusal::ApprovalDrift);
-        // A file without the section keeps the old path, never a drifted one.
-        let plain = public_raw(None, RESTART_BUDGET_TEXT, 20.0);
-        assert_eq!(for_native(&plain, &declared).unwrap(), None);
-    }
-
-    #[test]
-    fn the_seed_accepts_only_the_approved_cash_or_the_old_rule() {
-        let approval = live_valid();
-        let who = identity();
-        let snapshot = |cash: Option<u128>| crate::service::venue::AccountSnapshot {
-            identity: who.clone(),
-            collateral_atoms: cash.map(U256::from),
-            gas_atoms: None,
-            positions: Vec::new(),
-            positions_explained: true,
-            settled_zero: Vec::new(),
-            claimed_win: Vec::new(),
-            open_orders: Vec::new(),
-            complete: true,
-        };
-        let budget = Some(U256::from(66_872_000_000_000_000_002u128));
-        let exact = snapshot(Some(70_000_000_000_000_000_003));
-        assert_eq!(seed_cash(Some(&approval), budget, &who, &exact, U256::ZERO).unwrap(),
-                   OpeningCash::ApprovedK(approval.cash_atoms));
-        // Old payouts inside K are never added again: a nonzero explained claim
-        // changes neither the decision nor the opening credit.
-        let with_claim = U256::from(1_000_000_000_000_000_000u128);
-        assert_eq!(seed_cash(Some(&approval), budget, &who, &exact, with_claim).unwrap(),
-                   OpeningCash::ApprovedK(approval.cash_atoms));
-        assert_eq!(opening_claim_cash(OpeningCash::ApprovedK(approval.cash_atoms), with_claim),
-                   U256::ZERO);
-        for cash in [70_000_000_000_000_000_002u128, 70_000_000_000_000_000_004u128] {
-            assert_eq!(seed_cash(Some(&approval), budget, &who, &snapshot(Some(cash)),
-                                 U256::ZERO).unwrap_err(), Refusal::OpeningCash);
-        }
-        // A read without cash cannot prove the approved baseline.
-        assert_eq!(seed_cash(Some(&approval), budget, &who, &snapshot(None), U256::ZERO)
-                       .unwrap_err(), Refusal::OpeningCash);
-        // A window with no declared budget keeps the historical seed path.
-        assert_eq!(seed_cash(None, None, &who, &snapshot(None), U256::ZERO).unwrap(),
-                   OpeningCash::DeclaredBudget);
-        assert_eq!(seed_cash(Some(&approval), None, &who, &exact, U256::ZERO).unwrap_err(),
-                   Refusal::ApprovalDrift);
-    }
-
-    #[test]
-    fn the_live_binding_is_one_attempt_only() {
-        let declared = vec![format!("0x{}", "d".repeat(64))];
-        let raw = public_raw(Some(approval()), RESTART_BUDGET_TEXT, RESTART_LOSS);
-        assert!(for_live(&raw, &declared, "synthetic-restart-run", "synthetic-restart-window",
-                         "synthetic-restart-auth").is_ok());
-        assert_eq!(for_live(&raw, &declared, "synthetic-restart-run", "synthetic-restart-window",
-                            "synthetic-restart-auth-2").unwrap_err(), Refusal::ApprovalReplayed);
-    }
-
-    #[test]
-    fn a_file_without_the_section_keeps_the_old_path() {
-        assert_eq!(parse(&raw(None)).unwrap(), None);
-        assert_eq!(
-            parse(&serde_json::json!({APPROVAL_KEY: null}).to_string()).unwrap_err(),
-            Refusal::ApprovalRequired
-        );
-    }
-
-    #[test]
-    fn the_approved_cash_opens_the_window_and_keeps_the_budget() {
-        let approval = parsed();
-        let who = identity();
-        let at = opening_for(&who, 70_000_000_000_000_000_003);
-        assert_eq!(
-            opening_cash(Some(&approval), &at).unwrap(),
-            OpeningCash::ApprovedK(approval.cash_atoms)
-        );
-        // B is the declared budget, never the approved cash.
-        assert_eq!(
-            approval.cash_atoms,
-            U256::from(70_000_000_000_000_000_003u128)
-        );
-        assert!(approval.cash_atoms > at.budget);
-        assert_eq!(
-            opening_claim_cash(OpeningCash::ApprovedK(approval.cash_atoms), U256::from(1u8)),
-            U256::ZERO
-        );
-        assert_eq!(
-            opening_claim_cash(OpeningCash::DeclaredBudget, U256::from(1u8)),
-            U256::from(1u8)
-        );
-    }
-
-    #[test]
-    fn one_atom_of_cash_drift_is_refused() {
-        let approval = parsed();
-        let who = identity();
-        for cash in [70_000_000_000_000_000_002u128, 70_000_000_000_000_000_004u128] {
-            assert_eq!(
-                opening_cash(Some(&approval), &opening_for(&who, cash)).unwrap_err(),
-                Refusal::OpeningCash
-            );
-        }
-    }
-
-    #[test]
-    fn the_old_rule_still_adds_the_claims() {
-        let who = identity();
-        let at = opening_for(&who, 66_872_000_000_000_000_002 + 1_000_000_000_000_000_000);
-        let claims = U256::from(1_000_000_000_000_000_000u128);
-        let cash = opening_cash(None, &at).unwrap();
-        assert_eq!(cash, OpeningCash::DeclaredBudget);
-        assert!(cash.matches(&at, claims));
-        assert!(!cash.matches(&at, U256::ZERO));
-    }
-
-    #[test]
-    fn a_drifted_identity_or_declaration_is_refused() {
-        let approval = parsed();
-        let other = AccountIdentity {
-            trading_address: format!("0x{}", "9".repeat(40)),
-            ..identity()
-        };
-        let at = opening_for(&other, 70_000_000_000_000_000_003);
-        assert_eq!(
-            opening_cash(Some(&approval), &at).unwrap_err(),
-            Refusal::ApprovalDrift
-        );
-        assert_eq!(
-            approval.check_declaration(&[format!("0x{}", "d".repeat(64))]),
-            Ok(())
-        );
-        assert_eq!(
-            approval.check_declaration(&[format!("0x{}", "e".repeat(64))]),
-            Err(Refusal::ApprovalDrift)
-        );
-        // The order and length of the declaration are part of the binding.
-        assert_eq!(approval.check_declaration(&[]), Err(Refusal::ApprovalDrift));
-    }
-
-    #[test]
-    fn the_wrong_old_window_or_attempt_is_refused() {
-        let mut drifted = approval();
-        drifted["old_run_id"] = serde_json::json!("btc5m-live-other");
-        let drifted = parse(&raw(Some(drifted))).unwrap().unwrap();
-        let who = identity();
-        assert_eq!(
-            opening_cash(
-                Some(&drifted),
-                &opening_for(&who, 70_000_000_000_000_000_003)
-            )
-            .unwrap_err(),
-            Refusal::ApprovalDrift
-        );
-        let approval = parsed();
-        assert!(approval
-            .check_attempt(
-                "synthetic-restart-run",
-                "synthetic-restart-window",
-                "synthetic-restart-auth"
-            )
-            .is_ok());
-        assert_eq!(
-            approval.check_attempt(
-                "synthetic-restart-run",
-                "synthetic-restart-window",
-                "synthetic-restart-auth-2"
-            ),
-            Err(Refusal::ApprovalReplayed)
-        );
-    }
-
-    #[test]
-    fn an_expired_or_unstarted_approval_is_refused() {
-        let approval = parsed();
-        let who = identity();
-        let mut at = opening_for(&who, 70_000_000_000_000_000_003);
-        at.now = approval.expires_at;
-        assert_eq!(
-            opening_cash(Some(&approval), &at).unwrap_err(),
-            Refusal::ApprovalExpired
-        );
-        at.now = approval.not_before - chrono::Duration::seconds(1);
-        assert_eq!(
-            opening_cash(Some(&approval), &at).unwrap_err(),
-            Refusal::ApprovalExpired
-        );
-        // The boundary itself is inside the approval.
-        at.now = approval.not_before;
-        assert!(opening_cash(Some(&approval), &at).is_ok());
-    }
-
-    #[test]
-    fn the_remaining_allowance_is_floored_never_rounded_up() {
-        let total = U256::from(OLD_TOTAL_LOSS_ATOMS);
-        // R = floor(L - U) at the existing precision.
-        assert_eq!(
-            risk_allowance(U256::from(6_938_200_000_000_000_000u128)).unwrap(),
-            U256::from(13_061_800_000_000_000_000u128)
-        );
-        // A remainder below one precision unit floors to zero: refused, never
-        // rounded up into an allowance that does not exist.
-        let below_one = total - U256::from(MONEY_PRECISION_ATOMS - 1);
-        assert_eq!(
-            risk_allowance(below_one).unwrap_err(),
-            Refusal::RiskNotExpressible
-        );
-        // One atom of remainder over a whole unit floors down, never up.
-        let floored = total - U256::from(MONEY_PRECISION_ATOMS * 5 + 1);
-        assert_eq!(
-            risk_allowance(floored).unwrap(),
-            U256::from(MONEY_PRECISION_ATOMS * 5)
-        );
-        for unknown in [U256::ZERO, total, total + U256::from(1u8)] {
-            assert_eq!(risk_allowance(unknown).unwrap_err(), Refusal::RiskNotExpressible);
-        }
-        // A ceiling tighter than the remainder is not the floor of it.
-        let mut drifted = approval();
-        drifted["remaining_loss_atoms"] = serde_json::json!("130618000000000000001");
-        let drifted = parse(&raw(Some(drifted))).unwrap().unwrap();
-        assert_eq!(
-            drifted.check(&identity(), now()).unwrap_err(),
-            Refusal::RiskNotExpressible
-        );
-    }
-
-    #[test]
-    fn an_unproven_occupancy_or_an_existing_stop_is_refused() {
-        for key in ["old_loss_latched", "other_hard_stop"] {
-            let mut latched = approval();
-            latched[key] = serde_json::json!(true);
-            assert_eq!(parse(&raw(Some(latched))).unwrap_err(), Refusal::UnknownOccupancy);
-        }
-        for key in ["known_entrances_not_concurrent", "occupancy_known_clear"] {
-            let mut unknown = approval();
-            unknown[key] = serde_json::json!(false);
-            assert_eq!(parse(&raw(Some(unknown))).unwrap_err(), Refusal::UnknownOccupancy);
-        }
-    }
-
-    #[test]
-    fn a_malformed_or_unknown_member_is_a_refusal() {
-        let mut broken = approval();
-        broken["unexpected_member"] = serde_json::json!(1);
-        assert_eq!(parse(&raw(Some(broken))).unwrap_err(), Refusal::ApprovalDrift);
-        let mut broken = approval();
-        broken["cash_atoms"] = serde_json::json!("70.000000000000000003");
-        assert_eq!(parse(&raw(Some(broken))).unwrap_err(), Refusal::ApprovalDrift);
-        let mut broken = approval();
-        broken["asset"] = serde_json::json!({"collateral_symbol": "USDC", "collateral_decimals": 18, "chain_id": 56});
-        assert_eq!(parse(&raw(Some(broken))).unwrap_err(), Refusal::ApprovalDrift);
-        assert_eq!(parse("{").unwrap_err(), Refusal::ApprovalDrift);
-    }
-}
+#[path = "manual_restart_1d6a/tests.rs"]
+pub(crate) mod tests;
 

@@ -240,8 +240,17 @@ async fn main() -> Result<()> {
         rpc_url,
         budget_atoms: None,
         restart_approval: None,
+        restart_observation: None,
     };
 
+    let phase_raw = std::fs::read_to_string(&cli.config).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
+    use polymarket_toolkits::config::run_parameters::{public_run_phase, PublicRunPhase};
+    match public_run_phase(&phase_raw)? {
+        PublicRunPhase::StartupEquityIntent => anyhow::bail!("RESTART_APPROVAL_REQUIRED"),
+        PublicRunPhase::StartupEquityFinal if controlled.as_ref().and_then(|run| run.live.as_ref()).is_none() =>
+            anyhow::bail!("RESTART_APPROVAL_REQUIRED"),
+        _ => {}
+    }
     let mut cfg = match controlled.clone() {
         Some(mut run) => {
             // Only the fixed strategy may run in a controlled mode, and only
@@ -307,6 +316,10 @@ async fn main() -> Result<()> {
                 let approval = predict_fun::account::manual_restart_1d6a::for_live(
                     &raw, &run_context.reconciled_orders, &run_id,
                     &options.risk_window_id, &options.authorization_ref)?;
+                if let Some(approval) = &approval {
+                    approval.check_window(options.operations_mode.as_str(), options.budget_secs,
+                        run.started_at, options.deadline_at, &options.params)?;
+                }
                 run_context.restart_approval = approval.clone();
                 options.restart_approval = approval;
             }

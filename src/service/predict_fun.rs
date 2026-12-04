@@ -611,11 +611,11 @@ pub struct PredictFunClient {
 
 impl PredictFunClient {
     pub fn new(cfg: &AppConfig) -> Result<Arc<Self>> {
-        let network = cfg.predict_fun.network;
-        let api_key = cfg
-            .credentials
-            .predict_api_key
-            .clone()
+        Self::client_from_read_inputs(cfg.predict_fun.network, cfg.credentials.predict_api_key.clone())
+    }
+
+    fn client_from_read_inputs(network: PredictNetwork, api_key: Option<String>) -> Result<Arc<Self>> {
+        let api_key = api_key
             .filter(|k| !k.trim().is_empty());
         if network == PredictNetwork::Mainnet && api_key.is_none() {
             bail!(
@@ -1278,19 +1278,7 @@ impl PredictFunTrader {
             .as_deref()
             .map(|a| Address::from_str(a.trim()).context("parsing predict_account"))
             .transpose()?;
-        let trader = Self {
-            client,
-            signer,
-            account,
-            jwt: tokio::sync::RwLock::new(None),
-            gate: AccountGate::new(),
-            generations: RwLock::new(HashMap::new()),
-            run_context: RwLock::new(None),
-            bound_orders: RwLock::new(HashMap::new()),
-            history_proven: RwLock::new(HashMap::new()),
-            startup_history: RwLock::new(Default::default()),
-            controlled_metadata: RwLock::new(controlled::ControlledMetadataStore::new()),
-        };
+        let trader = Self::trader_from_read_inputs(client, signer, account, None);
         if cfg.live_trading_allowed() {
             if let Some(context) =
                 account::run_confirmation_slot().claim_context(&trader.identity())?
@@ -1302,6 +1290,23 @@ impl PredictFunTrader {
             }
         }
         Ok(trader)
+    }
+
+    fn trader_from_read_inputs(client: Arc<PredictFunClient>, signer: PrivateKeySigner,
+        account: Option<Address>, context: Option<account::RunContext>) -> Self {
+        Self {
+            client,
+            signer,
+            account,
+            jwt: tokio::sync::RwLock::new(None),
+            gate: AccountGate::new(),
+            generations: RwLock::new(HashMap::new()),
+            run_context: RwLock::new(context),
+            bound_orders: RwLock::new(HashMap::new()),
+            history_proven: RwLock::new(HashMap::new()),
+            startup_history: RwLock::new(Default::default()),
+            controlled_metadata: RwLock::new(controlled::ControlledMetadataStore::new()),
+        }
     }
 
     /// Claim the operator's confirmation of this run's budget, if it belongs to

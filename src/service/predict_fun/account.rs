@@ -186,10 +186,12 @@ impl PredictFunTrader {
         };
         #[cfg(test)]
         if let Some(transport) = &self.client.synthetic {
+            let reserved = runtime_claims::startup_settlement::charge_request(method, &params)?;
             crate::bot::runtime::timing::net_call();
             crate::bot::runtime::timing::synth_round_trip().await;
-            return transport.rpc(method, &params);
+            return runtime_claims::startup_settlement::decode_synthetic(method, transport.rpc(method, &params)?, reserved);
         }
+        let reserved = runtime_claims::startup_settlement::charge_request(method, &params)?;
         crate::bot::runtime::timing::net_call();
         let response = self
             .client
@@ -201,6 +203,9 @@ impl PredictFunTrader {
             .map_err(|_| read_error("RPC_TRANSPORT"))?;
         if !response.status().is_success() {
             return Err(read_error("RPC_HTTP"));
+        }
+        if runtime_claims::startup_settlement::active() {
+            return runtime_claims::startup_settlement::decode_response(method, response, reserved).await;
         }
         let body: Value = response.json().await.map_err(|_| read_error("RPC_JSON"))?;
         runtime_claims::decode_rpc_reply(body)
@@ -1290,6 +1295,7 @@ pub struct RunContext {
     /// foreign cash increase, so the position stays unexplained.
     pub budget_atoms: Option<U256>,
     pub restart_approval: Option<manual_restart_1d6a::RestartApproval>,
+    pub restart_observation: Option<manual_restart_1d6a::RestartObservation>,
 }
 
 /// The one-shot hand-off between the command line and the running bot.
@@ -1328,6 +1334,7 @@ impl ConfirmationSlot {
             rpc_url: None,
             budget_atoms: None,
             restart_approval: None,
+            restart_observation: None,
         });
     }
 
@@ -1357,6 +1364,10 @@ impl ConfirmationSlot {
                     "DECLARATION_MISMATCH",
                 ));
             }
+        }
+        if let Some(observation) = &context.restart_observation {
+            observation.check(identity, &context).map_err(|refusal|
+                VenueError::new(VenueErrorCode::InvalidInput, "run_context", refusal.code()))?;
         }
         Ok(Some(context))
     }

@@ -1035,6 +1035,115 @@ async fn observed_known_bindings_and_deployment_cannot_be_overwritten_by_hot_row
     }
 }
 
+// R25 raw-response extension. Account/history remain the original parser.
+struct R25PaidTransport {
+    account: Arc<dyn SyntheticTransport>, cash: Arc<dyn SyntheticTransport>, paid: U256,
+}
+impl SyntheticTransport for R25PaidTransport {
+    fn auth_token(&self) -> String { self.account.auth_token() }
+    fn rpc(&self, method: &str, params: &Value) -> Result<Value, VenueError> {
+        if method == "eth_getBalance" { return Ok(json!(format!("0x{:x}", 3_000_000_000_000_000u64))); }
+        if method == "eth_getBlockByNumber" || method == "eth_getBlockReceipts"
+            || (method == "eth_getTransactionReceipt" && params[0] == json!(B256::repeat_byte(0xa0))) {
+            return self.cash.rpc(method, params);
+        }
+        let mut account_params = params.clone();
+        if method == "eth_call" {
+            let data = params[0]["data"].as_str().unwrap();
+            if data.starts_with(&format!("0x{}", hex::encode(CtfRead::balanceOfCall::SELECTOR))) {
+                return Ok(json!(format!("0x{:064x}", 0)));
+            }
+            if data.starts_with("0x70a08231") && ["0x124", "0x125"].contains(&params[1].as_str().unwrap()) {
+                let balance = U256::from(100) * U256::from(crate::service::predict_fun::WEI)
+                    + if params[1] == "0x125" { self.paid } else { U256::ZERO };
+                return Ok(json!(format!("0x{balance:064x}")));
+            }
+            if data.starts_with(&format!("0x{}", hex::encode(&alloy_primitives::keccak256("getCollectionId(bytes32,bytes32,uint256)")[..4])))
+                || data.starts_with(&format!("0x{}", hex::encode(&alloy_primitives::keccak256("getPositionId(address,bytes32)")[..4]))) {
+                return self.cash.rpc(method, params);
+            }
+            account_params[1] = json!("0x123");
+        }
+        self.account.rpc(method, &account_params)
+    }
+    fn rest(&self, method: &Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
+        let raw = self.account.rest(method, path, bearer, body)?;
+        // Original historical DTO omitted this optional registry-proved condition.
+        let mut value: Value = serde_json::from_str(&raw)?;
+        fn bind_condition(value: &mut Value) {
+            if let Some(object) = value.as_object_mut() {
+                if object.contains_key("outcomes") && object.get("id") == Some(&json!(1)) {
+                    object.insert("conditionId".into(), json!(B256::repeat_byte(0xcc)));
+                }
+                for child in object.values_mut() { bind_condition(child); }
+            } else if let Some(array) = value.as_array_mut() {
+                for child in array { bind_condition(child); }
+            }
+        }
+        bind_condition(&mut value);
+        Ok(value.to_string())
+    }
+}
+
+pub(crate) async fn r25_paid_entry_fixture() -> (PredictFunTrader, Value,
+    Arc<crate::service::predict_fun::controlled::r16_fixture::Facts>, [String; 2]) {
+    use crate::service::predict_fun::controlled::r16_fixture::{self, RedemptionFixture, RedemptionStage};
+    let (mut trader, _, hashes) = history_fixture("history_claimed_win").await;
+    let history = trader.reconcile_account_history().await.unwrap();
+    let explained = trader.explain_positions_mode(&history.totals, &HashMap::new(), U256::ZERO,
+        manual_restart_1d6a::PositionRead::Startup).await.unwrap();
+    let claim = &explained.claimed_win[0];
+    let (cash_trader, _, _, cash_facts) = r16_fixture::trader();
+    cash_facts.script_redemption(RedemptionFixture::for_target(RedemptionStage::After, 0xcc, claim.claim_atoms));
+    let raw_account = trader.client.synthetic.as_ref().unwrap().clone();
+    let raw_cash = cash_trader.client.synthetic.as_ref().unwrap().clone();
+    Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(Arc::new(R25PaidTransport {
+        account: raw_account, cash: raw_cash, paid: claim.claim_atoms,
+    }));
+    let mut market = trader.client.market_for_token(&claim.token).unwrap();
+    market.condition_id = Some(B256::repeat_byte(0xcc));
+    trader.client.remember_market(&market);
+    let entry = json!({"market_id":market.id,"condition_id":market.condition_id.unwrap(),
+        "yes_token":market.outcomes[0].on_chain_id,"no_token":market.outcomes[1].on_chain_id,"token":claim.token,
+        "inventory_atoms":claim.inventory_atoms.to_string(),"payout_millionths":1000000,"payout_atoms":claim.claim_atoms.to_string(),
+        "payment":{"source_index":0,"tx_hash":B256::repeat_byte(0xa0),"block_number":0x125,"block_hash":B256::repeat_byte(0xa2),
+            "transaction_index":0,"cash_log_index":4}});
+    trader.history_proven.write().clear();
+    (trader, entry, cash_facts, hashes)
+}
+
+pub(crate) fn r25_cold_entry_trader(source: &PredictFunTrader, orders: &[String]) -> PredictFunTrader {
+    let (mut trader, _) = super::tests::synthetic_trader("fills");
+    Arc::get_mut(&mut trader.client).unwrap().synthetic = source.client.synthetic.clone();
+    trader.run_context.write().as_mut().unwrap().reconciled_orders = orders.to_vec();
+    trader
+}
+
+struct R25CashDriftTransport { inner: Arc<dyn SyntheticTransport>, delta: i8 }
+impl SyntheticTransport for R25CashDriftTransport {
+    fn auth_token(&self) -> String { self.inner.auth_token() }
+    fn rpc(&self, method: &str, params: &Value) -> Result<Value, VenueError> {
+        if self.delta == 0 && method == "eth_getBlockReceipts" { return Ok(Value::Null); }
+        let value = self.inner.rpc(method, params)?;
+        if self.delta != 0 && method == "eth_call" && !["0x124", "0x125"].contains(&params[1].as_str().unwrap_or(""))
+            && params[0]["data"].as_str().unwrap_or("").starts_with("0x70a08231") {
+            let cash = U256::from_str_radix(value.as_str().unwrap().trim_start_matches("0x"), 16).unwrap();
+            let cash = if self.delta > 0 { cash + U256::from(1) } else { cash - U256::from(1) };
+            return Ok(json!(format!("0x{cash:064x}")));
+        }
+        Ok(value)
+    }
+    fn rest(&self, method: &Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
+        self.inner.rest(method, path, bearer, body)
+    }
+}
+pub(crate) fn r25_cash_drift_trader(source: &PredictFunTrader, orders: &[String], delta: i8) -> PredictFunTrader {
+    let mut trader = r25_cold_entry_trader(source, orders);
+    let inner = trader.client.synthetic.as_ref().unwrap().clone();
+    Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(Arc::new(R25CashDriftTransport { inner, delta }));
+    trader
+}
+
 #[tokio::test]
 async fn ineligible_history_keeps_original_typed_official_failures() {
     for fault in [

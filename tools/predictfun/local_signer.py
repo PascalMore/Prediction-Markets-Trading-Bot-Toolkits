@@ -26,9 +26,9 @@ from jeepney.io.blocking import DBusConnection, prep_socket
 
 BOT = Path(__file__).resolve().parents[2]
 REPORT_ROOT = BOT.parents[4] / "data/reports"
-RECONCILE_BINARY = (REPORT_ROOT / "2026-11-29-btc5m-partial-fill-release/evidence"
-                    / "release-r3-partial-takeover-4248/btc5m_reconcile")
-RECONCILE_SHA256 = "d416521f2ac1c447cb6524d28b0248db875d05a1692e03c572041fa4b23f5314"
+RECONCILE_BINARY = (REPORT_ROOT / "2026-12-04-btc5m-r25-local-landing/evidence"
+                    / "landing-4392/artifacts/btc5m_reconcile")
+RECONCILE_SHA256 = "2fb18ec2b997696c6b0f3beae5c732f70bcea3bcf88344ce26d8010797694dd4"
 SIGNER = "0x5129330159f4E6a99eF873f86901E3cafa7f9A7D"
 TRADING_ADDRESS = "0xfc9eb66e6F22f96608058C0A711Ed048eED8c2E2"
 SERVICE = "org.freedesktop.Secret.Service"
@@ -454,7 +454,7 @@ def _native_envelope(stderr: bytes | None) -> dict | None:
 
 
 def reconcile_account(config: Path, rpc_url: str, orders: list[str], output: Path,
-                      *, environment: Mapping[str, str]) -> dict:
+                      *, environment: Mapping[str, str], observation_intent=None) -> dict:
     """Run only the pinned read binary; authentication is not order authorization.
 
     No arbitrary executable, extra argv or output outside the attempt's report
@@ -480,7 +480,18 @@ def reconcile_account(config: Path, rpc_url: str, orders: list[str], output: Pat
                        for value in orders)):
             raise ValueError
         data = control.read_public_config(public)
-        control.check_fixed_values(data, control.MODE_SIGNED_FUTURE_LIVE)
+        if observation_intent is not None:
+            import btc5m_startup_equity as equity
+            if (type(observation_intent) is not equity.RestartObservationIntent
+                    or public.name != "account-read-config.json" or target.name != "reconciliation-pass-1.json"
+                    or len(observation_intent.frame) > 65536):
+                raise ValueError
+            control.check_startup_intent(data)
+            context = json.loads(observation_intent.frame)
+            if context["intent_sha256"] != hashlib.sha256(public.read_bytes()).hexdigest():
+                raise ValueError
+        else:
+            control.check_fixed_values(data, control.MODE_SIGNED_FUTURE_LIVE)
         if (RECONCILE_BINARY.is_symlink() or not RECONCILE_BINARY.is_file()
                 or not os.access(RECONCILE_BINARY, os.X_OK)
                 or hashlib.sha256(RECONCILE_BINARY.read_bytes()).hexdigest() != RECONCILE_SHA256):
@@ -502,7 +513,8 @@ def reconcile_account(config: Path, rpc_url: str, orders: list[str], output: Pat
             raise _read_failure(None, b"") from None
         try:
             result = subprocess.run(command, cwd=BOT, env=child, shell=False, close_fds=True,
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    **({"input": observation_intent.frame} if observation_intent is not None
+                                       else {"stdin": subprocess.DEVNULL}), stdout=subprocess.DEVNULL,
                                     stderr=stderr_file, timeout=300, check=False)
             if result.returncode not in (0, 4) or target.is_symlink():
                 raise ValueError

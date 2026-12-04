@@ -13,6 +13,7 @@ use std::time::Instant;
 
 pub mod controlled_live;
 pub mod run_parameters;
+pub mod startup_observation;
 
 pub use controlled_live::ControlledLiveOptions;
 pub use run_parameters::{RunParameters, RunSettings};
@@ -906,6 +907,8 @@ impl<'de> serde::de::Visitor<'de> for StrictVisitor {
     }
 }
 
+enum ControlledInputStage { Final, Observation }
+
 impl StrictJson {
     /// The fixed values a controlled unsigned-paper run must state.
     const REQUIRED_SYMBOL: &'static str = "BTCUSDT";
@@ -917,6 +920,10 @@ impl StrictJson {
     const REQUIRED_FEE_MODEL: &'static str = "paper_net_shares";
 
     fn check_controlled(&self, mode: ControlledMode) -> Result<()> {
+        self.check_controlled_inputs(mode, ControlledInputStage::Final)
+    }
+
+    fn check_controlled_inputs(&self, mode: ControlledMode, stage: ControlledInputStage) -> Result<()> {
         let root = self.0.as_object().ok_or_else(|| {
             anyhow::anyhow!("PUBLIC_CONFIG: the public configuration must be a JSON object")
         })?;
@@ -986,7 +993,8 @@ impl StrictJson {
                 .and_then(&positive)
                 .ok_or_else(|| anyhow::anyhow!("PUBLIC_CONFIG: limits.{name} must be positive"))?;
         }
-        if limits.get("max_loss_usd").and_then(&positive).is_none() {
+        if matches!(stage, ControlledInputStage::Final)
+            && limits.get("max_loss_usd").and_then(&positive).is_none() {
             bail!("PUBLIC_CONFIG: limits.max_loss_usd must be positive");
         }
         if unsigned {

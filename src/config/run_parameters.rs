@@ -4,6 +4,24 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Derive the percentage loss at the original micro-USDT precision.
+/// Intermediate overflow is a refusal even if division would make it fit.
+pub fn startup_equity_loss(cash: U256, bps: u64) -> Result<U256> {
+    if cash.is_zero() || !(1..=10_000).contains(&bps) {
+        bail!("RESTART_RISK_NOT_EXPRESSIBLE");
+    }
+    let quantum = U256::from(1_000_000_000_000u64);
+    let product = cash.checked_mul(U256::from(bps))
+        .ok_or_else(|| anyhow::anyhow!("RESTART_RISK_NOT_EXPRESSIBLE"))?;
+    let result = (product / (U256::from(10_000) * quantum)).checked_mul(quantum)
+        .ok_or_else(|| anyhow::anyhow!("RESTART_RISK_NOT_EXPRESSIBLE"))?;
+    let ceiling = U256::from(1_000_000_000u64) * U256::from(1_000_000_000_000_000_000u128);
+    if result.is_zero() || result > cash || result > ceiling || result % quantum != U256::ZERO {
+        bail!("RESTART_RISK_NOT_EXPRESSIBLE");
+    }
+    Ok(result)
+}
+
 /// Opt-in public run settings; legacy modes have none.
 ///
 /// `budget_usdt` may be a JSON number (up to six decimals) or a decimal string
@@ -17,6 +35,147 @@ pub struct RunSettings {
     pub budget_usdt: serde_json::Value,
     pub duration_seconds: u64,
     pub operations_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loss_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_loss_bps: Option<u64>,
+}
+
+/// A closed phase; an observation intent is never a spendable parameter set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicRunPhase {
+    Legacy,
+    StartupEquityIntent,
+    StartupEquityFinal,
+}
+
+/// The five non-loss amounts and fixed public intent, without K0 or approval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupEquityIntent {
+    pub budget: U256,
+    pub target: U256,
+    pub order: U256,
+    pub market: U256,
+    pub total: U256,
+    pub bps: u64,
+    pub operations_mode: String,
+    pub duration_seconds: u64,
+}
+
+/// Parse without losing the existing duplicate-key protection.
+pub(crate) fn strict_value(raw: &str) -> Result<serde_json::Value> {
+    let strict: super::StrictJson = serde_json::from_str(raw)?;
+    Ok(strict.0)
+}
+
+/// Classify exact new-policy shapes before loading any trading configuration.
+pub fn public_run_phase(raw: &str) -> Result<PublicRunPhase> {
+    let strict: super::StrictJson = serde_json::from_str(raw)?;
+    let value = strict.0;
+    let settings = value.get("controlled_run");
+    let policy = settings.and_then(|s| s.get("loss_policy"));
+    let bps = settings.and_then(|s| s.get("max_loss_bps"));
+    let approval = value.get("manual_restart_1d6a");
+    if policy.is_none() && bps.is_none() {
+        if approval.is_some_and(|a| a.get("schema_version").is_some()) {
+            bail!("RESTART_APPROVAL_DRIFT");
+        }
+        return Ok(PublicRunPhase::Legacy);
+    }
+    if policy.and_then(|p| p.as_str()) != Some("startup_equity_percent_v1") || bps.is_none() {
+        bail!("PUBLIC_CONFIG: CONTROLLED_RUN");
+    }
+    StartupEquityIntent::from_value(raw, &value)?;
+    let loss = value.pointer("/strategies/limits/max_loss_usd");
+    match (loss.is_some(), approval.is_some()) {
+        (false, false) => Ok(PublicRunPhase::StartupEquityIntent),
+        (true, true) if approval.and_then(|a| a.get("schema_version")).and_then(|s| s.as_str())
+            == Some("btc5m-manual-restart/2") => Ok(PublicRunPhase::StartupEquityFinal),
+        _ => bail!("RESTART_APPROVAL_DRIFT"),
+    }
+}
+
+fn integer_token(raw: &str, path: &str) -> Result<u64> {
+    let mut tokens = HashMap::new();
+    collect_tokens(raw.as_bytes(), &mut 0, "", &mut tokens)?;
+    let token = tokens.get(path).ok_or_else(|| anyhow::anyhow!("PUBLIC_CONFIG: INTEGER"))?;
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("PUBLIC_CONFIG: INTEGER");
+    }
+    Ok(token.parse()?)
+}
+
+impl StartupEquityIntent {
+    /// Validate the read-only intent without synthesizing a loss value.
+    pub fn from_raw(raw: &str) -> Result<Self> {
+        if public_run_phase(raw)? != PublicRunPhase::StartupEquityIntent {
+            bail!("RESTART_APPROVAL_DRIFT");
+        }
+        let strict: super::StrictJson = serde_json::from_str(raw)?;
+        Self::from_value(raw, &strict.0)
+    }
+
+    fn from_value(raw: &str, value: &serde_json::Value) -> Result<Self> {
+        let settings: RunSettings = serde_json::from_value(value["controlled_run"].clone())?;
+        if value["controlled_run"].as_object().map(|s| s.len()) != Some(5) {
+            bail!("PUBLIC_CONFIG: CONTROLLED_RUN");
+        }
+        let bps = integer_token(raw, "/controlled_run/max_loss_bps")?;
+        let seconds = integer_token(raw, "/controlled_run/duration_seconds")?;
+        if !(1..=10000).contains(&bps) || settings.max_loss_bps != Some(bps)
+            || settings.loss_policy.as_deref() != Some("startup_equity_percent_v1")
+            || seconds == 0 || seconds > match settings.operations_mode.as_str() {
+                "supervised" => 21600, "unattended" => 86400,
+                _ => bail!("PUBLIC_CONFIG: CONTROLLED_RUN"),
+            }
+        { bail!("PUBLIC_CONFIG: CONTROLLED_RUN"); }
+        let mut tokens = HashMap::new();
+        collect_tokens(raw.as_bytes(), &mut 0, "", &mut tokens)?;
+        let amount = |path: &str| -> Result<U256> {
+            money_atoms(tokens.get(path).ok_or_else(|| anyhow::anyhow!("PUBLIC_CONFIG: MONEY"))?)
+        };
+        let budget = match &settings.budget_usdt {
+            serde_json::Value::String(text) => budget_atoms_text(text)?,
+            _ => amount("/controlled_run/budget_usdt")?,
+        };
+        let result = Self { budget,
+            target: amount("/strategies/btc_arb/order_usd")?,
+            order: amount("/strategies/limits/max_order_usd")?,
+            market: amount("/strategies/limits/max_market_usd")?,
+            total: amount("/strategies/limits/max_total_usd")?,
+            bps, operations_mode: settings.operations_mode, duration_seconds: seconds };
+        if !(result.target <= result.order && result.order <= result.market
+            && result.market <= result.total && result.total <= result.budget) {
+            bail!("PUBLIC_CONFIG: MONEY_RELATION");
+        }
+        Ok(result)
+    }
+}
+
+/// Check final money mirrors using parsed tokens, without calling the approval parser.
+pub fn check_percent_parameters(raw: &str, params: &RunParameters) -> Result<()> {
+    let strict: super::StrictJson = serde_json::from_str(raw)?;
+    let value = strict.0;
+    let intent = StartupEquityIntent::from_value(raw, &value)?;
+    let approval = &value["manual_restart_1d6a"];
+    let atom = |key: &str| -> Result<U256> {
+        let token = approval[key].as_str().ok_or_else(|| anyhow::anyhow!("RESTART_APPROVAL_DRIFT"))?;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit()) { bail!("RESTART_APPROVAL_DRIFT"); }
+        Ok(token.parse()?)
+    };
+    let cash = atom("cash_atoms")?;
+    let loss = startup_equity_loss(cash, intent.bps)?;
+    if approval.get("old_risk_atoms").is_some()
+        || approval["schema_version"] != "btc5m-manual-restart/2"
+        || approval["loss_policy"] != "startup_equity_percent_v1"
+        || integer_token(raw, "/manual_restart_1d6a/max_loss_bps")? != intent.bps
+        || integer_token(raw, "/manual_restart_1d6a/duration_seconds")? != intent.duration_seconds
+        || approval["operations_mode"].as_str() != Some(intent.operations_mode.as_str())
+        || atom("budget_atoms")? != intent.budget || params.budget != intent.budget
+        || intent.budget > cash || atom("remaining_loss_atoms")? != loss || params.loss != loss {
+        bail!("RESTART_APPROVAL_DRIFT");
+    }
+    Ok(())
 }
 
 impl RunSettings {
@@ -67,6 +226,8 @@ impl RunParameters {
 
     /// Read the six money tokens at their exact JSON paths after strict JSON validation.
     pub fn from_raw(raw: &str) -> Result<Self> {
+        let phase = public_run_phase(raw)?;
+        if phase == PublicRunPhase::StartupEquityIntent { bail!("RESTART_APPROVAL_REQUIRED"); }
         let value: serde_json::Value = serde_json::from_str(raw)?;
         let settings: RunSettings = serde_json::from_value(value["controlled_run"].clone())?;
         let mode = match settings.operations_mode.as_str() {
@@ -100,6 +261,7 @@ impl RunParameters {
         if !params.ordered() {
             bail!("PUBLIC_CONFIG: MONEY_RELATION");
         }
+        if phase == PublicRunPhase::StartupEquityFinal { check_percent_parameters(raw, &params)?; }
         Ok(params)
     }
 }
