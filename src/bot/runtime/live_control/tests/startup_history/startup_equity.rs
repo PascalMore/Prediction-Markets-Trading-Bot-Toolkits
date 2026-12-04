@@ -9,8 +9,18 @@ use std::path::Path;
 
 #[tokio::test]
 #[ignore = "explicitly invoked by the isolated R25 Python original-entry test"]
-async fn r25_entry_native_probe() {
-    let (trader, entry, cash_facts, hashes) = crate::service::predict_fun::account::runtime_claims::b25_entry_fixture().await;
+async fn r25_entry_native_probe() { entry_native_probe(false).await; }
+
+#[tokio::test]
+#[ignore = "explicitly invoked by the isolated D25 Python original-entry test"]
+async fn d25_entry_native_probe() { entry_native_probe(true).await; }
+
+async fn entry_native_probe(direct: bool) {
+    let (trader, entry, cash_facts, hashes) = if direct {
+        crate::service::predict_fun::account::runtime_claims::d25_entry_fixture().await
+    } else {
+        crate::service::predict_fun::account::runtime_claims::b25_entry_fixture().await
+    };
     let identity = trader.identity();
     println!("R25_RESPONSE={}", json!({"trading_address":identity.trading_address,
         "signer_address":identity.signer_address,"orders":hashes,"entry":entry}));
@@ -22,7 +32,7 @@ async fn r25_entry_native_probe() {
         operations.push(operation.to_string());
         let config = request["config"].as_str().unwrap();
         let output = request["output"].as_str().unwrap();
-        r25_one_read(config, output, operation, request["frame"].as_str(), &trader, &cash_facts, &hashes).await;
+        r25_one_read(config, output, operation, request["frame"].as_str(), &trader, &cash_facts, &hashes, direct).await;
         println!("R25_RESPONSE={{\"complete\":true}}");
         std::io::stdout().flush().unwrap();
     }
@@ -30,7 +40,10 @@ async fn r25_entry_native_probe() {
 }
 
 async fn r25_one_read(config: &str, output: &str, operation: &str, frame: Option<&str>, source: &PredictFunTrader,
-    cash_facts: &Arc<r16_fixture::Facts>, hashes: &[String]) {
+    cash_facts: &Arc<r16_fixture::Facts>, hashes: &[String], direct: bool) {
+    let faults: &[&'static str] = if direct { &["B", "C", "R", "code"] } else { &["H", "code"] };
+    let fault_trader = if direct { crate::service::predict_fun::account::runtime_claims::d25_fault_trader }
+        else { crate::service::predict_fun::account::runtime_claims::b25_fault_trader };
     let trader = r25_cold_entry_trader(source, hashes);
     let raw = std::fs::read_to_string(config).unwrap();
     let wire: Value = serde_json::from_str(&raw).unwrap();
@@ -55,8 +68,8 @@ async fn r25_one_read(config: &str, output: &str, operation: &str, frame: Option
             approved["risk_window_id"].as_str().unwrap(), approved["authorization_ref"].as_str().unwrap()).unwrap().unwrap();
         install_restart_entry_context(&trader, params.budget, approval.clone(), &hashes);
         if operation == "verify" {
-            for fault in ["H", "code"] {
-                let broken = crate::service::predict_fun::account::runtime_claims::b25_fault_trader(source, hashes, fault);
+            for &fault in faults {
+                let broken = fault_trader(source, hashes, fault);
                 install_restart_entry_context(&broken, params.budget, approval.clone(), hashes);
                 assert!(approval.read_for_reconcile(&broken).await.is_err(), "read2 batch {fault}");
             }
@@ -70,8 +83,8 @@ async fn r25_one_read(config: &str, output: &str, operation: &str, frame: Option
             (read.snapshot().clone(), read.preparation().clone(), Some(params))
         } else {
             assert_eq!(operation, "seed");
-            for fault in ["H", "code"] {
-                let broken = crate::service::predict_fun::account::runtime_claims::b25_fault_trader(source, hashes, fault);
+            for &fault in faults {
+                let broken = fault_trader(source, hashes, fault);
                 install_restart_entry_context(&broken, params.budget, approval.clone(), hashes);
                 let (failed, _) = r25_seed_broker(broken, &params, approval.clone(), approved, "b25-negative");
                 assert!(live::seed_predict(&failed).await.is_err(), "seed batch {fault}");

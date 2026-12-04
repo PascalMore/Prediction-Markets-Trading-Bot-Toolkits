@@ -1,4 +1,6 @@
 //! Portable real receipt regressions and explicitly synthetic full-proof contexts.
+mod direct;
+pub(crate) use direct::{d25_entry_fixture, d25_fault_trader};
 use super::*;
 use crate::service::predict_fun::account::{startup_history_tests, SyntheticTransport};
 use crate::service::predict_fun::controlled::r16_fixture;

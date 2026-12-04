@@ -4,6 +4,8 @@ use super::*;
 pub(in crate::service::predict_fun::account) mod startup_settlement;
 #[cfg(test)]
 pub(crate) use startup_settlement::{b25_entry_fixture, b25_fault_trader};
+#[cfg(test)]
+pub(crate) use startup_settlement::{d25_entry_fixture, d25_fault_trader};
 use crate::service::venue::{Accounting, BoundClaimEvidence, ExecutionSnapshot, OrderIdentity,
     RuntimeAccountObservation, RuntimeClaimInventory};
 use crate::models::Side;

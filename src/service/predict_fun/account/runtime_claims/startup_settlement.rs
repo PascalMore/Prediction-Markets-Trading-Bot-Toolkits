@@ -4,6 +4,8 @@ mod batch_redemption;
 pub(super) use batch_redemption::cold_redemption_legs;
 #[cfg(test)]
 pub(crate) use batch_redemption::tests::{b25_entry_fixture, b25_fault_trader};
+#[cfg(test)]
+pub(crate) use batch_redemption::tests::{d25_entry_fixture, d25_fault_trader};
 use super::super::startup_history::ExplainedPositions;
 use crate::config::controlled_live::ActivationAccountIdentity;
 use crate::service::predict_fun::account::manual_restart_1d6a::Refusal;

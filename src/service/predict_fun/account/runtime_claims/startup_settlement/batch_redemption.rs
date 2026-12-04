@@ -373,6 +373,152 @@ pub(super) fn parse(
     Ok(ColdRedemptions(credited))
 }
 
+/// Select only the fixed owner/direct route; malformed selected ABI never falls back.
+fn direct_involved(tx: &CashTransaction, owner: Address, usdt: Address, ctf: Address) -> bool {
+    let owner = owner.into_word();
+    tx.receipt.logs.iter().any(|log| {
+        let signature = log.topics.first();
+        (log.address == ctf
+            && ((signature == Some(&PayoutRedemption::SIGNATURE_HASH)
+                && log.topics.get(1) == Some(&owner))
+                || (signature == Some(&TransferSingle::SIGNATURE_HASH)
+                    && log.topics.get(2) == Some(&owner)
+                    && log.topics.get(3) == Some(&Address::ZERO.into_word()))))
+            || (log.address == usdt
+                && signature == Some(&Transfer::SIGNATURE_HASH)
+                && log.topics.get(1) == Some(&ctf.into_word())
+                && log.topics.get(2) == Some(&owner))
+    })
+}
+
+/// Consume every fixed-CTF value event in serial B/C/R segments, including other users.
+fn parse_direct(
+    tx: &CashTransaction,
+    bindings: &[&CashTarget],
+    owner: Address,
+    usdt: Address,
+    ctf: Address,
+) -> ProofResult<ColdRedemptions> {
+    if tx.receipt.status != 1 {
+        return invalid();
+    }
+    let mut ordered: Vec<_> = tx.receipt.logs.iter().collect();
+    ordered.sort_by_key(|log| log.index);
+    let mut indices = HashSet::new();
+    let mut segment = Vec::new();
+    let mut credited = vec![None; bindings.len()];
+    let mut conditions = HashSet::new();
+    for log in ordered {
+        if !indices.insert(log.index) {
+            return Err(Conflict("DUPLICATE_PAYOUT_LEG"));
+        }
+        budget(|_| Ok(()))?;
+        let signature = log.topics.first();
+        let event = if log.address == ctf {
+            if signature == Some(&TransferSingle::SIGNATURE_HASH) {
+                let burn: TransferSingle = decode(log, 2, &[])?;
+                if burn.operator != burn.from || burn.to != Address::ZERO || burn.value.is_zero() {
+                    return invalid();
+                }
+                Event::Shares {
+                    operator: burn.operator,
+                    from: burn.from,
+                    to: burn.to,
+                    ids: vec![burn.id],
+                    values: vec![burn.value],
+                    batch: false,
+                }
+            } else if signature == Some(&PayoutRedemption::SIGNATURE_HASH) {
+                Event::Redeem(decode(log, 3, &[1])?)
+            } else {
+                // Batch, non-burn shares and unmodelled CTF events are not ignored.
+                return invalid();
+            }
+        } else if log.address == usdt && signature == Some(&Transfer::SIGNATURE_HASH) {
+            let cash: Transfer = decode(log, 1, &[])?;
+            if cash.from != ctf && cash.to != ctf {
+                continue;
+            }
+            Event::Cash(cash)
+        } else {
+            continue;
+        };
+        let Event::Redeem(redeem) = event else {
+            segment.push((log.index, event));
+            continue;
+        };
+        if redeem.collateralToken != usdt
+            || redeem.parentCollectionId != B256::ZERO
+            || redeem.indexSets.len() != 1
+            || ![U256::from(1), U256::from(2)].contains(&redeem.indexSets[0])
+            || [Address::ZERO, ctf, HELPER].contains(&redeem.redeemer)
+        {
+            return invalid();
+        }
+        let burn = match segment.first() {
+            Some((
+                _,
+                Event::Shares {
+                    from, ids, values, ..
+                },
+            )) if *from == redeem.redeemer => Some((ids[0], values[0])),
+            _ => None,
+        };
+        let cash_index = if redeem.payout.is_zero() {
+            if segment.len() != usize::from(burn.is_some()) {
+                return invalid();
+            }
+            None
+        } else {
+            let Some((index, Event::Cash(cash))) = segment.get(1) else {
+                return invalid();
+            };
+            if segment.len() != 2
+                || burn.is_none()
+                || cash.from != ctf
+                || cash.to != redeem.redeemer
+                || cash.value != redeem.payout
+            {
+                return invalid();
+            }
+            Some(*index)
+        };
+        if redeem.redeemer == owner {
+            if !conditions.insert(redeem.conditionId) {
+                return invalid();
+            }
+            for (index, binding) in bindings.iter().enumerate() {
+                if binding.condition != redeem.conditionId {
+                    continue;
+                }
+                if burn != Some((binding.token, binding.quantity))
+                    || binding.quantity.is_zero()
+                    || binding.payout.is_zero()
+                    || redeem.payout != binding.payout
+                    || credited[index].is_some()
+                    || cash_index.is_none()
+                {
+                    return invalid();
+                }
+                credited[index] = Some((cash_index.unwrap(), redeem.indexSets[0]));
+            }
+        }
+        segment.clear();
+    }
+    if !segment.is_empty() {
+        return invalid();
+    }
+    let mut resources = HashSet::new();
+    if credited
+        .iter()
+        .flatten()
+        .any(|(index, _)| !resources.insert(*index))
+    {
+        return invalid();
+    }
+    Ok(ColdRedemptions(credited))
+}
+
 /// The RPC front door delegates only this fixed address/historical-block shape.
 pub(super) fn code_params(params: &Value) -> Result<u64, VenueError> {
     let fail = || read_error("RPC_METHOD_NOT_ALLOWED");
@@ -429,7 +575,8 @@ pub(in crate::service::predict_fun::account::runtime_claims) async fn cold_redem
             || log.topics.iter().any(|topic| *topic == HELPER.into_word())
             || log.topics.first() == Some(&Terminal::SIGNATURE_HASH)
     });
-    if !involved {
+    let direct = !involved && direct_involved(tx, owner, usdt, ctf);
+    if !involved && !direct {
         return bindings
             .iter()
             .map(|binding| redemption_leg(tx, binding, owner, usdt, ctf))
@@ -442,7 +589,8 @@ pub(in crate::service::predict_fun::account::runtime_claims) async fn cold_redem
         }
         Ok(())
     })?;
-    for (address, expected) in [(HELPER, HELPER_SHA), (ctf, CTF_SHA)] {
+    let codes = [(HELPER, HELPER_SHA), (ctf, CTF_SHA)];
+    for (address, expected) in &codes[usize::from(direct)..] {
         let code = chain
             .trader
             .rpc(
@@ -452,7 +600,11 @@ pub(in crate::service::predict_fun::account::runtime_claims) async fn cold_redem
             .await?;
         check_code(&code, expected)?;
     }
-    parse(tx, bindings, owner, usdt, ctf)
+    if direct {
+        parse_direct(tx, bindings, owner, usdt, ctf)
+    } else {
+        parse(tx, bindings, owner, usdt, ctf)
+    }
 }
 
 #[cfg(test)]

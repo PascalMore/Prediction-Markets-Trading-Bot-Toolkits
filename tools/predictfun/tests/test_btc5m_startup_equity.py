@@ -15,9 +15,10 @@ ORIGINAL_PUBLIC_IDENTITY = control.public_identity
 from test_btc5m_launch import native_main  # Original fake lock/storage/secret boundary.
 
 
+@pytest.mark.parametrize("route", ["helper", "direct"])
 @pytest.mark.parametrize("failure", [None, "read1", "materialize", "read2", "facts2", "source",
     "safety2", "source2", "outer_source2", "identity1", "identity2"])
-def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, failure):
+def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, failure, route):
     """Original Python entry -> two native cold reads -> actual original Broker seed."""
     import hashlib
     import os
@@ -31,7 +32,8 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
     env = native_main
     binary = Path(os.environ["R25_NATIVE_TEST_BINARY"])
     assert binary.is_file(), "required native probe missing, never skip"
-    selector = "bot::runtime::live_control::startup_history::startup_equity::r25_entry_native_probe"
+    probe_name = "d25_entry_native_probe" if route == "direct" else "r25_entry_native_probe"
+    selector = "bot::runtime::live_control::startup_history::startup_equity::" + probe_name
     process = subprocess.Popen([str(binary), "--ignored", "--exact", selector, "--nocapture"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
     env.cleanup(lambda: process.kill() if process.poll() is None else None)

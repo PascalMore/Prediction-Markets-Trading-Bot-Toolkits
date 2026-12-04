@@ -52,9 +52,9 @@ EFFECTIVE_START_SKEW_SECONDS = 120
 PAPER72_SECONDS = 259_200
 PAPER72_FINAL_BYTES = 1024 * 1024
 PAPER72_BINARY = BOT.parents[4] / "data/reports/2026-11-19-btc5m-live-parity-and-operations/evidence/candidate-v2/polymarket-toolkits"
-LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-04-btc5m-batch-local-landing/evidence"
+LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-04-btc5m-direct-local-landing/evidence"
                / "artifacts/polymarket-toolkits")
-LIVE_BINARY_SHA256 = "f93c895b4ed3a14652caa3504f6b06baf4ec680849f3c3f72ea2f9e43e4ecd3c"
+LIVE_BINARY_SHA256 = "f18635bef5e2a2cad626562816c5e941c6213e675ac350c67a1675f69ffb0a96"
 LIVE_PATHS = (
     "src/service/predict_fun/account/runtime_claims/startup_settlement/batch_redemption.rs",
     "tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
