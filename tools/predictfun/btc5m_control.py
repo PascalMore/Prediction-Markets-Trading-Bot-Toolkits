@@ -2075,7 +2075,7 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
                 raise Refused("CONTROLLED_MODE", "args", "BAD_ARGUMENTS") from None
         local_signer._check_environment(environment)
         identity = public_identity(environment, live=True)
-        if data.get("manual_restart_1d6a", {}).get("schema_version") == "btc5m-manual-restart/2":
+        if data.get("manual_restart_1d6a", {}).get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3"):
             import btc5m_startup_equity as equity
             try:
                 started_boot = equity.bind_controller(data, run=args.run_id, window=args.risk_window_id,

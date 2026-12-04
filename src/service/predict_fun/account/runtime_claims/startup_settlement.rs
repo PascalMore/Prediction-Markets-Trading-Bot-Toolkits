@@ -543,7 +543,7 @@ mod tests;
 fn context_request(trader: &PredictFunTrader) -> Option<ValidatedStartupSettlements> {
     trader.run_context.read().as_ref().and_then(|context| context.restart_approval.as_ref()
         .and_then(|approval| approval.startup_settlements())
-        .or_else(|| context.restart_observation.as_ref().map(|observation| observation.settlements()))).cloned()
+        .or_else(|| context.restart_observation.as_ref().and_then(|observation| observation.settlements()))).cloned()
 }
 
 pub(in crate::service::predict_fun::account) fn cold_proof_required(trader: &PredictFunTrader) -> anyhow::Result<bool> {

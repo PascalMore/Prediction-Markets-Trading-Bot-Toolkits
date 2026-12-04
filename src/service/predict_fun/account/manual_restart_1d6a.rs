@@ -22,6 +22,11 @@ use crate::service::venue::AccountIdentity;
 #[path = "manual_restart_1d6a/percent.rs"]
 mod percent;
 use percent::RiskBasis;
+#[path = "manual_restart_1d6a/current_takeover.rs"]
+pub(in crate::service::predict_fun::account) mod current_takeover;
+#[cfg(test)]
+pub(crate) use current_takeover::tests::{current_group_fixture, n25_fault_trader, n25_on_block};
+use current_takeover::Qualification;
 #[path = "manual_restart_1d6a/observation.rs"]
 mod observation;
 pub use observation::{ReadOnlyRestartReader, RestartObservation, RestartReconcileRead};
@@ -342,7 +347,15 @@ impl RestartApproval {
     pub(in crate::service::predict_fun::account) fn startup_settlements(&self)
         -> Option<&super::runtime_claims::startup_settlement::ValidatedStartupSettlements> {
         match &self.risk_basis {
-            RiskBasis::StartupEquity { settlements, .. } => Some(settlements),
+            RiskBasis::StartupEquity { settlements, .. } => settlements.strict(),
+            RiskBasis::LegacyAbsolute { .. } => None,
+        }
+    }
+
+    pub(in crate::service::predict_fun::account) fn current_takeover(&self)
+        -> Option<&current_takeover::ValidatedCurrentTakeover> {
+        match &self.risk_basis {
+            RiskBasis::StartupEquity { settlements, .. } => settlements.current(),
             RiskBasis::LegacyAbsolute { .. } => None,
         }
     }

@@ -2,7 +2,7 @@
 use super::*;
 use crate::config::run_parameters::{public_run_phase, startup_equity_loss, PublicRunPhase};
 use serde_json::{Map, Value};
-use super::super::runtime_claims::startup_settlement::{bind_startup_settlements, ValidatedStartupSettlements};
+use super::super::runtime_claims::startup_settlement::bind_startup_settlements;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum RiskBasis {
@@ -14,7 +14,7 @@ pub(super) enum RiskBasis {
         duration: u64,
         started: DateTime<Utc>,
         deadline: DateTime<Utc>,
-        settlements: ValidatedStartupSettlements,
+        settlements: Qualification,
     },
 }
 
@@ -45,10 +45,13 @@ pub(super) fn parse_basis(raw: &str, risk: &Map<String, Value>) -> Result<RiskBa
     if phase != PublicRunPhase::StartupEquityFinal {
         return Err(Refusal::ApprovalRequired);
     }
+    let current = risk.get("schema_version").and_then(Value::as_str) == Some("btc5m-manual-restart/3");
+    let proof_keys = if current { ["current_takeover_evidence", "current_takeover_facts_sha256"] }
+        else { ["startup_settlement_evidence", "startup_settlement_facts_sha256"] };
     exact_keys(risk, &[
         "schema_version", "loss_policy", "max_loss_bps", "budget_atoms",
         "operations_mode", "duration_seconds", "started_at", "deadline_at",
-        "startup_settlement_evidence", "startup_settlement_facts_sha256",
+        proof_keys[0], proof_keys[1],
     ])?;
     // This also checks the original integer tokens and all exact money mirrors.
     // It never calls back into this approval parser.
@@ -64,7 +67,9 @@ pub(super) fn parse_basis(raw: &str, risk: &Map<String, Value>) -> Result<RiskBa
     let binding = serde_json::json!({"run_id":outer["run_id"],"risk_window_id":outer["risk_window_id"],
         "authorization_ref":outer["authorization_ref"],"attempt_id":outer["attempt_id"],
         "candidate_identity":outer["candidate_identity"]});
-    let settlements = bind_startup_settlements(outer, &binding, Some(&risk["startup_settlement_facts_sha256"]))?;
+    let settlements = if current {
+        Qualification::Current(current_takeover::bind(outer, &binding, Some(&risk[proof_keys[1]]), Utc::now())?)
+    } else { Qualification::Strict(bind_startup_settlements(outer, &binding, Some(&risk[proof_keys[1]]))?) };
     Ok(RiskBasis::StartupEquity {
         bps: risk["max_loss_bps"].as_u64().ok_or(Refusal::ApprovalDrift)?,
         budget: params.budget,

@@ -456,7 +456,9 @@ impl PredictFunTrader {
         collateral_atoms: U256,
         read: manual_restart_1d6a::PositionRead,
     ) -> anyhow::Result<ExplainedPositions> {
-        let cleared = self.cleared_history(history, observed)?;
+        let current_cold = read == manual_restart_1d6a::PositionRead::Startup
+            && runtime_claims::current_takeover::cold_required(self)?;
+        let cleared = if current_cold { HashMap::new() } else { self.cleared_history(history, observed)? };
         if observed
             .iter()
             .any(|(token, amount)| history.get(token) != Some(amount))

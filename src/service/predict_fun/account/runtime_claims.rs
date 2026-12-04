@@ -2,6 +2,7 @@
 
 use super::*;
 pub(in crate::service::predict_fun::account) mod startup_settlement;
+pub(in crate::service::predict_fun::account) mod current_takeover;
 #[cfg(test)]
 pub(crate) use startup_settlement::{b25_entry_fixture, b25_fault_trader};
 #[cfg(test)]
@@ -932,6 +933,8 @@ impl PredictFunTrader {
             // Recheck the whole batch: an earlier owner must not race a later await.
             self.commit_at_claim_read_generation(closed.unwrap_or_default(), &mut || Ok(()))?;
             if closed.is_none() {
+                current_takeover::qualify(&chain, &history.totals, &mut explanation,
+                    &positions, &open_orders, collateral_atoms, gas_atoms).await?;
                 startup_settlement::qualify_cold_read(&chain, &history.totals, &mut explanation,
                     &positions, &open_orders, collateral_atoms).await?;
             }

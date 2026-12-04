@@ -119,7 +119,7 @@
     pub(crate) fn r25_raw() -> String {
         let mut section = approval();
         section.as_object_mut().unwrap().remove("old_risk_atoms");
-        let (usdt, ctf, _) = super::super::assets(56, false, false);
+        let (usdt, ctf, _) = crate::service::predict_fun::account::assets(56, false, false);
         section["startup_settlement_evidence"] = serde_json::json!({
             "schema_version":"btc5m-startup-settlements/1","chain_id":56,
             "account_identity":section["account_identity"],"deployment_id":section["deployment_id"],

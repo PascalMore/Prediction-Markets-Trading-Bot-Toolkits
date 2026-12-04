@@ -296,7 +296,7 @@ def preflight(config_path: Path, reconciliation_path: Path, *,
         raise Refused("STALE_RECONCILIATION")
     approval = _restart_approval(data, now)
     if approval is not None:
-        if approval.get("schema_version") == "btc5m-manual-restart/2":
+        if approval.get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3"):
             import btc5m_startup_equity as equity
             try:
                 equity.verify_preparation(reconciliation.get("restart_preparation"), "FINAL", approval=approval)
@@ -398,7 +398,7 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
                         declared_orders=args.declared_order)
     params = checked["params"]
     args.params = params
-    if checked["data"].get(RESTART_KEY, {}).get("schema_version") == "btc5m-manual-restart/2":
+    if checked["data"].get(RESTART_KEY, {}).get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3"):
         args.startup_equity_approval = checked["data"][RESTART_KEY]
     if args.operations_mode != params["operations_mode"]:
         raise Refused("LIVE_CONTEXT")
@@ -1338,7 +1338,8 @@ def _read_startup_safety(root: Path, args, existing: dict, old_bytes: bytes,
         raise Refused("RESTART_APPROVAL_DRIFT")
     if args.declared_order is not None and args.declared_order != safety["declared_orders"]:
         raise Refused("DECLARED_ORDERS_MISMATCH")
-    sources = safety["source_evidence_sha256"] + safety["startup_settlement_evidence"]["sources"]
+    sources = safety["source_evidence_sha256"] + (safety["startup_settlement_evidence"]["sources"]
+        if safety["schema_version"] == "btc5m-restart-safety-facts/2" else [])
     unique, total = {}, 0
     for source in sources:
         path, digest = source["path"], source["sha256"]
@@ -1402,7 +1403,8 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
         "restart_preparation":{"intent_sha256":prepared["intent_sha256"],"context_sha256":prepared["context_sha256"],
             "safety_facts_sha256":prepared["safety_facts_sha256"],"source_evidence_sha256":safety["source_evidence_sha256"],
             "first_read_sha256":hashlib.sha256(live._read_file(first_path, 1048576)).hexdigest(),
-            "settlement_set_sha256":prepared["settlement_set_sha256"],"settlement_facts_sha256":prepared["settlement_facts_sha256"],
+            **({"current_takeover_facts_sha256":prepared["current_takeover_facts_sha256"]} if "current_takeover_facts_sha256" in prepared else
+               {"settlement_set_sha256":prepared["settlement_set_sha256"],"settlement_facts_sha256":prepared["settlement_facts_sha256"]}),
             "candidate_identity":binding["candidate_identity"],"old_guard_sha256":hashlib.sha256(_canonical(args.startup_old_guard)).hexdigest(),
             "old_activation_sha256":safety["old_activation_sha256"]}}
     reserved = equity.canonical(record) + b"\n"
@@ -1420,8 +1422,9 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
     second_value = _restart_fresh(second, second_path, config, args.declared_order,
         max(second_start, _parse_time(first_value["observation"]["finished_at"]), _parse_time(final[RESTART_KEY]["started_at"])))
     equity.verify_preparation(second_value["restart_preparation"], "FINAL", approval=final[RESTART_KEY])
+    facts_key = "current_takeover_facts" if safety["schema_version"] == "btc5m-restart-safety-facts/3" else "settlement_facts"
     if (_account_facts(first_value["account"]) != _account_facts(second_value["account"])
-            or first_value["restart_preparation"]["settlement_facts"] != second_value["restart_preparation"]["settlement_facts"]):
+            or first_value["restart_preparation"][facts_key] != second_value["restart_preparation"][facts_key]):
         raise Refused("RECONCILIATION_DRIFT")
     # Revalidate the same frozen local evidence after the second cold read,
     # before preflight can lead to activation/CAS/controller handoff.

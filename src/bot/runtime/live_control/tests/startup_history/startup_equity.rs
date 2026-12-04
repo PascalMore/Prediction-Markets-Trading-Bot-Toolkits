@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
+#[path = "startup_equity/current_takeover.rs"]
+mod current_takeover;
+
 #[tokio::test]
 #[ignore = "explicitly invoked by the isolated R25 Python original-entry test"]
 async fn r25_entry_native_probe() { entry_native_probe(false).await; }

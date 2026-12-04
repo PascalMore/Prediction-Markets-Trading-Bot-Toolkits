@@ -89,8 +89,8 @@ pub fn public_run_phase(raw: &str) -> Result<PublicRunPhase> {
     let loss = value.pointer("/strategies/limits/max_loss_usd");
     match (loss.is_some(), approval.is_some()) {
         (false, false) => Ok(PublicRunPhase::StartupEquityIntent),
-        (true, true) if approval.and_then(|a| a.get("schema_version")).and_then(|s| s.as_str())
-            == Some("btc5m-manual-restart/2") => Ok(PublicRunPhase::StartupEquityFinal),
+        (true, true) if matches!(approval.and_then(|a| a.get("schema_version")).and_then(|s| s.as_str()),
+            Some("btc5m-manual-restart/2" | "btc5m-manual-restart/3")) => Ok(PublicRunPhase::StartupEquityFinal),
         _ => bail!("RESTART_APPROVAL_DRIFT"),
     }
 }
@@ -166,7 +166,7 @@ pub fn check_percent_parameters(raw: &str, params: &RunParameters) -> Result<()>
     let cash = atom("cash_atoms")?;
     let loss = startup_equity_loss(cash, intent.bps)?;
     if approval.get("old_risk_atoms").is_some()
-        || approval["schema_version"] != "btc5m-manual-restart/2"
+        || !matches!(approval["schema_version"].as_str(), Some("btc5m-manual-restart/2" | "btc5m-manual-restart/3"))
         || approval["loss_policy"] != "startup_equity_percent_v1"
         || integer_token(raw, "/manual_restart_1d6a/max_loss_bps")? != intent.bps
         || integer_token(raw, "/manual_restart_1d6a/duration_seconds")? != intent.duration_seconds
