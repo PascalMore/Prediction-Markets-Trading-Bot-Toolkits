@@ -1,6 +1,6 @@
 use super::*;
 
-fn inputs() -> (Value, Value) {
+pub(super) fn inputs() -> (Value, Value) {
     let (usdt, ctf, _) = assets(56, false, false);
     let account = json!({"venue":"PREDICT_FUN","chain_id":56,"account_mode":"predict-account",
         "trading_address":format!("0x{}", "1".repeat(40)),"signer_address":format!("0x{}", "2".repeat(40))});
@@ -649,3 +649,28 @@ async fn r25_concurrent_batch_single_admission_reserves_remaining_once() {
     }
 }
 
+
+// Real receipt parser context only: no canonical header or cash balances claimed.
+fn b25_real_case(raw: &str, row: &Value) {
+    let raw: Value = serde_json::from_str(raw).unwrap();
+    let tx_index = number(&raw["transactionIndex"]).unwrap() as usize;
+    let mut txs = vec![B256::ZERO; tx_index + 1];
+    txs[tx_index] = field(&raw["transactionHash"], "TEST_TX").unwrap();
+    let header = CashHeader { number:number(&raw["blockNumber"]).unwrap(), hash:field(&raw["blockHash"], "TEST_BLOCK").unwrap(), parent:B256::ZERO, bloom:Default::default(), txs };
+    let receipt = parse_receipt(&raw, &header, tx_index).unwrap();
+    assert_eq!(receipt.logs.len(), row["full_log_count"].as_u64().unwrap() as usize);
+    let tx = CashTransaction { block_number:header.number, block_hash:header.hash, tx:header.txs[tx_index], receipt };
+    let target = CashTarget { condition:row["condition_id"].as_str().unwrap().parse().unwrap(), token:row["token"].as_str().unwrap().parse().unwrap(), quantity:row["quantity_atoms"].as_str().unwrap().parse().unwrap(), payout:row["payout_atoms"].as_str().unwrap().parse().unwrap() };
+    let owner = "0xfc9eb66e6f22f96608058c0a711ed048eed8c2e2".parse().unwrap();
+    let (usdt,ctf,_) = assets(56,false,false);
+    let result = batch_redemption::parse(&tx,&[&target],owner,usdt,ctf).map(|result| result.leg(0));
+    println!("B25_REAL market={} logs={} result={:?}",row["market_id"],tx.receipt.logs.len(),result);
+    assert_eq!(result,Ok(Some((row["cash_log_index"].as_u64().unwrap(), U256::from(row["index_set"].as_u64().unwrap())))));
+}
+#[test] fn b25_real_full_receipts_4770752() { let binding: Value=serde_json::from_str(include_str!("fixtures/batch_redemption/binding.json")).unwrap(); b25_real_case(include_str!("fixtures/batch_redemption/receipt-4770752.json"), &binding["inputs"][0]); }
+#[test] fn b25_real_full_receipts_4772289() { let binding: Value=serde_json::from_str(include_str!("fixtures/batch_redemption/binding.json")).unwrap(); b25_real_case(include_str!("fixtures/batch_redemption/receipt-4772289.json"), &binding["inputs"][1]); }
+#[test] fn b25_real_full_receipts_4822176() { let binding: Value=serde_json::from_str(include_str!("fixtures/batch_redemption/binding.json")).unwrap(); b25_real_case(include_str!("fixtures/batch_redemption/receipt-4822176.json"), &binding["inputs"][2]); }
+#[test] fn b25_real_full_receipts_4846323() { let binding: Value=serde_json::from_str(include_str!("fixtures/batch_redemption/binding.json")).unwrap(); b25_real_case(include_str!("fixtures/batch_redemption/receipt-4846323.json"), &binding["inputs"][3]); }
+#[test] fn b25_real_full_receipts_4869652() { let binding: Value=serde_json::from_str(include_str!("fixtures/batch_redemption/binding.json")).unwrap(); b25_real_case(include_str!("fixtures/batch_redemption/receipt-4869652.json"), &binding["inputs"][4]); }
+#[test] fn b25_real_full_receipts_4870190() { let binding: Value=serde_json::from_str(include_str!("fixtures/batch_redemption/binding.json")).unwrap(); b25_real_case(include_str!("fixtures/batch_redemption/receipt-4870190.json"), &binding["inputs"][5]); }
+#[test] fn b25_real_full_receipts_4876308() { let binding: Value=serde_json::from_str(include_str!("fixtures/batch_redemption/binding.json")).unwrap(); b25_real_case(include_str!("fixtures/batch_redemption/receipt-4876308.json"), &binding["inputs"][6]); }

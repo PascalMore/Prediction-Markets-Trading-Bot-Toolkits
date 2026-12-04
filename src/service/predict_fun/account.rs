@@ -167,13 +167,14 @@ pub(super) struct ChainRead<'a> {
 impl PredictFunTrader {
     /// No REST authentication headers or raw errors cross this RPC boundary.
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, VenueError> {
+        if method == "eth_getCode" { runtime_claims::startup_settlement::allow_code_request(&params)?; }
         if !matches!(
             method,
             "eth_chainId"
                 | "eth_getBalance"
                 | "eth_call"
                 | "eth_getTransactionReceipt"
-                | "eth_getBlockByNumber" | "eth_getBlockReceipts"
+                | "eth_getBlockByNumber" | "eth_getBlockReceipts" | "eth_getCode"
         ) {
             return Err(read_error("RPC_METHOD_NOT_ALLOWED"));
         }

@@ -351,8 +351,8 @@ def test_r25_actual_public_identity_and_ordinary_binaries():
     assert control.local_signer.RECONCILE_BINARY == reconcile
     assert control.local_signer.RECONCILE_SHA256 == hashlib.sha256(reconcile.read_bytes()).hexdigest()
     identity = control.public_identity({}, live=True)
-    assert identity["main_head"] == "810d27a264456a55826769e609575609d5b3677e"
-    assert identity["bot_head"] == "e27dd72d116bfc1d7bc3c424025773ebbcdf2d42"
+    assert identity["main_head"] == "df72cdc0af2f1b852d4410353b382dc8747546bb"
+    assert identity["bot_head"] == "99bc3f18f59cb269f90ff383a4a38ab560f170bc"
     for leaf in ["tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
                  "src/service/predict_fun/account/runtime_claims/startup_settlement.rs"]:
         assert identity["files"][leaf] == hashlib.sha256((control.BOT / leaf).read_bytes()).hexdigest()

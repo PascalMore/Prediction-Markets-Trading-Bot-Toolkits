@@ -2,6 +2,8 @@
 
 use super::*;
 pub(in crate::service::predict_fun::account) mod startup_settlement;
+#[cfg(test)]
+pub(crate) use startup_settlement::{b25_entry_fixture, b25_fault_trader};
 use crate::service::venue::{Accounting, BoundClaimEvidence, ExecutionSnapshot, OrderIdentity,
     RuntimeAccountObservation, RuntimeClaimInventory};
 use crate::models::Side;
@@ -241,6 +243,10 @@ fn parse_receipt(raw: &Value, header: &CashHeader, index: usize) -> ProofResult<
             topics: field(&log["topics"], "LOG_TOPICS")?,
             data: field(&log["data"], "LOG_DATA")?,
         });
+    }
+    if startup_settlement::active() {
+        logs.sort_by_key(|log| log.index);
+        if logs.windows(2).any(|pair| pair[0].index == pair[1].index) { return Err(Conflict("DUPLICATE_PAYOUT_LEG")); }
     }
     Ok(CashReceipt { status, logs })
 }
@@ -536,8 +542,13 @@ impl ChainRead<'_> {
         let mut derivations = Vec::new();
         for tx in txs {
             let mut redemptions = HashMap::new();
-            for (id, binding) in std::iter::once((None, target)).chain(claims.iter().map(|(id, claim)| (Some(*id), claim))) {
-                if let Some((index, index_set)) = redemption_leg(&tx, binding, owner, usdt, ctf)? {
+            let bindings: Vec<_> = std::iter::once((None, target)).chain(claims.iter().map(|(id, claim)| (Some(*id), claim))).collect();
+            let cold = if startup_settlement::active() {
+                Some(startup_settlement::cold_redemption_legs(self, &tx, &bindings.iter().map(|(_,binding)| *binding).collect::<Vec<_>>(), owner, usdt, ctf).await?)
+            } else { None };
+            for (ordinal, (id, binding)) in bindings.into_iter().enumerate() {
+                let leg = match &cold { Some(cold) => cold.leg(ordinal), None => redemption_leg(&tx, binding, owner, usdt, ctf)? };
+                if let Some((index, index_set)) = leg {
                     if redemptions.insert(index, (id, binding, index_set)).is_some() {
                         return Err(Conflict("DUPLICATE_PAYOUT_LEG"));
                     }

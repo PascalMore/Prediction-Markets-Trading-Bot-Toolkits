@@ -10,7 +10,7 @@ use std::path::Path;
 #[tokio::test]
 #[ignore = "explicitly invoked by the isolated R25 Python original-entry test"]
 async fn r25_entry_native_probe() {
-    let (trader, entry, cash_facts, hashes) = r25_paid_entry_fixture().await;
+    let (trader, entry, cash_facts, hashes) = crate::service::predict_fun::account::runtime_claims::b25_entry_fixture().await;
     let identity = trader.identity();
     println!("R25_RESPONSE={}", json!({"trading_address":identity.trading_address,
         "signer_address":identity.signer_address,"orders":hashes,"entry":entry}));
@@ -55,6 +55,11 @@ async fn r25_one_read(config: &str, output: &str, operation: &str, frame: Option
             approved["risk_window_id"].as_str().unwrap(), approved["authorization_ref"].as_str().unwrap()).unwrap().unwrap();
         install_restart_entry_context(&trader, params.budget, approval.clone(), &hashes);
         if operation == "verify" {
+            for fault in ["H", "code"] {
+                let broken = crate::service::predict_fun::account::runtime_claims::b25_fault_trader(source, hashes, fault);
+                install_restart_entry_context(&broken, params.budget, approval.clone(), hashes);
+                assert!(approval.read_for_reconcile(&broken).await.is_err(), "read2 batch {fault}");
+            }
             for delta in [-1, 0, 1] {
                 let broken = crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(source, hashes, delta);
                 install_restart_entry_context(&broken, params.budget, approval.clone(), hashes);
@@ -65,6 +70,14 @@ async fn r25_one_read(config: &str, output: &str, operation: &str, frame: Option
             (read.snapshot().clone(), read.preparation().clone(), Some(params))
         } else {
             assert_eq!(operation, "seed");
+            for fault in ["H", "code"] {
+                let broken = crate::service::predict_fun::account::runtime_claims::b25_fault_trader(source, hashes, fault);
+                install_restart_entry_context(&broken, params.budget, approval.clone(), hashes);
+                let (failed, _) = r25_seed_broker(broken, &params, approval.clone(), approved, "b25-negative");
+                assert!(live::seed_predict(&failed).await.is_err(), "seed batch {fault}");
+                let state = failed.state.lock();
+                assert!(state.live.baseline.is_none() && state.live.attempts.is_empty() && state.live.claims.is_empty());
+            }
             for delta in [-1, 0, 1] {
                 let broken = crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(source, hashes, delta);
                 install_restart_entry_context(&broken, params.budget, approval.clone(), hashes);
@@ -104,6 +117,7 @@ async fn r25_one_read(config: &str, output: &str, operation: &str, frame: Option
     let calls = cash_facts.rpc_calls.lock().unwrap();
     assert!(calls.iter().any(|method| method == "eth_getBlockReceipts"));
     assert!(calls.iter().any(|method| method == "eth_getTransactionReceipt"));
+    assert!(calls.iter().any(|method| method == "eth_getCode"));
     let mut value = projection(&snapshot, &hashes, started, chrono::Utc::now());
     if operation != "seed" { value["restart_preparation"] = preparation; }
     value["test_receipt"] = json!({"operation":operation,"historical_rpc_count":calls.len(),

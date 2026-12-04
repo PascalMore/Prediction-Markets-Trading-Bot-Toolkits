@@ -1,5 +1,9 @@
 //! R25's cold-start-only bounded payment proof. No payment algorithm lives here.
 use super::*;
+mod batch_redemption;
+pub(super) use batch_redemption::cold_redemption_legs;
+#[cfg(test)]
+pub(crate) use batch_redemption::tests::{b25_entry_fixture, b25_fault_trader};
 use super::super::startup_history::ExplainedPositions;
 use crate::config::controlled_live::ActivationAccountIdentity;
 use crate::service::predict_fun::account::manual_restart_1d6a::Refusal;
@@ -220,8 +224,9 @@ pub(in crate::service::predict_fun::account) fn bind_startup_settlements(
 /// Budget lifetime is one verify future. Failed/cancelled requests are never refunded.
 #[derive(Default)]
 struct Counters {
-    requests: usize, bytes: usize, headers: usize, txs: usize, receipts: usize, logs: usize,
+    requests: usize, bytes: usize, headers: usize, txs: usize, receipts: usize, logs: usize, code: usize,
     counted_blocks: HashMap<u64, usize>,
+    code_txs: HashSet<B256>,
     closed: bool,
 }
 struct Budget { counters: Counters, started: Instant }
@@ -309,6 +314,16 @@ fn charge_bytes(length: usize) -> Result<(), VenueError> {
 
 pub(in crate::service::predict_fun::account) fn active() -> bool {
     STARTUP_PROOF_BUDGET.try_with(|_| ()).is_ok()
+}
+
+pub(in crate::service::predict_fun::account) fn allow_code_request(params: &Value) -> Result<(), VenueError> {
+    if !active() { return Err(read_error("RPC_METHOD_NOT_ALLOWED")); }
+    let height = batch_redemption::code_params(params)?;
+    budget(|counts| {
+        if !counts.counted_blocks.contains_key(&height) { return Err(read_error("RPC_METHOD_NOT_ALLOWED")); }
+        charge(&mut counts.code, 1, 32)
+    })?;
+    Ok(())
 }
 
 /// Active HTTP reads reject before appending an oversized chunk, not after JSON allocation.
