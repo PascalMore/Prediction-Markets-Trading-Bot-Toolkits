@@ -214,8 +214,10 @@ impl PredictFunTrader {
 /// consumers may format the returned error with Debug, including its chain.
 pub(super) fn account_read_error(error: anyhow::Error, operation: &'static str) -> anyhow::Error {
     use crate::service::venue::VenueErrorCode;
+    use super::account::history_diagnostics::{attach, from_error};
+    let diagnostic = from_error(&error).cloned();
     if let Some(venue) = error.downcast_ref::<VenueError>() {
-        return venue.clone().into();
+        return attach(venue.clone().into(), diagnostic);
     }
     let (code, reason) = if let Some(api) = error.downcast_ref::<ApiError>() {
         (VenueErrorCode::ReadUnavailable,
@@ -227,7 +229,7 @@ pub(super) fn account_read_error(error: anyhow::Error, operation: &'static str) 
     } else {
         return error;
     };
-    VenueError::new(code, operation, &reason).into()
+    attach(VenueError::new(code, operation, &reason).into(), diagnostic)
 }
 
 #[cfg(test)]

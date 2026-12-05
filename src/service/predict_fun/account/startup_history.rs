@@ -704,10 +704,14 @@ impl PredictFunTrader {
                 )?;
                 continue;
             }
+            use super::history_diagnostics::{attach, CheckTriple, DiagnosticV1, OrderReadNotes};
+            let mut notes = OrderReadNotes::default();
+            let read: anyhow::Result<_> = async {
             let data = self
                 .authed::<ApiOrderData>(reqwest::Method::GET, &format!("/orders/{hash}"), None)
                 .await
                 .map_err(|error| {
+                    notes.error(&error, false);
                     crate::service::predict_fun::request::account_read_error(error, "HISTORY_ORDER")
                 })?
                 .data;
@@ -727,6 +731,7 @@ impl PredictFunTrader {
                         .get::<ApiMarket>(&format!("/markets/{}", data.market_id))
                         .await
                         .map_err(|error| {
+                            notes.error(&error, false);
                             crate::service::predict_fun::request::account_read_error(
                                 error,
                                 "HISTORY_ORDER",
@@ -807,19 +812,24 @@ impl PredictFunTrader {
                     .ok_or_else(|| anyhow::anyhow!("FACT_INCOMPLETE:EXPIRATION"))?,
             };
             let snapshot = self
-                .read_order_execution(&hash, &bound)
+                .read_order_execution_observed(&hash, &bound, &mut notes)
                 .await
                 .map_err(|error| {
+                    notes.error(&error, false);
                     crate::service::predict_fun::request::account_read_error(error, "HISTORY_ORDER")
                 })?;
-            if !snapshot.pages_complete
-                || !snapshot.accounting_complete()
-                || !matches!(
-                    snapshot.closure,
-                    crate::service::venue::Closure::Final { .. }
-                )
-            {
-                anyhow::bail!("RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED");
+            Ok((snapshot, side))
+            }.await;
+            let (snapshot, side) = match read {
+                Ok(value) => value,
+                Err(error) => {
+                    if notes.reasons.is_empty() { notes.error(&error, true); }
+                    return Err(attach(error, DiagnosticV1::new(&hash, None, &notes)));
+                }
+            };
+            if !CheckTriple::snapshot(&snapshot).complete() {
+                return Err(attach(anyhow::anyhow!("RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED"),
+                    DiagnosticV1::new(&hash, Some(&snapshot), &notes)));
             }
             let (bought, sold) = totals
                 .entry(snapshot.identity.token_id.clone())

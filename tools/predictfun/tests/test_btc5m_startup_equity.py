@@ -203,20 +203,53 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
                 launch._main(launch.build_parser().parse_args(argv))
             slot = {"observe":1, "verify":2, "seed":3}[cold[0]]
             assert len(native_refusals) == 1, "must be native consumer refusal, not a Python precheck"
-            expected_code = {"machine_unknown":"UNKNOWN_BLOCK", "pagination":"PAGINATION_LOOP",
-                "latch":"RESTART_OCCUPANCY_UNKNOWN", "terminal_owner":"ORDER_IDENTITY_MISMATCH",
-                "inflight":"HISTORY_NOT_CLOSED", "redeemable":"RESTART_OCCUPANCY_UNKNOWN",
-                "time":"RESTART_APPROVAL_EXPIRED", "replay":"RESTART_APPROVAL_REPLAYED",
-                "cash_plus":"CASH_BUDGET_MISMATCH", "cash_minus":"CASH_BUDGET_MISMATCH",
-                "K0":"CASH_BUDGET_MISMATCH"}.get(cold[1])
+            # Each registered fault has an explicit observe/verify/seed outcome.
+            # Indexing is intentional: a new fault/stage without an oracle fails.
+            expected_codes = {
+                "machine_unknown": ("ReadUnavailable at eth_getBlockByNumber: UNKNOWN_BLOCK",) * 3,
+                "pagination": ("READ_UNAVAILABLE:PAGINATION_LOOP", "READ_UNAVAILABLE:PAGINATION_LOOP", "PAGINATION_LOOP"),
+                "latch": ("RESTART_OCCUPANCY_UNKNOWN",) * 3,
+                "terminal_owner": ("AccountMismatch at reconcile_order: ORDER_IDENTITY_MISMATCH",) * 3,
+                "inflight": ("RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED", "RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED", "HISTORY_NOT_CLOSED"),
+                "redeemable": ("RESTART_OCCUPANCY_UNKNOWN",) * 3,
+                "source_shape": ("RESTART_APPROVAL_DRIFT",) * 3,
+                "subject": ("RESTART_APPROVAL_DRIFT",) * 3,
+                "scope": ("RESTART_APPROVAL_DRIFT",) * 3,
+                "time": ("RESTART_APPROVAL_EXPIRED",) * 3,
+                "unknown_key": ("RESTART_APPROVAL_DRIFT",) * 3,
+                "duplicate": ("RESTART_APPROVAL_DRIFT", "PUBLIC_CONFIG", "PUBLIC_CONFIG"),
+                "mixed": ("RESTART_APPROVAL_DRIFT",) * 3,
+                "identity": ("InvalidInput at run_context: RESTART_APPROVAL_DRIFT", "RESTART_APPROVAL_DRIFT", "RESTART_APPROVAL_DRIFT"),
+                "declaration": ("RESTART_APPROVAL_DRIFT",) * 3,
+                "expired": ("RESTART_APPROVAL_EXPIRED",) * 3,
+                "replay": ("RESTART_APPROVAL_REPLAYED",) * 3,
+                "cash_plus": (None, "CASH_BUDGET_MISMATCH", "CASH_BUDGET_MISMATCH"),
+                "cash_minus": (None, "CASH_BUDGET_MISMATCH", "CASH_BUDGET_MISMATCH"),
+                "gas_q1": (None, "RESTART_APPROVAL_DRIFT", "RESTART_APPROVAL_DRIFT"),
+                "K0": (None, "CASH_BUDGET_MISMATCH", "CASH_BUDGET_MISMATCH"),
+                "B": (None, "RESTART_APPROVAL_DRIFT", "RESTART_APPROVAL_DRIFT"),
+                "R": (None, "RESTART_APPROVAL_DRIFT", "RESTART_APPROVAL_DRIFT"),
+                "mode": (None, "RESTART_APPROVAL_DRIFT", "RESTART_APPROVAL_DRIFT"),
+                "deadline": (None, "RESTART_APPROVAL_DRIFT", "RESTART_APPROVAL_DRIFT"),
+                "mirror": (None, "RESTART_APPROVAL_DRIFT", "RESTART_APPROVAL_DRIFT"),
+            }
             if cold[1].startswith("bool/"):
                 expected_code = "RESTART_OCCUPANCY_UNKNOWN"
                 _, key, variant = cold[1].split("/")
+                assert key in {"known_entrances_not_concurrent", "occupancy_known_clear", "funds_ownership_confirmed", "old_loss_latched", "other_hard_stop"}
+                assert variant in {"null", "unknown", "conflict"}
                 # Original ApprovalWire has typed bools before Current::bind.
                 if cold[0] != "observe" and key != "funds_ownership_confirmed" and variant != "conflict":
                     expected_code = "RESTART_APPROVAL_DRIFT"
-            if expected_code:
-                assert expected_code in native_refusals[0]
+            else:
+                expected_code = expected_codes[cold[1]][slot - 1]
+            assert expected_code is not None, f"unregistered fault/stage: {cold}"
+            refusal = native_refusals[0]
+            # Preserve the real PUBLIC_CONFIG wrapper and run_context prefix.
+            if expected_code == "PUBLIC_CONFIG":
+                assert refusal.startswith("PUBLIC_CONFIG at line "), refusal
+            else:
+                assert refusal == expected_code
             assert len(native_calls) == min(slot, 2)
             assert len(receipts) == slot - 1
             assert len(env.children) == int(slot == 3)
@@ -396,8 +429,18 @@ def test_n25_current_final_rejections(native_main, monkeypatch, stage, fault):
     test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f"cold:{stage}:{fault}", "current")
 
 
+def test_n25_nonempty_obligations(native_main, monkeypatch):
+    """Original Unknown/partial-fill transitions survive account failure and entry denial."""
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, "current-obligations")
+
+
 @pytest.mark.parametrize("route", ["current-race", "current-resource", "current-offsetting"])
 def test_n25_runtime_conflicts(native_main, monkeypatch, route):
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, route)
+
+
+@pytest.mark.parametrize("route", ["current-ready-runtime", "current-ready-mixed", "current-ready-race", "current-ready-resource", "current-ready-offsetting"])
+def test_n25_inflight_send_permit(native_main, monkeypatch, route):
     test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, route)
 
 

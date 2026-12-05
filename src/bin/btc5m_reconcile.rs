@@ -97,6 +97,7 @@ struct Failure {
     code: &'static str,
     step: &'static str,
     reason: String,
+    history_closure_diagnostic: Option<polymarket_toolkits::service::predict_fun::account::history_diagnostics::DiagnosticV1>,
     exit: u8,
 }
 
@@ -106,6 +107,7 @@ impl Failure {
             code,
             step,
             reason: sanitize(reason),
+            history_closure_diagnostic: None,
             exit: exit_for_code(code),
         }
     }
@@ -144,7 +146,14 @@ impl Failure {
     }
 
     fn public_json(&self) -> Value {
-        json!({"code": self.code, "step": self.step, "reason": self.reason})
+        let mut value = json!({"code": self.code, "step": self.step, "reason": self.reason});
+        if let Some(diagnostic) = &self.history_closure_diagnostic {
+            value["history_closure_diagnostic"] = serde_json::to_value(diagnostic).unwrap();
+            if value.to_string().len() > 4096 {
+                value.as_object_mut().unwrap().remove("history_closure_diagnostic");
+            }
+        }
+        value
     }
 }
 
@@ -214,6 +223,51 @@ fn classify(error: &AnyhowError, step: &'static str) -> Failure {
         }
     }
     Failure::new("READ_UNAVAILABLE", step, "READ_FAILED")
+}
+
+// Only this original account_snapshot failure seam may carry the immutable attachment.
+fn account_snapshot_failure(error: &AnyhowError, declared: &[String]) -> Failure {
+    use polymarket_toolkits::service::predict_fun::account::history_diagnostics::from_error;
+    let mut failure = classify(error, "account_snapshot");
+    // These are the existing public account/history reasons, not raw lower-layer text.
+    let known_reason = "RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED \
+        FACT_INCOMPLETE:MISSING_CONTRACT_ORDER FACT_INCOMPLETE:MISSING_TOKEN \
+        FACT_INCOMPLETE:SIDE FACT_INCOMPLETE:AMOUNT FACT_INCOMPLETE:EXPIRATION \
+        READ_UNAVAILABLE:PAGE_CAP READ_UNAVAILABLE:PAGINATION_LOOP \
+        FACT_INCOMPLETE:AMBIGUOUS_MATCH_DUPLICATE TOKEN_MISMATCH HASH_MISMATCH \
+        ADDRESS_MISMATCH OWNER_MISMATCH SIGNER_MISMATCH SIGNATURE_MISMATCH \
+        RPC_TRANSPORT RPC_HTTP RPC_JSON READ_FAILED UNCLASSIFIED";
+    if known_reason.split_ascii_whitespace().any(|reason| reason == failure.reason) {
+        if let Some(diagnostic) = from_error(error) {
+            if diagnostic.to_public_value(declared).is_some() {
+                failure.history_closure_diagnostic = Some(diagnostic.clone());
+            }
+        }
+    }
+    failure
+}
+
+#[cfg(test)]
+pub(crate) fn hc_failure(error: &AnyhowError, declared: &[String]) -> (Value, u8) {
+    let failure = account_snapshot_failure(error, declared);
+    (failure.public_json(), failure.exit_code())
+}
+
+#[cfg(test)]
+pub(crate) fn hc_projection(snapshot: &AccountSnapshot, declared: &[String], path: &Path)
+    -> (Vec<u8>, Value, u8)
+{
+    use chrono::TimeZone;
+    let time = Utc.timestamp_opt(1_790_000_000, 0).unwrap();
+    let block = BlockIdentity { number: 7, hash: format!("0x{}", "a".repeat(64)), timestamp: 1_790_000_000 };
+    let projection = project(&snapshot.identity, snapshot, declared, &block, &block, time, time);
+    let expected = [serde_json::to_vec_pretty(&projection).unwrap(), vec![b'\n']].concat();
+    write_projection(path, &projection).unwrap();
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes, expected);
+    let outcome = ExitOutcome::Completed { projection_path: path.display().to_string(),
+        complete: snapshot.complete && snapshot.positions_explained };
+    (bytes, outcome.public_json(), outcome.exit_code())
 }
 
 // --- command line -------------------------------------------------------------
@@ -631,10 +685,10 @@ async fn run(args: Args) -> Result<(String, bool), Failure> {
         else if let (Some(approval), Some(trader)) = (&restart_approval, &trader) {
             if phase == PublicRunPhase::StartupEquityFinal { Some(approval.read_for_reconcile(trader).await) } else { None }
         } else { None };
-    let prepared = prepared.transpose().map_err(|error| classify(&error, "account_snapshot"))?;
+    let prepared = prepared.transpose().map_err(|error| account_snapshot_failure(&error, &args.reconciled_orders))?;
     let snapshot = if let Some(prepared) = &prepared { prepared.snapshot().clone() } else {
         trader.as_ref().ok_or_else(|| Failure::input("RESTART_APPROVAL_REQUIRED"))?
-            .account_snapshot().await.map_err(|error| classify(&error, "account_snapshot"))?
+            .account_snapshot().await.map_err(|error| account_snapshot_failure(&error, &args.reconciled_orders))?
     };
     let after = chain.head().await?;
     let finished_at = Utc::now();

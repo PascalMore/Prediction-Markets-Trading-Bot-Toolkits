@@ -21,6 +21,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub mod controlled;
+pub mod history_diagnostics;
+#[cfg(test)]
+pub(in crate::service::predict_fun) mod history_diagnostics_tests;
 pub(crate) mod runtime_claims;
 #[cfg(test)]
 mod r16_tests;

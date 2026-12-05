@@ -10,7 +10,7 @@ use crate::service::predict_fun::fills::{self, BoundOrder};
 use crate::service::venue::{AttemptRecord, Closure, Field, OrderIdentity, Submission};
 
 /// Historical economic inputs with synthetic account/hash/receipt identities.
-async fn r20_fixture(mode: &'static str) -> (PredictFunTrader, Arc<Scenario>, String, BoundOrder) {
+pub(super) async fn r20_fixture(mode: &'static str) -> (PredictFunTrader, Arc<Scenario>, String, BoundOrder) {
     let (trader, transport, [hash, _]) = historical_trader(mode).await;
     let mut record = history_record(&transport, &hash);
     record["order"]["status"] = json!(if mode == "history_r20_open" { "OPEN" } else { "CANCELLED" });

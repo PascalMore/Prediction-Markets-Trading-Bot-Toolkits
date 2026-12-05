@@ -412,36 +412,79 @@ def test_a_drifted_reader_is_refused_before_any_key_is_read(tmp_path, monkeypatc
         call(config, output, None)
 
 
+# --- history closure diagnostic contract ---------------------------------------
+
+
+def diagnostic(order='0x' + 'a' * 64):
+    """Synthetic diagnostic, never an account result."""
+    checks = dict(pages_complete=True, accounting_complete=True, closure_final=False)
+    return dict(schema_version='btc5m-history-closure-diagnostic/1',
+                scope='FIRST_OBSERVED_HISTORY_ORDER_FAILURE',
+                order_fingerprint=hashlib.sha256(
+                    ('btc5m-history-order-fingerprint/1\n' + order.lower() + '\n').encode()).hexdigest(),
+                snapshot_state='RETURNED', gate_checks=checks,
+                observed_checks=checks.copy(), reasons=['CLOSURE_NOT_FINAL'])
+
+
+def diagnostic_envelope(value=None):
+    return dict(code='RECONCILIATION_REQUIRED', step='account_snapshot',
+                reason='RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED',
+                history_closure_diagnostic=diagnostic() if value is None else value)
+
+
+def test_hc05_declared_fingerprint(tmp_path, monkeypatch):
+    _, config, output = reader(tmp_path, monkeypatch)
+    value = diagnostic_envelope()
+    monkeypatch.setattr(signer.subprocess, 'run',
+                        fake_reader(stderr=json.dumps(value).encode(), returncode=4))
+    with pytest.raises(signer.Failure) as failure:
+        call(config, output, None)
+    assert failure.value.exit_code == 1
+    assert failure.value.result['native_error'] == {**value, 'native_exit': 4}
+    assert not output.exists()
+
+
 # --- the frozen native vocabulary stays frozen ---------------------------------
 
 
-def source_reasons():
-    """Every reason the pinned native sources can publish, read from them."""
+def source_reasons(source=None):
+    """Extract reasons from the scoped production sources, not test-only items."""
     import re
-    source = Path(__file__).resolve().parents[3] / 'src'
+    source = source or Path(__file__).resolve().parents[3] / 'src'
 
     def strip_tests(text):
+        # Strings/comments cannot close an item; external `mod tests;` has no body.
+        tokens = list(re.finditer(
+            r'r(?P<hashes>\#*)".*?"(?P=hashes)|"(?:\\.|[^"\\])*"'
+            r'|//[^\n]*|/\*.*?\*/|#\[cfg\(test\)\]|[{};]', text, re.S))
         kept, index = [], 0
-        for marker in re.finditer(r'#\[cfg\(test\)\]', text):
-            start = text.find('{', marker.end())
-            depth, position = 0, start
-            while position < len(text):
-                if text[position] == '{':
+        for offset, marker in enumerate(tokens):
+            if marker.group() != '#[cfg(test)]' or marker.start() < index:
+                continue
+            depth = 0
+            for token in tokens[offset + 1:]:
+                value = token.group()
+                if value == '{':
                     depth += 1
-                elif text[position] == '}':
+                elif value == '}':
                     depth -= 1
                     if depth == 0:
                         break
-                position += 1
+                elif value == ';' and depth == 0:
+                    break
+            else:
+                raise AssertionError('unterminated cfg(test) item in source scan')
             kept.append(text[index:marker.start()])
-            index = position + 1
+            index = token.end()
         kept.append(text[index:])
         return "".join(kept)
 
     paths = [source / 'bin/btc5m_reconcile.rs',
              source / 'service/predict_fun/account.rs',
              source / 'service/venue.rs', source / 'config.rs']
-    paths += sorted((source / 'service/predict_fun/account').rglob('*.rs'))
+    paths += sorted(path for path in (source / 'service/predict_fun/account').rglob('*.rs')
+                    if 'tests' not in path.relative_to(source).parts
+                    and path.name != 'tests.rs' and not path.stem.endswith('_tests'))
     reasons = set()
     for path in paths:
         if not path.exists():
@@ -456,6 +499,12 @@ def source_reasons():
                         r'Failure::new\(\s*"[A-Z_]+"\s*,\s*"[a-z_]+"\s*,\s*"([A-Z][A-Z0-9_:]*)"',
                         r'"(PUBLIC_CONFIG|CONTROLLED_MODE):[A-Z][A-Z0-9_]*"'):
             reasons.update(match.group(1) for match in re.finditer(pattern, text))
+        if path == source / 'service/venue.rs':
+            # Only this existing enum/variant is a native reason source.
+            for implementation in re.finditer(r'impl SendCheckDetail\s*\{(.*?)\n\}', text, re.S):
+                reasons.update(re.findall(
+                    r'Self::RunStopped\s*=>\s*"([A-Z][A-Z0-9_:]*)"',
+                    implementation.group(1)))
     reasons |= {"UNCLASSIFIED", "READ_FAILED"}
     secret = ("PRIVATE_KEY", "API_KEY", "API_SECRET", "API_PASSPHRASE", "PASSWORD",
               "PASSPHRASE", "JWT", "BEARER", "SECRET", "SIGNATURE_TYPE", "MNEMONIC",
@@ -463,9 +512,156 @@ def source_reasons():
     return {reason for reason in reasons if not any(part in reason for part in secret)}
 
 
+SOURCE_ONLY_REASONS = frozenset({
+    'RESTART_APPROVAL_REQUIRED', 'RESTART_APPROVAL_DRIFT', 'RPC_LIMIT_EXCEEDED',
+    'STARTUP_PROOF_BUDGET', 'STARTUP_PROOF_TIMEOUT',
+})
+
+
+LEGACY_TEST_ONLY_REASONS = frozenset({'AUTHORIZE_FAULT', 'BALANCE_FAULT'})
+
+
 def test_the_native_reason_vocabulary_matches_the_pinned_sources():
-    """The allowlist is the sources' own vocabulary, not a guess at its shape."""
-    assert signer.NATIVE_REASONS == source_reasons()
+    """Keep both exact differences visible without expanding the frozen allowlist."""
+    import re
+    production = source_reasons()
+    assert {'missing': signer.NATIVE_REASONS - production,
+            'extra': production - signer.NATIVE_REASONS} == {
+                'missing': LEGACY_TEST_ONLY_REASONS, 'extra': SOURCE_ONLY_REASONS}
+    assert signer.NATIVE_REASONS.isdisjoint(SOURCE_ONLY_REASONS)
+    source = Path(__file__).resolve().parents[3] / 'src/service/predict_fun'
+    assert re.search(r'#\[cfg\(test\)\]\s*mod r16_tests;',
+                     (source / 'account.rs').read_text())
+    legacy_leaf = (source / 'account/r16_tests.rs').read_text()
+    assert set(re.findall(r'read_error\("((?:AUTHORIZE|BALANCE)_FAULT)"\)',
+                          legacy_leaf)) == LEGACY_TEST_ONLY_REASONS
+
+
+def test_source_reasons_excludes_test_sources_not_token_prefixes(tmp_path):
+    """Test-only declarations/paths disappear, but production SYNTHETIC_ survives."""
+    account = tmp_path / 'service/predict_fun/account'
+    account.mkdir(parents=True)
+    (account / 'production.rs').write_text('''
+#[cfg(test)]
+mod external_tests;
+fn production_after_external() { bail!("AFTER_EXTERNAL"); }
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
+fn production_after_path() { bail!("SYNTHETIC_PRODUCTION"); }
+#[cfg(test)]
+mod inline_tests {
+    fn test_only() {
+        let braces = "} ; {";
+        let raw = r#"} ; {"#;
+        // } ; {
+        bail!("INLINE_TEST_ONLY");
+        #[cfg(test)] fn nested() { bail!("NESTED_TEST_ONLY"); }
+    }
+}
+fn production_after_inline() { bail!("AFTER_INLINE"); }
+''')
+    for relative in ['tests.rs', 'history_diagnostics_tests.rs', 'tests/direct.rs',
+                     'nested/tests/child.rs']:
+        path = account / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('fn test_only() { bail!("TEST_LEAF_ONLY"); }')
+    assert source_reasons(tmp_path) == {
+        'AFTER_EXTERNAL', 'SYNTHETIC_PRODUCTION', 'AFTER_INLINE',
+        'UNCLASSIFIED', 'READ_FAILED',
+    }
+
+
+@pytest.mark.parametrize('token', ['RUN_STOPPED', 'SYNTHETIC_STOPPED'])
+def test_source_reasons_reads_only_send_check_run_stopped_mapping(tmp_path, token):
+    """Read the mapped value, not a hardcoded token or unrelated enum/string."""
+    venue = tmp_path / 'service/venue.rs'
+    venue.parent.mkdir(parents=True)
+    venue.write_text('''
+impl OtherDetail {
+    fn token() { match self { Self::RunStopped => "OTHER_ENUM_ONLY", } }
+}
+impl SendCheckDetail {
+    fn token() {
+        match self {
+            Self::RunStopped => "%s",
+            Self::Unknown => "UNRELATED_VARIANT_ONLY",
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    impl SendCheckDetail {
+        fn token() { match self { Self::RunStopped => "INLINE_MAPPING_ONLY", } }
+    }
+}
+const TEXT: &str = "UNRELATED_STRING_ONLY";
+''' % token)
+    assert source_reasons(tmp_path) == {token, 'UNCLASSIFIED', 'READ_FAILED'}
+    venue.write_text('impl OtherDetail { fn token() {\n'
+                     'Self::RunStopped => "RUN_STOPPED",\n} }')
+    assert source_reasons(tmp_path) == {'UNCLASSIFIED', 'READ_FAILED'}
+
+
+@pytest.mark.parametrize('reason', sorted(LEGACY_TEST_ONLY_REASONS))
+@pytest.mark.parametrize('with_diagnostic', [False, True], ids=['legacy3', 'diagnostic4'])
+def test_legacy_test_only_reasons_keep_frozen_wrapper_acceptance(
+        tmp_path, monkeypatch, reason, with_diagnostic):
+    """Frozen legacy reasons remain accepted through the original fake reader."""
+    _, config, output = reader(tmp_path, monkeypatch)
+    orders = hc_orders()
+    wire = diagnostic_envelope()
+    wire['reason'] = reason
+    if not with_diagnostic:
+        del wire['history_closure_diagnostic']
+    assert signer._native_envelope(json.dumps(wire).encode(), orders) == wire
+    calls = []
+    monkeypatch.setattr(signer.subprocess, 'run', fake_reader(
+        stderr=json.dumps(wire).encode(), returncode=4, calls=calls))
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, orders)
+    assert failed.value.result == {
+        'code': 'LAUNCH_FAILED', 'step': 'reconcile', 'reason': 'READ_FAILED',
+        'native_error': {**wire, 'native_exit': 4}}
+    assert failed.value.exit_code == 1
+    assert not output.exists()
+    assert len(calls) == 1
+    command = calls[0][0]
+    actual = [command[index + 1] for index, item in enumerate(command)
+              if item == '--predict-reconciled-order']
+    assert actual == orders and len(orders) == 50
+
+
+@pytest.mark.parametrize('reason', sorted(SOURCE_ONLY_REASONS))
+@pytest.mark.parametrize('with_diagnostic', [False, True], ids=['legacy3', 'diagnostic4'])
+def test_source_only_reasons_keep_frozen_wrapper_behavior(
+        tmp_path, monkeypatch, reason, with_diagnostic):
+    """Only the reason changes: a valid attached envelope cannot expand trust."""
+    _, config, output = reader(tmp_path, monkeypatch)
+    orders = hc_orders()
+    wire = diagnostic_envelope()
+    # Same valid attachment and complete declaration succeed with a frozen reason.
+    assert signer._native_envelope(json.dumps(wire).encode(), orders) == wire
+    wire['reason'] = reason
+    if not with_diagnostic:
+        del wire['history_closure_diagnostic']
+    calls = []
+    monkeypatch.setattr(signer.subprocess, 'run', fake_reader(
+        stderr=json.dumps(wire).encode(), returncode=4, calls=calls))
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, orders)
+    generic = {'code': 'LAUNCH_FAILED', 'step': 'reconcile', 'reason': 'READ_FAILED'}
+    expected = generic if with_diagnostic else {
+        **generic, 'native_error': {'code': wire['code'], 'step': wire['step'],
+                                   'reason': 'UNCLASSIFIED', 'native_exit': 4}}
+    assert failed.value.result == expected
+    assert failed.value.exit_code == 1
+    assert not output.exists()
+    assert len(calls) == 1
+    command = calls[0][0]
+    actual = [command[index + 1] for index, item in enumerate(command)
+              if item == '--predict-reconciled-order']
+    assert actual == orders and len(orders) == 50
 
 
 def test_the_native_vocabulary_carries_no_secret_shaped_token():
@@ -486,3 +682,234 @@ def test_the_allowlists_are_finite_and_have_no_wildcards():
         assert entry and entry.strip() == entry
         assert not any(char in entry for char in "*?[]^$\\")
         assert entry == entry.lower()
+
+
+# 07-008: synthetic-only strict schema and original wrapper consumers.
+def hc_wire(value=None):
+    return {"code": "RECONCILIATION_REQUIRED", "step": "account_snapshot",
+            "reason": "RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED",
+            "history_closure_diagnostic": diagnostic() if value is None else value}
+
+
+def hc_orders():
+    return ['0x' + 'a' * 64] + [f"0x{index:064x}" for index in range(1, 50)]
+
+
+def hc_call(config, output, orders):
+    return signer.reconcile_account(config, 'https://synthetic.invalid', orders, output,
+                                    environment={'YQUANT_PREDICT_FUN_TOKEN': 'synthetic'})
+
+
+def test_hc05_full_declaration_and_collision(tmp_path, monkeypatch):
+    import copy
+    orders = hc_orders()
+    assert len(orders) == 50
+    assert signer._history_fingerprint("0x" + "a" * 64) == (
+        "db1f5b9be10038e4b83a0afe69cb6ded90bd6209f7a9fc297b5d8991bc26b9a9")
+    assert signer._history_fingerprint("0x" + "A" * 64) == signer._history_fingerprint("0x" + "a" * 64)
+    for order in (orders[0], orders[37]):
+        wire = hc_wire(diagnostic(order))
+        raw = json.dumps(wire).encode()
+        assert signer._native_envelope(raw, orders) == wire
+        assert signer._native_envelope(raw, orders + [order]) == wire
+        assert signer._native_envelope(raw, [other for other in orders if other != order]) is None
+    wire = hc_wire()
+    value = copy.deepcopy(wire)
+    monkeypatch.setattr(signer, '_history_fingerprint', lambda order: value['history_closure_diagnostic']['order_fingerprint'])
+    assert signer._native_envelope(json.dumps(value).encode(), [orders[0], orders[1]]) is None
+    assert signer._native_envelope(json.dumps(value).encode(), [orders[0], orders[0]]) == value
+
+
+def hc_bad_wires():
+    import copy
+    cases = []
+    def change(key, value):
+        wire = hc_wire()
+        wire['history_closure_diagnostic'][key] = value
+        cases.append(json.dumps(wire).encode())
+    for key in diagnostic():
+        wire = hc_wire(); del wire['history_closure_diagnostic'][key]
+        cases.append(json.dumps(wire).encode())
+    for key, value in [('schema_version', 'unknown'), ('scope', 'ALL_ORDERS'),
+                       ('order_fingerprint', 'A' * 64), ('order_fingerprint', 'f' * 64),
+                       ('snapshot_state', 'UNKNOWN'), ('snapshot_state', []),
+                       ('reasons', []), ('reasons', ['UNKNOWN']),
+                       ('reasons', ['PAGES_NOT_COMPLETE', 'PAGES_NOT_COMPLETE']),
+                       ('reasons', ['PAGES_NOT_COMPLETE', 'CLOSURE_NOT_FINAL']),
+                       ('reasons', ['READ_DEGRADED']), ('reasons', [1]),
+                       ('reasons', ['SENSITIVE_BODY']), ('gate_checks', None),
+                       ('observed_checks', {}), ('extra', 'SENSITIVE_BODY')]:
+        change(key, value)
+    for triple in ['gate_checks', 'observed_checks']:
+        for key in ['pages_complete', 'accounting_complete', 'closure_final']:
+            for invalid in [0, 1, 'false', None, [], {}]:
+                wire = hc_wire(); wire['history_closure_diagnostic'][triple][key] = invalid
+                cases.append(json.dumps(wire).encode())
+        wire = hc_wire(); del wire['history_closure_diagnostic'][triple]['pages_complete']
+        cases.append(json.dumps(wire).encode())
+        wire = hc_wire(); wire['history_closure_diagnostic'][triple]['extra'] = False
+        cases.append(json.dumps(wire).encode())
+    for key, value in [('history_closure_diagnostic', None), ('step', 'rpc'),
+                       ('reason', 'CUSTOM_UPPER_TOKEN'), ('code', 'UNKNOWN'), ('extra', None)]:
+        wire = hc_wire(); wire[key] = value; cases.append(json.dumps(wire).encode())
+    valid = json.dumps(hc_wire()).encode()
+    cases += [valid.replace(b'"schema_version":', b'"schema_version":"x","schema_version":'),
+              valid.replace(b'"closure_final": false', b'"closure_final":false,"closure_final":false', 1),
+              valid.replace(b'"history_closure_diagnostic":', b'"history_closure_diagnostic":{},"history_closure_diagnostic":'),
+              b'WARN ' + valid, valid + valid, valid + b'\r\n', valid + b'\xff',
+              valid + b'\n\n', valid.replace(b'false', b'NaN', 1)]
+    return cases
+
+
+@pytest.mark.parametrize('raw', hc_bad_wires(), ids=lambda raw: hashlib.sha256(raw).hexdigest()[:10])
+def test_hc07_strict_whole_envelope(tmp_path, monkeypatch, raw):
+    _, config, output = reader(tmp_path, monkeypatch)
+    count = []
+    dispatch = fake_reader(stderr=raw, returncode=4)
+    def run(command, **kwargs):
+        count.append(command)
+        return dispatch(command, **kwargs)
+    monkeypatch.setattr(signer.subprocess, 'run', run)
+    orders = hc_orders()
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, orders)
+    assert failed.value.result == {'code': 'LAUNCH_FAILED', 'step': 'reconcile', 'reason': 'READ_FAILED'}
+    assert len(count) == 1
+    actual = [count[0][index + 1] for index, item in enumerate(count[0]) if item == '--predict-reconciled-order']
+    assert actual == orders
+    assert not output.exists()
+    assert signer._native_envelope(raw, orders) is None
+
+
+def hc_padded_wire(diagnostic_size, line_size):
+    encoded = json.dumps(diagnostic(), separators=(',', ':'))
+    encoded = encoded[:-1] + ' ' * (diagnostic_size - len(encoded)) + '}'
+    prefix = '{"code":"RECONCILIATION_REQUIRED","step":"account_snapshot","reason":"RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED","history_closure_diagnostic":'
+    raw = prefix + encoded + '}'
+    return (raw[:-1] + ' ' * (line_size - len(raw)) + '}').encode()
+
+
+@pytest.mark.parametrize('diag_size,line_size,accepted', [
+    (2048, 4096, True), (2049, 4096, False), (2048, 4097, False)])
+def test_hc07_raw_byte_bounds(tmp_path, monkeypatch, diag_size, line_size, accepted):
+    raw = hc_padded_wire(diag_size, line_size)
+    assert len(raw) == line_size
+    _, config, output = reader(tmp_path, monkeypatch)
+    monkeypatch.setattr(signer.subprocess, 'run', fake_reader(stderr=raw, returncode=4))
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, hc_orders())
+    assert ('native_error' in failed.value.result) is accepted
+    assert signer._diagnostic_span_bytes(raw.decode()) == diag_size
+
+
+@pytest.mark.parametrize('size,accepted', [(65536, True), (65537, False)])
+def test_hc07_old_envelope_keeps_old_limit(tmp_path, monkeypatch, size, accepted):
+    wire = envelope('READ_UNAVAILABLE', 'rpc', 'RPC_HTTP').rstrip('\n')
+    raw = (wire[:-1] + ' ' * (size - len(wire)) + '}').encode()
+    assert len(raw) == size
+    _, config, output = reader(tmp_path, monkeypatch)
+    monkeypatch.setattr(signer.subprocess, 'run', fake_reader(stderr=raw, returncode=3))
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, hc_orders())
+    assert ('native_error' in failed.value.result) is accepted
+
+
+def test_hc06_parser_is_pure_and_sensitive_markers_refused(monkeypatch):
+    def prohibited(*args, **kwargs):
+        pytest.fail('parser attempted a side effect')
+    monkeypatch.setattr(signer.subprocess, 'run', prohibited)
+    monkeypatch.setattr(signer, '_read_owned', prohibited)
+    monkeypatch.setattr(signer, '_api_source', prohibited)
+    wire = hc_wire()
+    for token in ['SENSITIVE_BODY', 'https://synthetic.invalid/?token=SECRET', 'JWT', 'CUSTOM_UPPER_TOKEN']:
+        wire['history_closure_diagnostic']['reasons'] = [token]
+        assert signer._native_envelope(json.dumps(wire).encode(), hc_orders()) is None
+
+
+@pytest.fixture
+def hc_native_elf():
+    import os
+    target = Path(os.environ['CARGO_TARGET_DIR']) / 'debug/deps'
+    candidates = [path for path in target.glob('polymarket_toolkits-*')
+                  if path.is_file() and path.read_bytes()[:4] == b'\x7fELF' and os.access(path, os.X_OK)]
+    assert len(candidates) == 1, 'fresh lib-test ELF from this isolated target required'
+    return candidates[0]
+
+
+def hc_dispatch(monkeypatch, binary, config, output, native_elf, selector, records):
+    import os
+    actual_run = subprocess.run
+    def run(command, **kwargs):
+        assert command[:5] == [str(binary), '--config', str(config), '--rpc-url', 'https://synthetic.invalid']
+        assert command[5:7] == ['--output', str(output)]
+        assert kwargs['cwd'] == signer.BOT
+        assert kwargs['stdout'] == subprocess.DEVNULL
+        assert kwargs['timeout'] == 300 and kwargs['check'] is False
+        assert kwargs['env']['PM_PRIVATE_KEY'] == 'fake-never-signed'
+        probe = [str(native_elf), '--ignored', '--exact',
+                 'service::predict_fun::account::history_diagnostics_tests::' + selector, '--nocapture']
+        env = {key: os.environ[key] for key in ['PATH', 'HOME', 'TMPDIR', 'CARGO_TARGET_DIR']}
+        env['HC_PROJECTION_OUTPUT'] = str(output)
+        result = actual_run(probe, cwd=signer.BOT, env=env, stdout=subprocess.DEVNULL,
+                            stderr=kwargs['stderr'], timeout=60, check=False)
+        records.append({'argv': probe, 'cwd': str(signer.BOT), 'native_exit': result.returncode,
+                        'elf_sha256': hashlib.sha256(native_elf.read_bytes()).hexdigest()})
+        return result
+    monkeypatch.setattr(signer.subprocess, 'run', run)
+
+
+@pytest.mark.parametrize('state', ['returned', 'degraded'])
+def test_hc08_native_history_failure(tmp_path, monkeypatch, hc_native_elf, state):
+    binary, config, output = reader(tmp_path, monkeypatch)
+    records = []
+    hc_dispatch(monkeypatch, binary, config, output, hc_native_elf,
+                'hc08_native_failure_probe_' + state, records)
+    orders = ['0x' + 'd' * 64] + [f'0x{index:064x}' for index in range(1, 50)]
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, orders)
+    assert failed.value.exit_code == 1
+    native = failed.value.result['native_error']
+    assert (native['native_exit'], native['code'], native['step'], native['reason']) == (
+        4, 'RECONCILIATION_REQUIRED', 'account_snapshot', 'RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED')
+    diagnostic = native['history_closure_diagnostic']
+    assert diagnostic['snapshot_state'] == state.upper()
+    assert diagnostic['order_fingerprint'] == signer._history_fingerprint(orders[0])
+    assert len(orders) == 50 and not output.exists()
+    assert len(records) == 1 and records[0]['native_exit'] == 4
+    print('HC08_REAL_NATIVE ' + json.dumps(records[0], sort_keys=True))
+
+
+@pytest.mark.parametrize('incomplete', [False, True])
+def test_hc01_projection_compatibility(tmp_path, monkeypatch, hc_native_elf, incomplete):
+    binary, config, output = reader(tmp_path, monkeypatch)
+    records = []
+    hc_dispatch(monkeypatch, binary, config, output, hc_native_elf,
+                'hc01_native_projection_probe_' + ('incomplete' if incomplete else 'complete'), records)
+    result = hc_call(config, output, hc_orders())
+    assert result['exit_code'] == (4 if incomplete else 0)
+    assert result['projection']['reconciliation']['complete'] is not incomplete
+    assert 'history_closure_diagnostic' not in output.read_text()
+    value = result['projection']
+    assert output.read_bytes() == (json.dumps(value, indent=2, ensure_ascii=False) + '\n').encode()
+    assert len(records) == 1
+    print('HC01_REAL_NATIVE ' + json.dumps(records[0], sort_keys=True))
+
+
+def test_hc09_public_identity_closure(tmp_path, monkeypatch, hc_native_elf):
+    import btc5m_control as control
+    leafs = ('src/service/predict_fun/fills/history_execution.rs',
+             'src/service/predict_fun/account/history_diagnostics.rs')
+    original_live = (control.LIVE_BINARY, control.LIVE_BINARY_SHA256)
+    original_reader = (signer.RECONCILE_BINARY, signer.RECONCILE_SHA256)
+    # Exercise the real identity consumer with a test-only binary tuple. Never mount or run production ELF.
+    monkeypatch.setattr(control, 'LIVE_BINARY', hc_native_elf)
+    monkeypatch.setattr(control, 'LIVE_BINARY_SHA256', hashlib.sha256(hc_native_elf.read_bytes()).hexdigest())
+    identity = control.public_identity({}, live=True)
+    assert identity['main_head'] == 'df49560feb696ac50065ed79683ddf080d283be0'
+    assert identity['bot_head'] == '9e14197b32433d6143b12a0e0720756ae2326d5f'
+    for leaf in leafs:
+        assert leaf in control.LIVE_PATHS
+        assert identity['files'][leaf] == hashlib.sha256((signer.BOT / leaf).read_bytes()).hexdigest()
+    assert (signer.RECONCILE_BINARY, signer.RECONCILE_SHA256) == original_reader
+    assert original_live[0] != hc_native_elf and original_reader[0] != hc_native_elf
+    print('HC09_SOURCE_IDENTITY ' + json.dumps(identity, sort_keys=True))

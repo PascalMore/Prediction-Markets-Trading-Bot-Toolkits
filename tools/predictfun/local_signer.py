@@ -26,9 +26,9 @@ from jeepney.io.blocking import DBusConnection, prep_socket
 
 BOT = Path(__file__).resolve().parents[2]
 REPORT_ROOT = BOT.parents[4] / "data/reports"
-RECONCILE_BINARY = (REPORT_ROOT / "2026-12-04-btc5m-direct-local-landing/evidence"
-                    / "artifacts/btc5m_reconcile")
-RECONCILE_SHA256 = "790241ed51667aa0479f85118e9bc1f2229a206c5d4f1f9cc1395744214fb1c1"
+RECONCILE_BINARY = (REPORT_ROOT / "2026-12-05-btc5m-history-closure-diagnostics/evidence"
+                    / "artifacts/diagnostic-v1/btc5m_reconcile")
+RECONCILE_SHA256 = "3c5d3ccc22d8d1cecbef70b40b10b2ad66ebe08d5ea89717a671f2202163d820"
 SIGNER = "0x5129330159f4E6a99eF873f86901E3cafa7f9A7D"
 TRADING_ADDRESS = "0xfc9eb66e6F22f96608058C0A711Ed048eED8c2E2"
 SERVICE = "org.freedesktop.Secret.Service"
@@ -416,7 +416,91 @@ def build_child_env(key: bytes, environment: Mapping[str, str]) -> dict[str, str
     return child
 
 
-def _native_envelope(stderr: bytes | None) -> dict | None:
+def _history_fingerprint(order_hash: str) -> str | None:
+    """Hash only an already valid declaration; no query or normalization of inputs."""
+    if type(order_hash) is not str or re.fullmatch(r"0x[0-9a-fA-F]{64}", order_hash) is None:
+        return None
+    return hashlib.sha256(("btc5m-history-order-fingerprint/1\n" +
+                           order_hash.lower() + "\n").encode("ascii")).hexdigest()
+
+
+def _history_diagnostic(value, declared_orders) -> bool:
+    """Validate the bounded immutable attachment against this invocation only."""
+    keys = {"schema_version", "scope", "order_fingerprint", "snapshot_state",
+            "gate_checks", "observed_checks", "reasons"}
+    checks = {"pages_complete", "accounting_complete", "closure_final"}
+    predicates = {"pages_complete": "PAGES_NOT_COMPLETE",
+                  "accounting_complete": "ACCOUNTING_NOT_COMPLETE",
+                  "closure_final": "CLOSURE_NOT_FINAL"}
+    allowed = set(predicates.values()) | {
+        "CUMULATIVE_MISMATCH", "PAGE_CAP_REACHED", "PAGINATION_LOOP", "MATCH_DUPLICATE",
+        "IDENTITY_CONFLICT", "FACT_INVALID_OR_MISSING", "SETTLEMENT_UNPROVEN",
+        "RPC_READ_UNAVAILABLE", "VENUE_READ_UNAVAILABLE", "READ_DEGRADED", "UNCLASSIFIED"}
+    if type(value) is not dict or set(value) != keys:
+        return False
+    if (value["schema_version"] != "btc5m-history-closure-diagnostic/1"
+            or value["scope"] != "FIRST_OBSERVED_HISTORY_ORDER_FAILURE"
+            or type(value["order_fingerprint"]) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", value["order_fingerprint"]) is None):
+        return False
+    gate, observed, reasons = value["gate_checks"], value["observed_checks"], value["reasons"]
+    for triple in (gate, observed):
+        if (type(triple) is not dict or set(triple) != checks
+                or any(item is not None and type(item) is not bool for item in triple.values())):
+            return False
+    if (type(reasons) is not list or not 1 <= len(reasons) <= 14
+            or any(type(reason) is not str or reason not in allowed for reason in reasons)
+            or reasons != sorted(set(reasons))):
+        return False
+    state = value["snapshot_state"]
+    if state == "RETURNED":
+        if (gate != observed or any(type(item) is not bool for item in gate.values())
+                or all(gate.values()) or "READ_DEGRADED" in reasons
+                or any((token in reasons) != (gate[key] is False)
+                       for key, token in predicates.items())):
+            return False
+    elif state in ("DEGRADED", "UNAVAILABLE"):
+        if (any(item is not None for item in observed.values())
+                or any(token in reasons for token in predicates.values())):
+            return False
+        if state == "DEGRADED":
+            if (any(item is not False for item in gate.values())
+                    or "READ_DEGRADED" not in reasons or len(reasons) < 2):
+                return False
+        elif any(item is not None for item in gate.values()) or "READ_DEGRADED" in reasons:
+            return False
+    else:
+        return False
+    matches = {order.lower() for order in declared_orders
+               if _history_fingerprint(order) == value["order_fingerprint"]}
+    return len(matches) == 1
+
+
+def _diagnostic_span_bytes(text: str) -> int:
+    """Measure the original top-level JSON value span, including its inner whitespace."""
+    decoder = json.JSONDecoder()
+    index = text.index("{") + 1
+    while True:
+        while text[index].isspace():
+            index += 1
+        key, index = decoder.raw_decode(text, index)
+        while text[index].isspace():
+            index += 1
+        index += 1  # colon: the entire object was already strictly parsed
+        while text[index].isspace():
+            index += 1
+        start = index
+        _, index = decoder.raw_decode(text, index)
+        if key == "history_closure_diagnostic":
+            return len(text[start:index].encode("utf-8"))
+        while text[index].isspace():
+            index += 1
+        if text[index] != ",":
+            return 0
+        index += 1
+
+
+def _native_envelope(stderr: bytes | None, declared_orders=()) -> dict | None:
     """Extract the native reader's own failure envelope from its stderr.
 
     The reader prints exactly one JSON object per failure
@@ -442,13 +526,22 @@ def _native_envelope(stderr: bytes | None) -> dict | None:
                            parse_constant=_reject_constant)
     except (ValueError, TypeError):
         return None
-    if not isinstance(value, dict) or set(value) != {"code", "step", "reason"}:
+    if not isinstance(value, dict) or set(value) not in (
+            {"code", "step", "reason"},
+            {"code", "step", "reason", "history_closure_diagnostic"}):
         return None
     code, step, reason = value["code"], value["step"], value["reason"]
     if not all(isinstance(item, str) for item in (code, step, reason)):
         return None
     if code not in NATIVE_CODES or step not in NATIVE_STEPS:
         return None
+    if "history_closure_diagnostic" in value:
+        if (step != "account_snapshot" or reason not in NATIVE_REASONS
+                or len(text.encode("utf-8")) > 4096
+                or _diagnostic_span_bytes(text) > 2048
+                or not _history_diagnostic(value["history_closure_diagnostic"], declared_orders)):
+            return None
+        return value
     return {"code": code, "step": step,
             "reason": reason if reason in NATIVE_REASONS else "UNCLASSIFIED"}
 
@@ -524,7 +617,7 @@ def reconcile_account(config: Path, rpc_url: str, orders: list[str], output: Pat
                 raise ValueError
             return {"exit_code": result.returncode, "projection": value}
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-            raise _read_failure(result, _read_stderr(stderr_file)) from None
+            raise _read_failure(result, _read_stderr(stderr_file), orders) from None
     finally:
         try:
             if stderr_file is not None:
@@ -552,7 +645,7 @@ def _read_stderr(stderr_file) -> bytes:
         return b""
 
 
-def _read_failure(result, stderr: bytes) -> Failure:
+def _read_failure(result, stderr: bytes, declared_orders=()) -> Failure:
     """Turn a failed native read into the generic failure, plus what is safe.
 
     The outer code, step and reason stay exactly what they were, so no existing
@@ -563,7 +656,7 @@ def _read_failure(result, stderr: bytes) -> Failure:
     failure = Failure("LAUNCH_FAILED", "reconcile", "READ_FAILED")
     if result is None:
         return failure
-    envelope = _native_envelope(stderr)
+    envelope = _native_envelope(stderr, declared_orders)
     if envelope is None:
         return failure
     exit_code = getattr(result, "returncode", None)

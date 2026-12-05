@@ -52,9 +52,9 @@ EFFECTIVE_START_SKEW_SECONDS = 120
 PAPER72_SECONDS = 259_200
 PAPER72_FINAL_BYTES = 1024 * 1024
 PAPER72_BINARY = BOT.parents[4] / "data/reports/2026-11-19-btc5m-live-parity-and-operations/evidence/candidate-v2/polymarket-toolkits"
-LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-04-btc5m-direct-local-landing/evidence"
+LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-04-btc5m-current-takeover/evidence"
                / "artifacts/polymarket-toolkits")
-LIVE_BINARY_SHA256 = "f18635bef5e2a2cad626562816c5e941c6213e675ac350c67a1675f69ffb0a96"
+LIVE_BINARY_SHA256 = "8257cf24ac82513af34833e7f6f1c8bf1f03e9e10378d1d5a58c6eb21328390b"
 LIVE_PATHS = (
     "src/service/predict_fun/account/runtime_claims/startup_settlement/batch_redemption.rs",
     "tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
@@ -114,6 +114,8 @@ LIVE_PATHS = (
     "src/service/predict_fun/discovery.rs",
     "src/bot/runtime/live_control/tests/startup_history.rs",
     "tools/predictfun/tests/test_btc5m_startup_history.py",
+    "src/service/predict_fun/fills/history_execution.rs",
+    "src/service/predict_fun/account/history_diagnostics.rs",
     "Cargo.toml", "Cargo.lock", "src/bin/btc5m_reconcile.rs",
 )
 CLEANUP_SECONDS = 30
