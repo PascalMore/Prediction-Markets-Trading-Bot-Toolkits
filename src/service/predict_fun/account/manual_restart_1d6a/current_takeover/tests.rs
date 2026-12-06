@@ -1,4 +1,7 @@
 use super::*;
+#[path = "capacity_tests.rs"]
+pub(crate) mod capacity_tests;
+pub(crate) use capacity_tests::capacity_fixture;
 use std::path::Path;
 use alloy_primitives::B256;
 use crate::service::predict_fun::account::SyntheticTransport;

@@ -151,6 +151,9 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
     def native_exec(command, **kwargs):
         if command[0] == str(binary) and "--config" in command:
             native_calls.append(command)
+            if failure == "capacity_timeout":
+                assert kwargs["timeout"] == 300
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
             if (failure == "read1" and len(native_calls) == 1) or (failure == "read2" and len(native_calls) == 2):
                 return subprocess.CompletedProcess(command, 3)
             config = Path(command[command.index("--config") + 1])
@@ -264,8 +267,11 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
             return
         drift = failure in ("source", "safety2", "source2", "outer_source2", "identity1", "identity2")
         expected = launch.Refused if drift else (launch.Refused, control.Refused, ValueError, control.local_signer.Failure)
-        with pytest.raises(expected, match="RESTART_APPROVAL_DRIFT" if drift else None):
+        with pytest.raises(expected, match="RESTART_APPROVAL_DRIFT" if drift else None) as refused:
             launch._main(launch.build_parser().parse_args(argv))
+        if failure == "capacity_timeout":
+            assert refused.value.result == {"code":"LAUNCH_FAILED", "step":"reconcile", "reason":"READ_FAILED"}
+            assert receipts == []
         assert len(native_calls) == (2 if failure in ("read2", "facts2", "safety2", "source2", "outer_source2", "identity2") else 1)
         assert env.calls == [] and env.children == []
         assert all(path.read_bytes() == raw for path, raw in preserved.items())
@@ -309,6 +315,26 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
     assert "1 passed; 0 failed" in "".join(transcript), "exact ignored selector must execute"
     print("R25_NATIVE_TEST_EXIT=0\n" + "".join(transcript))
     (env.config.parent / "r25-native-transcript.log").write_text("".join(transcript))
+    if route.startswith("current-capacity-"):
+        count = int(route.rsplit("-", 1)[1])
+        assert len(approved["declared_orders"]) == 50
+        for receipt, operation in zip(receipts, ["observe", "verify", "seed"]):
+            slot = receipt["capacity_slot"]
+            assert slot["operation"] == operation
+            assert hashlib.sha256(live.canonical(slot["current_takeover_facts"]) + b"\n").hexdigest() == slot["q1_sha256"] == approved["current_takeover_facts_sha256"]
+            assert slot["stats"]["rpc"] > 0 and slot["stats"]["rest"] > 0
+            assert slot["stats"]["elapsed_ms"] < 300000 and slot["stats"]["POST"] == 0
+            print(f"CAP25_SLOT_CLOSED H={count} operation={operation} stats={slot['stats']} Q1_SHA={slot['q1_sha256']}")
+        for receipt in receipts[:2]:
+            facts = receipt["restart_preparation"]["current_takeover_facts"]
+            account = facts["account_facts"]
+            assert len(account["settled_zero"]) + len(account["retired_history_claims"]) == count
+            assert hashlib.sha256(live.canonical(facts) + b"\n").hexdigest() == approved["current_takeover_facts_sha256"]
+        sizes = {"Q1":len(live.canonical(receipts[0]["restart_preparation"]["current_takeover_facts"]) + b"\n"),
+                 "S3":len(live.canonical(approved["current_takeover_evidence"]) + b"\n"),
+                 "F2":len(observation_frames[0]), "final":len((prepared / "public-config.json").read_bytes())}
+        assert all(sizes[key] <= maximum for key, maximum in {"Q1":32768,"S3":49152,"F2":65536,"final":131072}.items())
+        print(f"CAP25_THREE_COLD H={count} D=50 sizes={sizes} sha={approved['current_takeover_facts_sha256']} seed_checked_same_sha=true K0={approved['cash_atoms']} POST=0")
     # The native producer's bytes, not reconstructed events, enter the original
     # supervisor's first durable write and the unchanged strict disk reader.
     frames = [line.encode() + b"\n" for line in "".join(transcript).splitlines()
@@ -594,8 +620,8 @@ def test_r25_actual_public_identity_and_ordinary_binaries():
     assert control.local_signer.RECONCILE_BINARY == reconcile
     assert control.local_signer.RECONCILE_SHA256 == hashlib.sha256(reconcile.read_bytes()).hexdigest()
     identity = control.public_identity({}, live=True)
-    assert identity["main_head"] == "df72cdc0af2f1b852d4410353b382dc8747546bb"
-    assert identity["bot_head"] == "99bc3f18f59cb269f90ff383a4a38ab560f170bc"
+    assert identity["main_head"] == "27efd65151d76494d92c8e97d8fe1983804f39cf"
+    assert identity["bot_head"] == "77bffbd073e12c6e0e399952e1a4112f786f43b0"
     for leaf in ["tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
                  "src/service/predict_fun/account/runtime_claims/startup_settlement.rs"]:
         assert identity["files"][leaf] == hashlib.sha256((control.BOT / leaf).read_bytes()).hexdigest()

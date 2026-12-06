@@ -135,6 +135,10 @@ pub(in crate::service::predict_fun::account) fn bind(
 }
 
 impl ValidatedCurrentTakeover {
+    /// Capacity is derived only from the complete S3 declaration verified by bind.
+    pub(in crate::service::predict_fun::account) fn declared_order_count(&self) -> usize {
+        self.safety["declared_orders"].as_array().expect("validated S3 declaration").len()
+    }
     fn check_time(&self, now: DateTime<Utc>) -> Result<(), Refusal> {
         let before = utc(&self.safety["not_before"])?;
         let expires = utc(&self.safety["expires_at"])?;

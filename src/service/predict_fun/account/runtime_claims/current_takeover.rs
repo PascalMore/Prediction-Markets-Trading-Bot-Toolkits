@@ -1,5 +1,8 @@
 //! Current cold qualification at the original account-read boundary.
 use super::*;
+#[cfg(test)]
+#[path = "current_takeover/tests.rs"]
+mod tests;
 use super::super::manual_restart_1d6a::{current_takeover::ValidatedCurrentTakeover, Refusal};
 use serde_json::{json, Value};
 use std::{cell::RefCell, future::Future};
@@ -26,7 +29,7 @@ pub(super) async fn qualify(
     if !cold_required(chain.trader)? { return Ok(()); }
     let request = context_request(chain.trader).ok_or(Refusal::ApprovalRequired)?;
     request.check_identity(&chain.trader.identity(), Utc::now())?;
-    if !positions.is_empty() || !orders.is_empty() || gas.is_zero() || history.len() > 32 {
+    if !positions.is_empty() || !orders.is_empty() || gas.is_zero() || history.len() > request.declared_order_count() {
         return Err(Refusal::UnknownOccupancy.into());
     }
     let mut zeros = Vec::new();

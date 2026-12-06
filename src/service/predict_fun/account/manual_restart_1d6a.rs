@@ -25,7 +25,7 @@ use percent::RiskBasis;
 #[path = "manual_restart_1d6a/current_takeover.rs"]
 pub(in crate::service::predict_fun::account) mod current_takeover;
 #[cfg(test)]
-pub(crate) use current_takeover::tests::{current_group_fixture, n25_fault_trader, n25_on_block};
+pub(crate) use current_takeover::tests::{current_group_fixture, capacity_fixture, n25_fault_trader, n25_on_block};
 use current_takeover::Qualification;
 #[path = "manual_restart_1d6a/observation.rs"]
 mod observation;

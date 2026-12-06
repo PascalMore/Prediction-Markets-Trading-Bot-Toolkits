@@ -10,7 +10,12 @@ async fn n25_entry_native_probe() {
     let ready_permit = case.starts_with("current-ready-");
     let case = case.replacen("current-ready-", "current-", 1);
     let runtime = case != "current";
-    let (source, entry, cash_facts, hashes) = if runtime {
+    let capacity = case.strip_prefix("current-capacity-").map(|count| count.parse::<usize>().unwrap());
+    let (source, entry, cash_facts, hashes) = if let Some(count) = capacity {
+        assert!([32, 40, 41, 50].contains(&count));
+        let (source, facts, hashes) = restart::capacity_fixture(50, count, "mixed").await;
+        (source, Value::Null, facts, hashes)
+    } else if runtime {
         let (source, _, facts) = restart::current_group_fixture().await;
         (source, Value::Null, facts, (10000..10022).map(|index| format!("0x{index:064x}")).collect())
     } else {
@@ -34,7 +39,7 @@ async fn n25_entry_native_probe() {
         let fault = request["fault"].as_str().unwrap_or("");
         let trader = n25_fault_trader(&source, &hashes, fault);
         let before = cash_facts.rpc_calls.lock().unwrap().len();
-        let result: anyhow::Result<_> = async {
+        let (result, seed_receipt, slot_stats) = crate::service::predict_fun::PredictFunTrader::cap25_measure(Box::pin(async {
         let (snapshot, preparation) = if operation == "observe" {
             let settings = RestartReadSettings::from_raw(&raw)?;
             let frame = request["frame"].as_str().unwrap();
@@ -54,7 +59,7 @@ async fn n25_entry_native_probe() {
             let approval = restart::for_live(&raw, &hashes, approved["run_id"].as_str().unwrap(),
                 approved["risk_window_id"].as_str().unwrap(), approved["authorization_ref"].as_str().unwrap())?.unwrap();
             install_restart_entry_context(&trader, params.budget, approval.clone(), &hashes);
-            for delta in [-1, 1] {
+            for delta in if capacity.is_none() { vec![-1, 1] } else { vec![] } {
                 let broken = crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(&source, &hashes, delta);
                 install_restart_entry_context(&broken, params.budget, approval.clone(), &hashes);
                 if operation == "verify" {
@@ -98,21 +103,21 @@ async fn n25_entry_native_probe() {
                 trader.runtime_account_observation(&[]).await.unwrap();
                 if case == "current-obligations" {
                     n25_nonempty_obligations(&params, &approval).await;
-                } else if runtime {
+                } else if runtime && capacity.is_none() {
                     for delta in if ["current-runtime", "current-mixed"].contains(&case.as_str()) { vec![-1, 1] } else { vec![0] } {
                         n25_runtime_consumers(&params, &approval, approved, &hashes, &case, delta, ready_permit).await;
                     }
                 }
-                n25_loss_and_send(&params, &approval).await;
+                if capacity.is_none() { n25_loss_and_send(&params, &approval).await; }
                 crate::bot::runtime::live_events::stop_on_lane(&broker, "DEADLINE").unwrap();
                 let events = crate::bot::runtime::live_events::prepare_final(&mut broker.state.lock(), true).unwrap();
                 crate::bot::runtime::live_events::flush_events(events).unwrap();
                 (snapshot, Value::Null)
             }
         };
-        Ok((snapshot, preparation))
-        }.await;
-        let (snapshot, preparation) = match result {
+        Ok::<_, anyhow::Error>((snapshot, preparation))
+        })).await;
+        let (snapshot, mut preparation) = match result {
             Ok(read) => read,
             Err(error) => {
                 assert!(!fault.is_empty(), "unexpected refusal: {error:#}");
@@ -129,6 +134,15 @@ async fn n25_entry_native_probe() {
         assert!(!calls[before..].iter().any(|method| ["eth_getBlockReceipts", "eth_getCode"].contains(&method.as_str())),
             "current qualification must not invoke old payment prover");
         let mut value = projection(&snapshot, &hashes, started, chrono::Utc::now());
+        if capacity.is_some() {
+            if operation == "seed" { preparation = seed_receipt.expect("original seed must actually emit Current Q1"); }
+            let sha = &preparation["current_takeover_facts_sha256"];
+            assert!(sha.as_str().is_some());
+            assert!(slot_stats["rpc"].as_u64().unwrap() > 0 && slot_stats["rest"].as_u64().unwrap() > 0);
+            value["capacity_slot"] = json!({"operation":operation,"stats":slot_stats,
+                "current_takeover_facts":preparation["current_takeover_facts"],"q1_sha256":sha});
+            println!("CAP25_SLOT {}", value["capacity_slot"]);
+        }
         if operation != "seed" { value["restart_preparation"] = preparation; }
         value["test_receipt"] = json!({"operation":operation,"opening_claim_cash":if operation == "seed" {Some("0")} else {None}});
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output).unwrap();

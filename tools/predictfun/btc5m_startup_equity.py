@@ -463,7 +463,7 @@ def _validate_current_facts(facts: Any, safety: dict[str, Any], binding: dict[st
                 _require(payout in (500000, 1000000) and chain == 0
                          and (payout == 500000 or row["outcome_status"] == "WON")
                          and _decimal(row["claim_atoms"]) == quantity * payout // 1000000)
-    _require(count <= 32)
+    _require(count <= len(safety["declared_orders"]))
 
 
 def _verify_current_preparation(value: dict[str, Any], phase: str, *, frame: bytes | None,
