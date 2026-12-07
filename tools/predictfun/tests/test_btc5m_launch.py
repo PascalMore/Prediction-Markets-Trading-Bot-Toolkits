@@ -180,7 +180,13 @@ def test_launch_refuses_before_any_durable_action(tmp_path):
     assert calls == []
 
 
-def test_launch_orders_qualification_rotation_secret_and_one_child(tmp_path):
+def test_launch_orders_qualification_rotation_secret_and_one_child(tmp_path, monkeypatch):
+    real_datetime = dt.datetime
+    class Clock(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+    monkeypatch.setattr(dt, 'datetime', Clock)
     config, record = write(tmp_path)
     calls = []
     barrier = {'state': 'ARMED', 'run_id': 'btc5m-unattended-live-011',
@@ -679,6 +685,40 @@ def native_main(tmp_path, monkeypatch, request):
                            children=child_calls, collection=collection, old=barrier,
                            activation=activation, old_bytes=old_bytes, account=account, uri=uri,
                            real_run=real_run, cleanup=request.addfinalizer)
+
+
+def test_st25_prewrite_refusal_has_no_production_effects(native_main, monkeypatch):
+    from test_btc5m_startup_equity import test_r25_original_launcher_native_read_read_seed
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, 'current', 'prewrite')
+
+
+def test_st25_exact_controller_argv_prewrite(native_main, monkeypatch):
+    import btc5m_control as control
+    env = native_main
+    calls, samples = [], []
+    original_arguments, original_validate = launch.controller_arguments, control.validate_live_start
+    def arguments_once(*args):
+        command = original_arguments(*args)
+        calls.append((command, list(command)))
+        return command
+    def validate(args, data, **kwargs):
+        samples.append((vars(args).copy(), kwargs))
+        return original_validate(args, data, **kwargs)
+    monkeypatch.setattr(launch, 'controller_arguments', arguments_once)
+    monkeypatch.setattr(control, 'validate_live_start', validate)
+    assert launch.main(env.argv) == 0
+    assert len(calls) == 1 and calls[0][0] == calls[0][1]
+    assert len(samples) == 2 and samples[0][0] == samples[1][0]
+    assert samples[0][1]['entry_utc'] < samples[1][1]['entry_utc']
+    assert not samples[0][0]['duration_supplied']
+    dispatch = json.loads((env.root / 'launch-attempts/btc5m-unattended-live-012/launch-dispatch.json').read_bytes())
+    assert dispatch['controller_argv'] == calls[0][1] and dispatch['controller_invocations'] == 1
+    assert len(env.children) == 1
+
+
+def test_st25_controller_entry_rechecks_after_prewrite(native_main, monkeypatch):
+    from test_btc5m_startup_equity import test_r25_original_launcher_native_read_read_seed
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, 'current', 'toctou')
 
 
 def test_main_real_files_guard_and_controller_reach_one_no_send_child(native_main):

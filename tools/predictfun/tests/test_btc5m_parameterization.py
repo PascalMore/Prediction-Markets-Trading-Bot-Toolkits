@@ -11,6 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import btc5m_control as control
 import btc5m_live_events as live
+from test_btc5m_launch import native_main
 
 NOW = dt.datetime(2026, 11, 22, 12, 0, tzinfo=dt.timezone.utc)
 SETS = (
@@ -64,6 +65,55 @@ def records(data):
                    gas_policy={"payer_address": live.SIGNER_ADDRESS, "minimum_balance_atoms": "1",
                                "maximum_consumption_atoms": "2"})
     return started, data, context
+
+
+@pytest.mark.parametrize("parameterized,age,accepted", [(True, 120, True), (True, 120.001, False),
+                                                       (False, 150, True)])
+def test_st25_legacy_start_skew_boundaries(parameterized, age, accepted):
+    data = configured()
+    if not parameterized:
+        del data["controlled_run"]
+    deadline = NOW + dt.timedelta(days=1)
+    args = control.build_parser().parse_args(["--mode", control.MODE_SIGNED_FUTURE_LIVE,
+        "--config", "/synthetic/public.json", "--run-id", "legacy-run", "--operations-mode", "unattended",
+        "--risk-window-id", "legacy-window", "--authorization-ref", "legacy-auth",
+        "--deadline-at", stamp(deadline)])
+    entry = NOW + dt.timedelta(seconds=age)
+    if accepted:
+        result = control.validate_live_start(args, data, entry_utc=entry, entry_boot=1000.0, identity={})
+        assert result[2] == (NOW if parameterized else entry)
+        assert (result[1] is None) == (not parameterized)
+    else:
+        with pytest.raises(control.Refused) as refused:
+            control.validate_live_start(args, data, entry_utc=entry, entry_boot=1000.0, identity={})
+        assert refused.value.result == {"code":"CONTROLLED_MODE", "step":"args", "reason":"DEADLINE"}
+
+
+def test_st25_legacy_restart_start_skew_boundaries(native_main, monkeypatch):
+    from test_btc5m_startup_equity import test_r25_original_launcher_native_read_read_seed
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, "helper", "legacy-boundaries")
+
+
+@pytest.mark.parametrize("method", ["test_deadline_window_cap_is_mode_bound_at_original_dispatch",
+                                     "test_partial_opt_in_and_old_mode_new_flags_refuse_before_any_read"])
+def test_st25_original_dispatch_mode_cap(method):
+    """Reuse the read-only original test with its exact prebuilt native transport."""
+    import os
+    import subprocess
+    from test_btc5m_control import ControlledLiveSupervisorTests
+    selector = "bot::runtime::live_control::candidate_tests::live_cleanup_budget_cancels_pending_official_read_without_releasing_risk"
+    result = subprocess.run([os.environ["R25_NATIVE_TEST_BINARY"], "--exact", selector, "--nocapture"],
+                            capture_output=True, timeout=60)
+    assert result.returncode == 0 and b"1 passed; 0 failed" in result.stdout
+    frames = [line + b"\n" for line in result.stdout.splitlines() if line.startswith(live.EVENT_PREFIX)]
+    assert frames
+    consumer = ControlledLiveSupervisorTests(methodName=method)
+    consumer.setUp()
+    consumer.native_stream = lambda first, last: frames
+    try:
+        getattr(consumer, method)()
+    finally:
+        consumer.doCleanups()
 
 
 def accounting(base_atoms, realized=0, unrealized=0):

@@ -2033,6 +2033,49 @@ def finish_live_evidence(store: Any, facts: dict[str, Any], final: dict[str, Any
     store.finish(ended)
 
 
+def validate_live_start(
+    args: argparse.Namespace, data: dict[str, Any], *, entry_utc: datetime.datetime,
+    entry_boot: float, identity: dict[str, Any],
+) -> tuple[datetime.datetime, dict[str, Any] | None, datetime.datetime, float]:
+    """Validate frozen live-start rules without I/O or sampling either clock."""
+    import btc5m_live_events as live
+    import btc5m_startup_equity as equity
+    deadline = live.timestamp(args.deadline_at)
+    frozen = parameters(data)
+    effective_start, corrected_boot = entry_utc, entry_boot
+    if frozen is not None:
+        if args.duration_supplied or args.operations_mode != frozen["operations_mode"]:
+            raise Refused("CONTROLLED_MODE", "args", "LIVE_CONTEXT")
+        effective_start = deadline - datetime.timedelta(seconds=frozen["duration"])
+    approval = data.get("manual_restart_1d6a", {})
+    current = (equity.classify_public_run(data) == "FINAL"
+               and approval.get("schema_version") == "btc5m-manual-restart/3")
+    if not current:
+        if frozen is not None and abs((entry_utc - effective_start).total_seconds()) > EFFECTIVE_START_SKEW_SECONDS:
+            raise Refused("CONTROLLED_MODE", "args", "DEADLINE")
+        if not live.activation_window_allowed(args.operations_mode, deadline - effective_start):
+            raise Refused("CONTROLLED_MODE", "args", "DEADLINE")
+    for value in (args.risk_window_id, args.authorization_ref):
+        if RUN_ID_PATTERN.fullmatch(value) is None:
+            raise Refused("CONTROLLED_MODE", "args", "LIVE_CONTEXT")
+    for value in args.predict_reconciled_order or ():
+        try:
+            live._scalar(value, "hash")
+        except live.LiveInvalid:
+            raise Refused("CONTROLLED_MODE", "args", "BAD_ARGUMENTS") from None
+    if approval.get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3"):
+        try:
+            corrected_boot = equity.bind_controller(data, run=args.run_id, window=args.risk_window_id,
+                authorization=args.authorization_ref, mode=args.operations_mode, deadline=deadline,
+                entry_utc=entry_utc, entry_boot=entry_boot, identity=identity,
+                declared=list(args.predict_reconciled_order or ()))
+        except (ValueError, KeyError, TypeError):
+            raise Refused("RESTART_APPROVAL_DRIFT", "config", "LIVE_CONTEXT") from None
+    if current and not live.activation_window_allowed(args.operations_mode, deadline - effective_start):
+        raise Refused("CONTROLLED_MODE", "args", "DEADLINE")
+    return deadline, frozen, effective_start, corrected_boot
+
+
 def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[str, str],
              started_at: datetime.datetime, started_boot: float,
              evidence_root: Path | None, popen: Any) -> dict[str, Any]:
@@ -2047,45 +2090,10 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
              "forced_cleanup": False, "stop_reason": "PROCESS_FAILED"}
     final = None
     try:
-        deadline = live.timestamp(args.deadline_at)
-        frozen = parameters(data)
-        if frozen is not None:
-            # The configuration owns the window: a supplied duration or a
-            # different mode is a conflict, never an override.
-            if args.duration_supplied or args.operations_mode != frozen["operations_mode"]:
-                raise Refused("CONTROLLED_MODE", "args", "LIVE_CONTEXT")
-            # The launcher can only compute the deadline from the moment it read
-            # its script, so this process's clock always starts a little after
-            # the frozen window did. The declared duration therefore fixes the
-            # start, and the clock must agree with it to within the accepted
-            # skew; any larger difference is a stale deadline, still refused.
-            effective_start = deadline - datetime.timedelta(seconds=frozen["duration"])
-            if abs((started_at - effective_start).total_seconds()) > EFFECTIVE_START_SKEW_SECONDS:
-                raise Refused("CONTROLLED_MODE", "args", "DEADLINE")
-            started_at = effective_start
-        if not live.activation_window_allowed(args.operations_mode, deadline - started_at):
-            raise Refused("CONTROLLED_MODE", "args", "DEADLINE")
-        for value in (args.risk_window_id, args.authorization_ref):
-            if RUN_ID_PATTERN.fullmatch(value) is None:
-                raise Refused("CONTROLLED_MODE", "args", "LIVE_CONTEXT")
-        # Each declared hash is the child's own form, checked with the consumer's
-        # own hash rule: one bad declaration refuses the run, never half of it.
-        for value in args.predict_reconciled_order or ():
-            try:
-                live._scalar(value, "hash")
-            except live.LiveInvalid:
-                raise Refused("CONTROLLED_MODE", "args", "BAD_ARGUMENTS") from None
         local_signer._check_environment(environment)
         identity = public_identity(environment, live=True)
-        if data.get("manual_restart_1d6a", {}).get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3"):
-            import btc5m_startup_equity as equity
-            try:
-                started_boot = equity.bind_controller(data, run=args.run_id, window=args.risk_window_id,
-                    authorization=args.authorization_ref, mode=args.operations_mode, deadline=deadline,
-                    entry_utc=entry_utc, entry_boot=started_boot, identity=identity,
-                    declared=list(args.predict_reconciled_order or ()))
-            except (ValueError, KeyError, TypeError):
-                raise Refused("RESTART_APPROVAL_DRIFT", "config", "LIVE_CONTEXT") from None
+        deadline, frozen, started_at, started_boot = validate_live_start(
+            args, data, entry_utc=entry_utc, entry_boot=started_boot, identity=identity)
         if os.path.lexists(BOT / "tools/predictfun/.keyring-no-credentials"):
             raise Refused("CONTROLLED_MODE", "paths", "CREDENTIAL_PATH_PRESENT")
         activation = live.strict_json(live._read_file(guard.ACTIVATION_PATH, MAX_LINE_BYTES))

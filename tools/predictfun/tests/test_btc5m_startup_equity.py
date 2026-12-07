@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -18,7 +19,8 @@ from test_btc5m_launch import native_main  # Original fake lock/storage/secret b
 @pytest.mark.parametrize("route", ["helper", "direct", "current", "current-runtime", "current-mixed"])
 @pytest.mark.parametrize("failure", [None, "read1", "materialize", "read2", "facts2", "source",
     "safety2", "source2", "outer_source2", "identity1", "identity2"])
-def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, failure, route):
+def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, failure, route,
+                                                   scenario=None):
     """Original Python entry -> two native cold reads -> actual original Broker seed."""
     import hashlib
     import os
@@ -30,6 +32,15 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
     import btc5m_live_events as live
     import btc5m_live_guard as guard
     env = native_main
+    clock: dict[str, Any] = {"elapsed": 0.0}
+    real_datetime, real_boot = dt.datetime, control.boottime
+    if scenario in ("slow", "toctou", "prewrite"):
+        class Clock(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return clock.get("at") or real_datetime.now(tz) + dt.timedelta(seconds=clock["elapsed"])
+        monkeypatch.setattr(dt, "datetime", Clock)
+        monkeypatch.setattr(control, "boottime", lambda: real_boot() + clock["elapsed"])
     binary = Path(os.environ["R25_NATIVE_TEST_BINARY"])
     assert binary.is_file(), "required native probe missing, never skip"
     current = route.startswith("current")
@@ -74,6 +85,8 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
     env.config.write_bytes(live.canonical(data) + b"\n")
     identity = {"main_head":"a" * 40,"bot_head":"b" * 40,"binary_sha256":"b" * 64,
                 "files":{"src/main.rs":hashlib.sha256((control.BOT / "src/main.rs").read_bytes()).hexdigest()}}
+    identity_root = env.config.parent / "identity-root"
+    identity_bot = identity_root / control.BOT.relative_to(control.BOT.parents[4])
     if failure in ("identity1", "identity2"):
         # Real public_identity on an isolated finite source/Git copy, never mutate
         # the candidate under test or replace the computed identity with a stub.
@@ -81,8 +94,6 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
         monkeypatch.setattr(control, "LIVE_BINARY", binary)
         monkeypatch.setattr(control, "LIVE_BINARY_SHA256", hashlib.sha256(binary.read_bytes()).hexdigest())
         real_identity = ORIGINAL_PUBLIC_IDENTITY({}, live=True)
-        identity_root = env.config.parent / "identity-root"
-        identity_bot = identity_root / control.BOT.relative_to(control.BOT.parents[4])
         for name in real_identity["files"]:
             target = identity_bot / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -163,7 +174,40 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
                 assert "max_loss_usd" not in json.loads(config.read_bytes())["strategies"]["limits"]
                 assert frame is not None
                 observation_frames.append(frame)
+            before_read = dt.datetime.now(dt.timezone.utc)
             probe("observe" if frame is not None else "verify", config, output, frame.decode() if frame is not None else None)
+            if scenario == "budgets" and len(native_calls) == 2:
+                value = json.loads(output.read_bytes())
+                result = {"exit_code":0, "projection":value}
+                assert launch._restart_fresh(result, output, config, safety["declared_orders"]) == value
+                projected = {**value, "finished_at":value["observation"]["finished_at"]}
+                projected_path = output.with_name("st25-preflight-positive.json")
+                projected_path.write_bytes(live.canonical(projected) + b"\n")
+                launch.preflight(config, projected_path, now=dt.datetime.now(dt.timezone.utc), declared_orders=safety["declared_orders"])
+                edge_now = dt.datetime.now(dt.timezone.utc)
+                for fault in ("slot300", "future", "fresh900"):
+                    broken = copy.deepcopy(value)
+                    if fault == "slot300":
+                        broken["observation"]["started_at"] = (edge_now - dt.timedelta(seconds=300.001)).isoformat()
+                        broken["observation"]["finished_at"] = edge_now.isoformat()
+                    elif fault == "future":
+                        broken["observation"]["started_at"] = (edge_now + dt.timedelta(seconds=1)).isoformat()
+                        broken["observation"]["finished_at"] = (edge_now + dt.timedelta(seconds=2)).isoformat()
+                    else:
+                        broken["finished_at"] = (edge_now - dt.timedelta(seconds=900.001)).isoformat()
+                    negative = output.with_name("st25-" + fault + ".json")
+                    negative.write_bytes(live.canonical(broken) + b"\n")
+                    with pytest.raises(launch.Refused, match="STALE_RECONCILIATION"):
+                        if fault == "fresh900":
+                            launch.preflight(config, negative, now=edge_now, declared_orders=safety["declared_orders"])
+                        else:
+                            launch._restart_fresh({"exit_code":0, "projection":broken}, negative, config, safety["declared_orders"])
+                print("ST25_ORIGINAL_BUDGETS positive=accepted slot300.001/future/fresh900.001=STALE_RECONCILIATION native_frames_unchanged=true")
+            if scenario == "slow" and len(native_calls) == 2:
+                clock["elapsed"] += 150
+                elapsed = (dt.datetime.now(dt.timezone.utc) - before_read).total_seconds()
+                assert 150 <= elapsed < 300
+                print(f"ST25_SECOND_CALL synthetic_advance=150 call_elapsed={elapsed} native_bytes_unchanged=true")
             if failure == "facts2" and len(native_calls) == 2:
                 corrupt = json.loads(output.read_bytes())
                 corrupt["restart_preparation"]["current_takeover_facts_sha256" if current else "settlement_facts_sha256"] = "0" * 64
@@ -171,7 +215,25 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
             if failure == "source" and len(native_calls) == 1:
                 (source / ("outer.json" if current else "payment.json")).write_bytes(b"changed source\n")
             if failure == f"identity{len(native_calls)}":
-                (identity_bot / "src/main.rs").write_bytes(b"// isolated real source drift\n")
+                leaf = {"tamper-control":"tools/predictfun/btc5m_control.py",
+                        "tamper-launch":"tools/predictfun/btc5m_launch.py",
+                        "tamper-live-path":"tools/predictfun/btc5m_control.py",
+                        "tamper-live-sha":"tools/predictfun/btc5m_control.py",
+                        "tamper-reader-path":"tools/predictfun/local_signer.py",
+                        "tamper-reader-sha":"tools/predictfun/local_signer.py"}.get(scenario or "", "src/main.rs")
+                changed = identity_bot / leaf
+                raw = changed.read_text()
+                selector = {"tamper-live-path":"LIVE_BINARY =", "tamper-live-sha":"LIVE_BINARY_SHA256 =",
+                            "tamper-reader-path":"RECONCILE_BINARY =", "tamper-reader-sha":"RECONCILE_SHA256 ="}.get(scenario or "")
+                if selector:
+                    assert sum(line.startswith(selector) for line in raw.splitlines()) == 1
+                    replacement = ('"' + '0' * 64 + '"' if (scenario or "").endswith('sha')
+                                   else 'Path("/synthetic/not-the-approved-ordinary-ELF")')
+                    raw = "\n".join(line.split("=", 1)[0] + "= " + replacement
+                                    if line.startswith(selector) else line for line in raw.splitlines()) + "\n"
+                else:
+                    raw += "\n# isolated candidate byte drift\n"
+                changed.write_text(raw)
             if len(native_calls) == 2:
                 preserved.update({path:path.read_bytes() for path in [config, config.parent / "attempt-reserved.json"]})
                 if failure in ("source2", "outer_source2"):
@@ -186,12 +248,59 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
         return real_run(command, **kwargs)
     monkeypatch.setattr(subprocess, "run", native_exec)
 
+    validate_calls, validate_samples, supervised = [], [], []
+    real_validate = control.validate_live_start
+    if scenario in ("slow", "toctou", "legacy-boundaries"):
+        def validate(args, data, **kwargs):
+            validate_samples.append(kwargs["entry_utc"])
+            if scenario == "legacy-boundaries":
+                assert data[equity.APPROVAL]["schema_version"] == "btc5m-manual-restart/2"
+                start = equity._time(data[equity.APPROVAL]["started_at"])
+                edge = {**kwargs, "entry_utc":start + dt.timedelta(seconds=120), "entry_boot":1000.0}
+                assert real_validate(args, data, **edge)[3] == 880.0
+                edge["entry_utc"] += dt.timedelta(milliseconds=1)
+                with pytest.raises(control.Refused) as refused:
+                    real_validate(args, data, **edge)
+                assert refused.value.result == {"code":"CONTROLLED_MODE", "step":"args", "reason":"DEADLINE"}
+            result = real_validate(args, data, **kwargs)
+            validate_calls.append((copy.deepcopy(vars(args)), kwargs, result))
+            return result
+        monkeypatch.setattr(control, "validate_live_start", validate)
+    if scenario == "prewrite":
+        real_activation = guard.validate_activation
+        def validate_activation(*args, **kwargs):
+            result = real_activation(*args, **kwargs)
+            final_path = env.root / "launch-attempts/btc5m-unattended-live-012/public-config.json"
+            final_data = json.loads(final_path.read_bytes())
+            clock["at"] = equity._time(final_data[equity.APPROVAL]["expires_at"])
+            return result
+        monkeypatch.setattr(guard, "validate_activation", validate_activation)
+    if scenario == "toctou":
+        real_delete = env.collection.delete_one
+        def delete(query):
+            result = real_delete(query)
+            clock["at"] = equity._time(safety["expires_at"])
+            return result
+        monkeypatch.setattr(env.collection, "delete_one", delete)
     def child(command, **kwargs):
         env.calls.append("child")
         env.children.append((command, kwargs))
         config = Path(command[command.index("--config") + 1])
         probe("seed", config, env.config.parent / "native-r25-seed.json")
+        if scenario == "slow":
+            wire = env.config.parent / "st25-child-native-events.txt"
+            child_run = json.loads(config.read_bytes())[equity.APPROVAL]["run_id"]
+            wire.write_text("".join(line for line in transcript if line.startswith("BTC5M_EVENT ")
+                and json.loads(line.removeprefix("BTC5M_EVENT "))["run_id"] == child_run))
+            return subprocess.Popen([sys.executable, "-B", "-c",
+                "import pathlib,sys;sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())", str(wire)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return SimpleNamespace(poll=lambda:0)
+    if scenario == "slow":
+        def supervise(child, store, started_at, started_boot, **kwargs):
+            supervised.append((started_at, started_boot, kwargs))
+            return ORIGINAL_SUPERVISE(child, store, started_at, started_boot, **kwargs)
+        monkeypatch.setattr(control, "supervise", supervise)
     monkeypatch.setattr(control, "run", lambda argv, **kwargs: env.real_run(argv, popen=child, **kwargs))
     if failure == "materialize":
         def refuse_materialization(*args, **kwargs):
@@ -280,6 +389,33 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
         process.kill()
         process.wait(timeout=10)
         return
+    if scenario == "prewrite":
+        with pytest.raises(control.Refused) as refused:
+            launch._main(launch.build_parser().parse_args(argv))
+        assert refused.value.result == {"code":"RESTART_APPROVAL_DRIFT", "step":"config", "reason":"LIVE_CONTEXT"}
+        assert not env.calls and not env.children
+        assert env.activation.read_bytes() == old_bytes and env.collection.record == env.old
+        attempt = env.root / "launch-attempts/btc5m-unattended-live-012"
+        assert not (attempt / "launch-dispatch.json").exists()
+        assert [item["test_receipt"]["operation"] for item in receipts] == ["observe", "verify"]
+        print("ST25_PREWRITE now=E dispatch=0 activation=0 guard=0 child=0")
+        process.kill()
+        process.wait(timeout=10)
+        return
+    if scenario == "toctou":
+        with pytest.raises(control.Refused) as refused:
+            launch._main(launch.build_parser().parse_args(argv))
+        assert refused.value.result == {"code":"RESTART_APPROVAL_DRIFT", "step":"config", "reason":"LIVE_CONTEXT"}
+        assert len(validate_calls) == 1 and env.calls == ["delete"] and not env.children
+        assert len(validate_samples) == 2 and validate_samples[0] < validate_samples[1] == equity._time(safety["expires_at"])
+        assert env.activation.read_bytes() != old_bytes and env.collection.record is None
+        dispatch = env.root / "launch-attempts/btc5m-unattended-live-012/launch-dispatch.json"
+        assert json.loads(dispatch.read_bytes())["controller_invocations"] == 1
+        assert [item["test_receipt"]["operation"] for item in receipts] == ["observe", "verify"]
+        print("ST25_TOCTOU L=accepted C=RESTART_APPROVAL_DRIFT dispatch=1 child=0 activation=1 guard=1 new_RESERVE=0 signature=0 POST=0")
+        process.kill()
+        process.wait(timeout=10)
+        return
     result = launch._main(launch.build_parser().parse_args(argv))
     assert result["facts"]["launcher_exit"] == 0
     assert env.calls == ["delete", "arm", "child"] and len(env.children) == 1
@@ -291,6 +427,20 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
     assert params["loss"] == equity.derive_loss_atoms(int(final[equity.APPROVAL]["cash_atoms"]), 2000)
     approved = final[equity.APPROVAL]
     frozen_start = equity._time(approved["started_at"], millis=True)
+    if scenario == "slow":
+        assert len(validate_calls) == 2 and len(supervised) == 1
+        for parsed, sample, accepted in validate_calls:
+            assert not parsed["duration_supplied"]
+            assert accepted[2] == frozen_start
+            age = (sample["entry_utc"] - frozen_start).total_seconds()
+            assert 150 <= age < 300
+            assert accepted[3] == sample["entry_boot"] - age
+        returned = validate_calls[1][2]
+        assert supervised[0][:2] == (returned[2], returned[3])
+        assert supervised[0][2]["run_seconds"] == 21600
+        assert preserved[prepared / "public-config.json"] == (prepared / "public-config.json").read_bytes()
+        assert (returned[0] - validate_calls[1][1]["entry_utc"]).total_seconds() < 21450
+        print("ST25_BOOT original_supervise=true calls=L,C frozen_duration=21600 remaining<21450 final_bytes_unchanged=true")
     binding_args = dict(run=approved["run_id"], window=approved["risk_window_id"],
         authorization=approved["authorization_ref"], mode=approved["operations_mode"],
         deadline=equity._time(approved["deadline_at"], millis=True), entry_utc=frozen_start + dt.timedelta(seconds=4),
@@ -382,6 +532,33 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
             equity.validate_final(broken)
 
 
+
+
+def test_st25_slow_second_read_original_entry(native_main, monkeypatch):
+    """The second real cold consumer spends 150 synthetic seconds, then seeds."""
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, "current", "slow")
+
+
+@pytest.mark.parametrize("failure", [None, "cold:verify:cash_plus", "cold:verify:cash_minus", "cold:verify:gas_q1",
+    "cold:verify:declaration", "source2", "identity2"])
+def test_st25_original_preparation_refusals(native_main, monkeypatch, failure):
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, failure, "current",
+                                                   "budgets" if failure is None else None)
+
+
+@pytest.mark.parametrize("fault", ["cash_plus", "identity"])
+def test_st25_native_seed_failure_has_no_new_send(native_main, monkeypatch, fault):
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, "cold:seed:" + fault, "current")
+
+
+def test_st25_corrected_boot_reaches_original_supervisor(native_main, monkeypatch):
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, "current-runtime", "slow")
+
+
+@pytest.mark.parametrize("scenario", ["tamper-control", "tamper-launch", "tamper-live-path", "tamper-live-sha",
+                                     "tamper-reader-path", "tamper-reader-sha"])
+def test_st25_candidate_tamper_refused(native_main, monkeypatch, scenario):
+    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, "identity2", "current", scenario)
 
 
 def n25_mutate_native_input(config, frame, fault):
@@ -504,8 +681,8 @@ def n25_safety(now):
             "scope":"CURRENT_FUNDS_KNOWN_ENTRANCES_TERMINAL_OBLIGATIONS"}}
 
 
-def test_n25_current_takeover_schema():
-    now = dt.datetime.now(dt.timezone.utc)
+def n25_final(now):
+    """Materialize the existing finite Current fixture with the real producer."""
     safety = n25_safety(now)
     equity.validate_safety(safety, now)
     binding = {"run_id":"new-run", "risk_window_id":"new-window", "authorization_ref":"new-auth",
@@ -523,6 +700,13 @@ def test_n25_current_takeover_schema():
     final = equity.materialize_final(intent(), safety, binding, int(facts["account_facts"]["collateral_atoms"]), preparation, "e" * 64, now)
     assert final[equity.APPROVAL]["schema_version"] == "btc5m-manual-restart/3"
     equity.validate_final(final, now)
+    return final
+
+
+def test_n25_current_takeover_schema():
+    now = dt.datetime.now(dt.timezone.utc)
+    final = n25_final(now)
+    safety = final[equity.APPROVAL]["current_takeover_evidence"]
     for key, value in [("startup_settlement_evidence", {}), ("unknown", True)]:
         broken = copy.deepcopy(safety)
         broken[key] = value
@@ -538,6 +722,129 @@ def test_n25_current_takeover_schema():
         del broken[key]
         with pytest.raises(ValueError):
             equity.validate_safety(broken, now)
+
+
+def st25_args(data):
+    """Use the original controller parser, including its duration action."""
+    approval = data[equity.APPROVAL]
+    argv = ["--mode", control.MODE_SIGNED_FUTURE_LIVE, "--config", "/synthetic/public.json",
+            "--run-id", approval["run_id"], "--risk-window-id", approval["risk_window_id"],
+            "--authorization-ref", approval["authorization_ref"], "--operations-mode",
+            approval["operations_mode"], "--deadline-at", approval["deadline_at"]]
+    for order in approval["declared_orders"]:
+        argv += ["--predict-reconciled-order", order]
+    return argv
+
+
+@pytest.mark.parametrize("edge", ["T", "N", "before-E", "E", "before-D", "D", "future-T", "future-confirmed"])
+def test_st25_current_time_edges(edge):
+    start = dt.datetime(2026, 12, 7, tzinfo=dt.timezone.utc)
+    data = n25_final(start)
+    approval = data[equity.APPROVAL]
+    now = start
+    if edge == "N":
+        approval["not_before"] = start.isoformat()
+        approval["current_takeover_evidence"]["not_before"] = start.isoformat()
+    if edge in ("before-E", "E"):
+        now = start + dt.timedelta(seconds=300, milliseconds=-1 if edge == "before-E" else 0)
+    if edge in ("before-D", "D"):
+        for outer in (approval, approval["current_takeover_evidence"]):
+            outer["expires_at"] = (start + dt.timedelta(days=2)).isoformat()
+        now = start + dt.timedelta(seconds=21600, milliseconds=-1 if edge == "before-D" else 0)
+    if edge == "future-T":
+        now = start - dt.timedelta(milliseconds=1)
+        approval["current_takeover_evidence"]["operator_confirmation"]["confirmed_at"] = now.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    if edge == "future-confirmed":
+        approval["current_takeover_evidence"]["operator_confirmation"]["confirmed_at"] = (now + dt.timedelta(milliseconds=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    args = control.build_parser().parse_args(st25_args(data))
+    kwargs: dict[str, Any] = dict(entry_utc=now, entry_boot=100000.0, identity={"binary_sha256":"d" * 64})
+    before = copy.deepcopy((args, data, kwargs))
+    if edge in ("E", "D", "future-T", "future-confirmed"):
+        with pytest.raises(control.Refused) as refused:
+            control.validate_live_start(args, data, **kwargs)
+        expected = ({"code":"PUBLIC_CONFIG", "step":"config", "reason":"CONTROLLED_RUN"}
+                    if edge == "future-confirmed" else
+                    {"code":"RESTART_APPROVAL_DRIFT", "step":"config", "reason":"LIVE_CONTEXT"})
+        assert refused.value.result == expected
+    else:
+        deadline, frozen, effective, boot = control.validate_live_start(args, data, **kwargs)
+        assert deadline == start + dt.timedelta(hours=6) and effective == start
+        assert frozen is not None and frozen["duration"] == 21600 and boot == 100000 - (now - start).total_seconds()
+    assert vars(args) == vars(before[0]) and data == before[1] and kwargs == before[2]
+
+
+@pytest.mark.parametrize("fault,code,reason", [
+    ("duration", "CONTROLLED_MODE", "LIVE_CONTEXT"), ("mode", "CONTROLLED_MODE", "LIVE_CONTEXT"),
+    ("run", "RESTART_APPROVAL_DRIFT", "LIVE_CONTEXT"), ("window", "RESTART_APPROVAL_DRIFT", "LIVE_CONTEXT"),
+    ("authorization", "RESTART_APPROVAL_DRIFT", "LIVE_CONTEXT"), ("deadline", "RESTART_APPROVAL_DRIFT", "LIVE_CONTEXT"),
+    ("order", "RESTART_APPROVAL_DRIFT", "LIVE_CONTEXT"), ("order-reversed", "RESTART_APPROVAL_DRIFT", "LIVE_CONTEXT"),
+    ("identity", "RESTART_APPROVAL_DRIFT", "LIVE_CONTEXT"),
+    ("syntax", "CONTROLLED_MODE", "BAD_ARGUMENTS"), ("config", "PUBLIC_CONFIG", "CONTROLLED_RUN"),
+    ("loss", "PUBLIC_CONFIG", "CONTROLLED_RUN"), ("d", "PUBLIC_CONFIG", "CONTROLLED_RUN")])
+def test_st25_binding_and_error_precedence(fault, code, reason):
+    start = dt.datetime(2026, 12, 7, tzinfo=dt.timezone.utc)
+    data = n25_final(start)
+    argv = st25_args(data)
+    identity = {"binary_sha256":"d" * 64}
+    if fault == "order-reversed":
+        for outer in (data[equity.APPROVAL], data[equity.APPROVAL]["current_takeover_evidence"]):
+            outer["declared_orders"] = ["0x" + "3" * 64, "0x" + "4" * 64]
+        equity.validate_final(data)
+        argv = st25_args(data)
+        positions = [index + 1 for index, value in enumerate(argv) if value == "--predict-reconciled-order"]
+        argv[positions[0]], argv[positions[1]] = argv[positions[1]], argv[positions[0]]
+    elif fault == "duration":
+        argv += ["--duration-hours", "6"]
+    elif fault in ("mode", "run", "window", "authorization", "deadline", "order", "syntax"):
+        option, value = {"mode":("--operations-mode", "unattended"), "run":("--run-id", "different"),
+            "window":("--risk-window-id", "different"), "authorization":("--authorization-ref", "different"),
+            "deadline":("--deadline-at", (start + dt.timedelta(hours=6, milliseconds=1)).isoformat(timespec="milliseconds").replace("+00:00", "Z")),
+            "order":("--predict-reconciled-order", "0x" + "4" * 64), "syntax":("--predict-reconciled-order", "bad")}[fault]
+        argv[argv.index(option) + 1] = value
+    elif fault == "identity":
+        identity["binary_sha256"] = "e" * 64
+    elif fault == "config":
+        data[equity.APPROVAL]["public_config_sha256"] = "f" * 64
+    elif fault == "loss":
+        data["strategies"]["limits"]["max_loss_usd"] = 1
+    elif fault == "d":
+        data["controlled_run"]["duration_seconds"] -= 1
+    args = control.build_parser().parse_args(argv)
+    assert args.duration_supplied == (fault == "duration")
+    with pytest.raises(control.Refused) as refused:
+        control.validate_live_start(args, data, entry_utc=start + dt.timedelta(seconds=150),
+                                    entry_boot=1000.0, identity=identity)
+    assert refused.value.result == {"code":code, "step":"config" if code in ("PUBLIC_CONFIG", "RESTART_APPROVAL_DRIFT") else "args", "reason":reason}
+
+
+@pytest.mark.parametrize("fault", ["intent", "half", "unknown", "mixed"])
+def test_st25_strict_phase_never_downgrades(fault):
+    start = dt.datetime(2026, 12, 7, tzinfo=dt.timezone.utc)
+    data = n25_final(start)
+    args = control.build_parser().parse_args(st25_args(data))
+    if fault == "intent":
+        data = intent()
+    elif fault == "half":
+        del data[equity.APPROVAL]["cash_atoms"]
+    elif fault == "unknown":
+        data[equity.APPROVAL]["schema_version"] = "btc5m-manual-restart/unknown"
+    else:
+        data[equity.APPROVAL]["startup_settlement_evidence"] = {}
+    with pytest.raises(control.Refused) as refused:
+        control.validate_live_start(args, data, entry_utc=start + dt.timedelta(seconds=150),
+                                    entry_boot=1000.0, identity={"binary_sha256":"d" * 64})
+    assert refused.value.result["code"] == ("RESTART_APPROVAL_REQUIRED" if fault == "intent" else "PUBLIC_CONFIG")
+
+
+@pytest.mark.parametrize("boot", [float("nan"), float("inf"), -float("inf"), 149.999])
+def test_st25_corrected_boot_rejects_invalid_sample(boot):
+    start = dt.datetime(2026, 12, 7, tzinfo=dt.timezone.utc)
+    data = n25_final(start)
+    args = control.build_parser().parse_args(st25_args(data))
+    with pytest.raises(control.Refused) as refused:
+        control.validate_live_start(args, data, entry_utc=start + dt.timedelta(seconds=150),
+                                    entry_boot=boot, identity={"binary_sha256":"d" * 64})
+    assert refused.value.result["code"] == "RESTART_APPROVAL_DRIFT"
 
 
 def test_r25_raw_shapes_and_integer_tokens():
@@ -620,11 +927,22 @@ def test_r25_actual_public_identity_and_ordinary_binaries():
     assert control.local_signer.RECONCILE_BINARY == reconcile
     assert control.local_signer.RECONCILE_SHA256 == hashlib.sha256(reconcile.read_bytes()).hexdigest()
     identity = control.public_identity({}, live=True)
-    assert identity["main_head"] == "27efd65151d76494d92c8e97d8fe1983804f39cf"
-    assert identity["bot_head"] == "77bffbd073e12c6e0e399952e1a4112f786f43b0"
-    for leaf in ["tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
+    assert identity["main_head"] == "8be1930f1c7c05845998b4e27668ce86bb66c5f2"
+    assert identity["bot_head"] == "199098e20d77a86e90aee4bda527725636ab5d70"
+    for leaf in ["tools/predictfun/btc5m_control.py", "tools/predictfun/btc5m_launch.py",
+                 "tools/predictfun/tests/test_btc5m_launch.py",
+                 "tools/predictfun/tests/test_btc5m_parameterization.py",
+                 "tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
                  "src/service/predict_fun/account/runtime_claims/startup_settlement.rs"]:
         assert identity["files"][leaf] == hashlib.sha256((control.BOT / leaf).read_bytes()).hexdigest()
+    candidate_paths = ["tools/predictfun/btc5m_control.py", "tools/predictfun/btc5m_launch.py",
+                       "tools/predictfun/tests/test_btc5m_startup_equity.py",
+                       "tools/predictfun/tests/test_btc5m_launch.py", "tools/predictfun/tests/test_btc5m_parameterization.py"]
+    candidate = {leaf:hashlib.sha256((control.BOT / leaf).read_bytes()).hexdigest() for leaf in candidate_paths}
+    assert candidate_paths[2] not in identity["files"]
+    print("ST25_PUBLIC_CANDIDATE=" + json.dumps({"identity":identity, "five_paths":candidate,
+        "selectors":{"LIVE_BINARY":str(control.LIVE_BINARY), "LIVE_BINARY_SHA256":control.LIVE_BINARY_SHA256,
+            "RECONCILE_BINARY":str(control.local_signer.RECONCILE_BINARY), "RECONCILE_SHA256":control.local_signer.RECONCILE_SHA256}}, sort_keys=True))
     for executable in [binary, reconcile]:
         result = subprocess.run([str(executable), "--help"], capture_output=True, timeout=15,
                                 env={"PATH":"/usr/bin:/bin", "HOME":os.environ["HOME"]})

@@ -459,9 +459,14 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
             "committed_budget_atoms": params["budget"], "declared_orders": list(args.declared_order or ()),
             "reconciliation_sha256": checked["reconciliation_sha256"],
             "maximum_controller_invocations": 1, "automatic_retry": False})
+    import btc5m_control as control
+    command = controller_arguments(args, Path(args.config), windows, account)
+    controller_args = control.build_parser().parse_args(command)
+    control.validate_live_start(controller_args, data,
+                                entry_utc=dt.datetime.now(dt.timezone.utc),
+                                entry_boot=control.boottime(), identity=identity)
     write_activation(activation)
     rotate_barrier(existing)
-    command = controller_arguments(args, Path(args.config), windows, account)
     write_evidence("launch-dispatch.json", {
         "dispatched_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "launcher_pid": os.getpid(), "controller_argv": command,
