@@ -65,10 +65,37 @@ def frozen(native_main, tmp_path, monkeypatch):
     assert sha(source / INTAKE) == EXTRA[INTAKE]
     hashes = {Path(name): digest for name, digest in load(source / INTAKE)['source_sha256'].items()}
     hashes.update(EXTRA)
+    source_hashes = {path:sha(source / path) for path in hashes}
+    # Exercise the real identity consumer on this candidate's ordinary ELF,
+    # separately from the archived source bytes used by legacy recovery.
+    identity_consumer = control.public_identity
+    candidate_binary = Path(os.environ['R25_LIVE_BINARY'])
+    monkeypatch.setattr(control, 'LIVE_BINARY', candidate_binary)
+    monkeypatch.setattr(control, 'LIVE_BINARY_SHA256', sha(candidate_binary))
+    def current_identity(*args, **kwargs):
+        with monkeypatch.context() as context:
+            context.setattr(control, 'BOT', source / BOT)
+            return identity_consumer(*args, **kwargs)
+    monkeypatch.setattr(control, 'public_identity', current_identity)
+    # Preserve the historical fixed hashes: these three inputs belong to the
+    # archived release, not today's dirty candidate. Read their recorded Git
+    # objects, and detach the temporary source link before writing the fixture.
+    import subprocess
+    (tmp_path / BOT / 'src').unlink()
+    historical = {
+        BOT / 'src/main.rs': (source / BOT, '5616a56e8d7540783ebdc40d6245230f1a7729bb', 'src/main.rs'),
+        BOT / 'src/config/controlled_live.rs': (source / BOT, '5616a56e8d7540783ebdc40d6245230f1a7729bb', 'src/config/controlled_live.rs'),
+        Path('scripts/start-btc5m-live.sh'): (source, '08beb4d11092192f87a89352f32f0233c9cb9558', 'scripts/start-btc5m-live.sh'),
+    }
     for path, digest in hashes.items():
         target = tmp_path / path
         target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2((control.BOT.parents[4] if path.is_relative_to(BOT) else source) / path, target)
+        if path in historical:
+            repo, commit, leaf = historical[path]
+            target.write_bytes(subprocess.run(['/usr/bin/git', '-C', str(repo), 'show', f'{commit}:{leaf}'],
+                check=True, capture_output=True, env={'PATH':'/usr/bin:/bin'}, timeout=10).stdout)
+        else:
+            shutil.copy2(source / path, target)
         assert sha(target) == digest
     context = load(tmp_path / R / 'live-context.json')
     prior = load(tmp_path / A / 'superseded-activation.json')
@@ -156,7 +183,7 @@ def frozen(native_main, tmp_path, monkeypatch):
 
     monkeypatch.setattr(control, 'run', original_controller)
     yield env
-    assert all(sha(source / path) == digest for path, digest in hashes.items())
+    assert all(sha(source / path) == digest for path, digest in source_hashes.items())
 
 
 def test_frozen_window_reaches_original_main_once(frozen, capsys):
@@ -609,3 +636,137 @@ def test_presend_branch_does_not_claim_other_windows(frozen, capsys):
     env.collection.record['run_id'] = other
     refuse(env, capsys, 'HISTORY_IDENTITY', guard_state=other)
     assert not env.attempt.exists()
+
+
+def test_rr26_pure_live_paths_final_day_and_shape():
+    import btc5m_pre_send_exit_recovery as recovery
+    project = Path('/home/pascal/workspace/yquant-investment')
+    before = dt.datetime.fromisoformat('2026-12-08T15:59:59.999+00:00')
+    after = before + dt.timedelta(milliseconds=1)
+    root = project / 'data/reports/2026-12-08-btc5m-controlled-paper/evidence'
+    assert recovery.live_paths(project, before, 'round-b', root) == (
+        root.parent, root, root / 'round-b/live-context.json')
+    for wrong in [root.parent, root / 'evidence', project / 'scratch/evidence',
+                  project / 'skills/data/reports/2026-12-08-btc5m-controlled-paper/evidence']:
+        with pytest.raises(recovery.Rejected, match='LIVE_CONTEXT_PATH'):
+            recovery.live_paths(project, None, 'round-b', wrong)
+    with pytest.raises(recovery.Rejected, match='LIVE_CONTEXT_PATH'):
+        recovery.live_paths(project, after, 'round-b', root)
+    next_root = project / 'data/reports/2026-12-09-btc5m-controlled-paper/evidence'
+    assert recovery.live_paths(project, after, 'round-b', None)[1] == next_root
+
+
+def test_rr26_capture_counts_original_chunks_and_eof():
+    import btc5m_pre_send_exit_recovery as recovery
+    capture = recovery.ChildExitCapture()
+    capture.feed('stdout', b'')
+    capture.feed('stderr', b'Error: CONTROLLED_MODE: ')
+    capture.feed('stderr', b'CONTROL_CHANNEL\n')
+    assert capture.snapshot()['stderr']['eof'] is False
+    capture.feed('stderr', b'')
+    assert capture.snapshot() == {
+        'stdout': {'bytes': 0, 'sha256': hashlib.sha256(b'').hexdigest(), 'eof': True, 'overflow': False},
+        'stderr': {'bytes': 40, 'sha256': 'd35cce7ddc631ae3164b823d1b59046b56ebed41650c51f9ecef06922a2619ad',
+                   'eof': True, 'overflow': False}}
+    capture.feed('stderr', b'x' * 65536)
+    assert capture.snapshot()['stderr']['overflow'] is True
+
+
+def test_rr26_ordinary_release_manifest_candidate(tmp_path):
+    """Measure existing ordinary build inputs into scratch; publish nothing."""
+    import os
+    project = Path(os.environ['BTC5M_TEST_PROJECT_ROOT'])
+    bot = project / BOT
+    result = {}
+    for variable, name in [('R25_LIVE_BINARY', 'polymarket-toolkits'), ('R25_RECONCILE_BINARY', 'btc5m_reconcile')]:
+        binary = Path(os.environ[variable])
+        readonly = Path(os.environ['TMPDIR']).parent / 'rr26-readonly-release' / name
+        readonly.parent.mkdir(exist_ok=True)
+        if not readonly.exists():
+            with readonly.open('xb') as stream:
+                stream.write(binary.read_bytes())
+            readonly.chmod(0o500)
+        assert readonly.read_bytes() == binary.read_bytes() and readonly.stat().st_mode & 0o777 == 0o500
+        depfile = binary.with_suffix('.d').read_text()
+        dependencies = depfile.split(': ', 1)[1].splitlines()[0].split()
+        paths = {Path(name) for name in dependencies if Path(name).is_relative_to(bot)}
+        paths.update([bot / 'Cargo.toml', bot / 'Cargo.lock'])
+        assert paths and all(path.is_file() and not path.is_symlink() for path in paths)
+        inputs = {str(path.relative_to(bot)): hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(paths)}
+        assert len(inputs) <= 128 and sum(path.stat().st_size for path in paths) <= 4194304
+        result[name] = {'path': str(project / 'data/reports/2026-12-08-btc5m-reusable-restart/evidence/artifacts/restart-v1' / name),
+                        'sha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'depfile_inputs': inputs}
+    manifest = json.dumps(result, sort_keys=True, indent=2).encode() + b'\n'
+    assert len(manifest) <= 131072
+    destination = Path(os.environ['TMPDIR']).parent / 'rr26-ordinary-manifest.json'
+    if destination.exists():
+        assert destination.read_bytes() == manifest
+    else:
+        with destination.open('xb') as stream:
+            stream.write(manifest)
+    print('RR26_RELEASE_MANIFEST=' + str(destination))
+    print('RR26_RELEASE_MANIFEST_SHA256=' + hashlib.sha256(manifest).hexdigest())
+    print('RR26_ORDINARY_SHA256=' + json.dumps({name: value['sha256'] for name, value in result.items()}, sort_keys=True))
+
+
+def rr26_causal_copy_refused(env, monkeypatch, case):
+    """Damage finite copies of the actual producer E, never its saved original."""
+    import btc5m_pre_send_exit_recovery as recovery
+    directory = env.root / 'launch-attempts/rr26-next-b'
+    predecessor = load(directory / 'barrier-before-rotation.json')
+    activation = (directory / 'superseded-activation.json').read_bytes()
+    original = recovery.qualify_reusable_pre_send
+    captured = []
+    def observe(evidence, artifacts, **kwargs):
+        result = original(evidence, artifacts, **kwargs)
+        captured.append(copy.deepcopy((evidence, artifacts, kwargs)))
+        return result
+    with monkeypatch.context() as context:
+        context.setattr(recovery, 'qualify_reusable_pre_send', observe)
+        qualified = launch._qualify_predecessor(predecessor, env.account, activation, dt.datetime.now(dt.timezone.utc))
+    assert qualified['qualification']['kind'] == 'PRE_NATIVE_CONTROL_CHANNEL_EXIT' and len(captured) == 1
+    evidence, artifacts, kwargs = captured[0]
+    originals = dict(evidence)
+    assert original(evidence, artifacts, **kwargs)['kind'] == 'PRE_NATIVE_CONTROL_CHANNEL_EXIT'
+    run = kwargs['predecessor']['old_run_id']
+    prefix = str(env.root.relative_to(launch.ROOT) / run)
+    receipt_path = prefix + '/child-exit-evidence.json'
+    receipt = live.strict_json(evidence[receipt_path])
+    if case == 'missing-receipt':
+        del evidence[receipt_path]
+    elif case in ('stdout', 'stderr', 'truncated', 'overflow', 'no-eof', 'extra-byte'):
+        stream = receipt['stdout' if case == 'stdout' else 'stderr']
+        key, value = {'stdout':('bytes', 1), 'stderr':('sha256', '0' * 64),
+            'truncated':('bytes', 39), 'overflow':('overflow', True),
+            'no-eof':('eof', False), 'extra-byte':('bytes', 41)}[case]
+        stream[key] = value
+    elif case in ('signal', 'cleanup', 'unknown-exit'):
+        key, value = {'signal':('child_signal', 15), 'cleanup':('forced_cleanup', True),
+                      'unknown-exit':('stop_reason', 'UNKNOWN_SEND')}[case]
+        receipt['exit_facts'][key] = value
+    elif case in ('argv', 'printer'):
+        receipt['child_argv'][0 if case == 'printer' else -1] = '/usr/bin/printf'
+    elif case == 'receipt-identity':
+        receipt['candidate_identity']['bot_head'] = '0' * 40
+    elif case == 'elf':
+        artifacts['binary'] = (artifacts['binary'][0], '0' * 64, 0o500)
+    elif case == 'mode':
+        artifacts['binary'] = (*artifacts['binary'][:2], 0o755)
+    elif case == 'source':
+        artifacts['sources']['src/main.rs'] = '0' * 64
+    elif case == 'producer':
+        artifacts['producer_sources']['tools/predictfun/btc5m_control.py'] = '0' * 64
+    elif case == 'release':
+        evidence[recovery.REUSABLE_RELEASE] += b' '
+    elif case in ('event', 'unknown-send', 'risk'):
+        evidence[prefix + '/events.jsonl'] = raw({'kind':case})
+    elif case in ('old-causal-family', 'extra-log'):
+        evidence[prefix + '/run-log.txt'] = (b'[stderr] Error: CONTROLLED_MODE: LIVE_CONTEXT_PATH\n\n'
+            if case == 'old-causal-family' else evidence[prefix + '/run-log.txt'] + b'x')
+    else:
+        raise AssertionError(case)
+    if receipt_path in evidence:
+        evidence[receipt_path] = raw(receipt)
+    with pytest.raises(recovery.Rejected):
+        original(evidence, artifacts, **kwargs)
+    assert all((launch.ROOT / name).read_bytes() == value for name, value in originals.items())

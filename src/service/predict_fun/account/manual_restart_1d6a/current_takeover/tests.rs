@@ -174,3 +174,67 @@ fn n25_schema_current_frame_and_closed_safety() {
     let mut broken = binding.clone(); broken["attempt_id"] = json!("other");
     assert!(bind(&safety, &broken, None, Utc::now()).is_err());
 }
+
+#[test]
+fn rr26_current_inner_old_tuple_drift() {
+    let (mut safety, binding, _, _) = inputs();
+    safety["old_run_id"] = json!("rr26-direct-predecessor-b");
+    let request = bind(&safety, &binding, None, Utc::now()).expect("dynamic Current predecessor");
+    let keys = ["old_run_id", "old_risk_window_id", "old_authorization_ref",
+        "old_candidate_digest", "old_activation_sha256"];
+    let old: Vec<&str> = keys.iter().map(|key| safety[*key].as_str().unwrap()).collect();
+    assert!(request.matches_predecessor(old[0], old[1], old[2], old[3], old[4]));
+    for index in 0..keys.len() {
+        let replacement = if index < 3 { "rr26-wrong-old".to_owned() }
+            else { if old[index].starts_with('a') { "b" } else { "a" }.repeat(64) };
+        let mut drifted = old.clone();
+        drifted[index] = &replacement;
+        assert!(!request.matches_predecessor(drifted[0], drifted[1], drifted[2], drifted[3], drifted[4]));
+    }
+    for key in ["run_id", "risk_window_id", "authorization_ref"] {
+        let mut replay = binding.clone();
+        replay[key] = safety[format!("old_{key}")].clone();
+        if key == "run_id" { replay["attempt_id"] = replay[key].clone(); }
+        assert_eq!(bind(&safety, &replay, None, Utc::now()).unwrap_err(), Refusal::ApprovalReplayed);
+    }
+}
+
+#[test]
+fn rr26_current_outer_dynamic_old() {
+    let (mut safety, binding, _, declared) = inputs();
+    let now = Utc::now();
+    safety["old_run_id"] = json!("rr26-predecessor-b");
+    let mut value: Value = serde_json::from_str(&super::super::tests::r25_raw()).unwrap();
+    let mut approved = value[APPROVAL_KEY].clone();
+    for key in SAFETY {
+        if approved.get(*key).is_some() { approved[*key] = safety[*key].clone(); }
+    }
+    approved["schema_version"] = json!("btc5m-manual-restart/3");
+    approved["current_takeover_evidence"] = safety;
+    approved["current_takeover_facts_sha256"] = json!("e".repeat(64));
+    approved.as_object_mut().unwrap().remove("startup_settlement_evidence");
+    approved.as_object_mut().unwrap().remove("startup_settlement_facts_sha256");
+    approved["started_at"] = json!(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    approved["deadline_at"] = json!((now + chrono::Duration::hours(6)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    value.as_object_mut().unwrap().remove(APPROVAL_KEY);
+    approved["public_config_sha256"] = json!(sha256_hex(value.to_string().as_bytes()));
+    value[APPROVAL_KEY] = approved.clone();
+    let parsed = for_live(&value.to_string(), &declared, binding["run_id"].as_str().unwrap(),
+        binding["risk_window_id"].as_str().unwrap(), binding["authorization_ref"].as_str().unwrap()).unwrap().unwrap();
+    let who = AccountIdentity { chain_id:56, venue:crate::models::VenueId::PredictFun,
+        mode:crate::service::venue::AccountMode::PredictAccount,
+        trading_address:approved["account_identity"]["trading_address"].as_str().unwrap().into(),
+        signer_address:approved["account_identity"]["signer_address"].as_str().unwrap().into() };
+    assert!(parsed.check(&who, now).is_ok());
+    for index in 0..5 {
+        let mut broken = parsed.clone();
+        match index {
+            0 => broken.old_run_id = "rr26-ancestor-a".into(),
+            1 => broken.old_risk_window_id = "rr26-wrong-window".into(),
+            2 => broken.old_authorization_ref = "rr26-wrong-auth".into(),
+            3 => broken.old_candidate_digest = "f".repeat(64),
+            _ => broken.old_activation_sha256 = "f".repeat(64),
+        }
+        assert_eq!(broken.check(&who, now), Err(Refusal::ApprovalDrift));
+    }
+}

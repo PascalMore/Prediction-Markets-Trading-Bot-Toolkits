@@ -2,6 +2,51 @@
     use crate::config::controlled_live::ActivationAccountIdentity;
     use crate::models::VenueId;
     use crate::service::venue::AccountMode;
+    use serde_json::Value;
+    use crate::service::predict_fun::PredictFunTrader;
+
+// One signed synthetic dataset, never a cached qualification or read result.
+struct Rr26History {
+    inner: std::sync::Arc<dyn super::super::SyntheticTransport>,
+    file: std::path::PathBuf,
+    facts: std::sync::Mutex<Value>,
+}
+impl Rr26History {
+    fn response(&self, kind: &str, key: String, observed: Option<Value>) -> Value {
+        let mut facts = self.facts.lock().unwrap();
+        if facts[kind].get(&key).is_none() {
+            facts[kind][&key] = observed.expect("uncaptured synthetic transport query");
+            std::fs::write(&self.file, serde_json::to_vec(&*facts).unwrap()).unwrap();
+        }
+        facts[kind][&key].clone()
+    }
+}
+impl super::super::SyntheticTransport for Rr26History {
+    fn auth_token(&self) -> String { self.inner.auth_token() }
+    fn sign(&self, _: &crate::service::predict_fun::Order) -> anyhow::Result<(alloy_primitives::B256, String)> {
+        panic!("RR26 signing sentinel");
+    }
+    fn rpc(&self, method: &str, params: &Value) -> Result<Value, crate::service::venue::VenueError> {
+        Ok(self.response("rpc", format!("{method}:{params}"), self.inner.rpc(method, params).ok()))
+    }
+    fn rest(&self, method: &reqwest::Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
+        assert_ne!((method.as_str(), path), ("POST", "/orders"), "RR26 POST sentinel");
+        let observed = self.inner.rest(method, path, bearer, body).ok().map(Value::String);
+        Ok(self.response("rest", format!("{method}:{path}:{body:?}"), observed).as_str().unwrap().into())
+    }
+}
+
+pub(crate) fn rr26_history_transport(mut source: PredictFunTrader, hashes: Vec<String>) -> (PredictFunTrader, Vec<String>) {
+    let file = std::path::PathBuf::from(std::env::var("RR26_SYNTHETIC_HISTORY").unwrap());
+    let facts: Value = if file.exists() { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() }
+        else { serde_json::json!({"orders":hashes,"rpc":{},"rest":{}}) };
+    let hashes = serde_json::from_value(facts["orders"].clone()).unwrap();
+    let inner = source.client.synthetic.as_ref().unwrap().clone();
+    std::sync::Arc::get_mut(&mut source.client).unwrap().synthetic = Some(std::sync::Arc::new(Rr26History {
+        inner, file, facts: std::sync::Mutex::new(facts),
+    }));
+    (source, hashes)
+}
 
     fn identity() -> AccountIdentity {
         AccountIdentity {
@@ -148,6 +193,21 @@
         section["public_config_sha256"] = serde_json::json!(sha256_hex(value.to_string().as_bytes()));
         value[APPROVAL_KEY] = section;
         value.to_string()
+    }
+
+    #[test]
+    fn rr26_strict_old_scope_unchanged() {
+        // A complete Strict /2 remains fixed to its historical predecessor.
+        let declared = vec![format!("0x{}", "d".repeat(64))];
+        let parsed = for_native(&r25_raw(), &declared).unwrap().unwrap();
+        assert!(parsed.check(&identity(), now()).is_ok());
+        let mut drifted = parsed.clone();
+        drifted.old_run_id = "rr26-dynamic-predecessor-not-strict".into();
+        assert_eq!(drifted.check(&identity(), now()), Err(Refusal::ApprovalDrift));
+        // The legacy absolute-risk branch is equally unchanged.
+        let mut legacy = self::parsed();
+        legacy.old_run_id = "rr26-dynamic-predecessor-not-legacy".into();
+        assert_eq!(legacy.check(&identity(), now()), Err(Refusal::ApprovalDrift));
     }
 
     #[test]

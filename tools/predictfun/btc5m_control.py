@@ -52,9 +52,9 @@ EFFECTIVE_START_SKEW_SECONDS = 120
 PAPER72_SECONDS = 259_200
 PAPER72_FINAL_BYTES = 1024 * 1024
 PAPER72_BINARY = BOT.parents[4] / "data/reports/2026-11-19-btc5m-live-parity-and-operations/evidence/candidate-v2/polymarket-toolkits"
-LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-06-btc5m-declared-token-capacity/evidence"
-               / "artifacts/capacity-v1/polymarket-toolkits")
-LIVE_BINARY_SHA256 = "c75796c1f14cb3ef774f0b43be60867362014054dea50b0161195066376a2736"
+LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-08-btc5m-reusable-restart/evidence"
+               / "artifacts/restart-v1/polymarket-toolkits")
+LIVE_BINARY_SHA256 = "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db"
 LIVE_PATHS = (
     "src/service/predict_fun/account/runtime_claims/startup_settlement/batch_redemption.rs",
     "tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
@@ -104,6 +104,8 @@ LIVE_PATHS = (
     "src/bot/runtime/live_control/tests/r16_diagnostics.rs",
     "src/service/predict_fun/account/runtime_claims.rs",
     "src/service/predict_fun/account/manual_restart_1d6a.rs",
+    "tools/predictfun/tests/test_btc5m_reusable_restart.py",
+    "src/service/predict_fun/account/manual_restart_1d6a/current_takeover.rs",
     "src/service/predict_fun/account/r16_tests.rs",
     "src/service/predict_fun/controlled/r16_fixture.rs",
     "tools/predictfun/tests/test_btc5m_r16_integrated.py",
@@ -719,6 +721,30 @@ def child_arguments(binary: Path, config_path: Path, run_id: str, started_at: st
     ]
 
 
+def live_child_arguments(args: argparse.Namespace, evidence_root: Path | None,
+                         started_text: str, deadline_text: str) -> list[str]:
+    """Build the sole live argv and validate its canonical manifest before writes."""
+    import btc5m_pre_send_exit_recovery as recovery
+    try:
+        _, root, manifest = recovery.live_paths(BOT.parents[4],
+            datetime.datetime.fromisoformat(started_text), args.run_id, evidence_root)
+    except recovery.Rejected:
+        raise Refused("CONTROLLED_MODE", "paths", "LIVE_CONTEXT_PATH") from None
+    command = child_arguments(LIVE_BINARY, root / args.run_id / "public-config.json",
+                              args.run_id, started_text, deadline_text)
+    command[command.index("--controlled-mode") + 1] = args.mode
+    command[1:1] = ["--predict-budget-confirmation", args.predict_budget_confirmation,
+        "--predict-rpc-url", args.predict_rpc_url, "--controlled-live-contract", args.live_contract,
+        "--controlled-operations-mode", args.operations_mode,
+        "--controlled-risk-window-id", args.risk_window_id,
+        "--controlled-authorization-ref", args.authorization_ref,
+        "--controlled-live-manifest", str(manifest)]
+    if args.predict_reconciled_order:
+        command[1:1] = [item for value in args.predict_reconciled_order
+                        for item in ("--predict-reconciled-order", value)]
+    return command
+
+
 def boottime() -> float:
     """Include suspend time in the parent's elapsed budget."""
     return time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -875,7 +901,8 @@ class _EventRelations:
         self.last_seq = event["event_seq"]
 
 
-def supervise(process, evidence, started_at, started_boot, observer=None, *, run_seconds=None):
+def supervise(process, evidence, started_at, started_boot, observer=None, *, run_seconds=None,
+              capture=None):
     """Keep the sole control writer alive while draining both bounded streams."""
     facts = {"launcher_exit": 0, "child_returncode": None, "stop_reason": None,
              "forced_cleanup": False, "events": 0, "discarded": 0}
@@ -1036,6 +1063,8 @@ def supervise(process, evidence, started_at, started_boot, observer=None, *, run
                 for key, _mask in selector.select(timeout=0.05):
                     stream = key.fileobj
                     chunk = os.read(stream.fileno(), 8192)
+                    if capture is not None:
+                        capture.feed("stdout" if stream is process.stdout else "stderr", chunk)
                     if not chunk:
                         selector.unregister(stream)
                         if buffers[stream] or stream in dropping:
@@ -2086,6 +2115,8 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
     store = None
     lock = None
     process = None
+    capture = None
+    command: list[str] = []
     facts = {"launcher_exit": 1, "child_returncode": None, "child_signal": None,
              "forced_cleanup": False, "stop_reason": "PROCESS_FAILED"}
     final = None
@@ -2128,29 +2159,19 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
         date = started_at.astimezone(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
         root = evidence_root or BOT.parents[4] / f"data/reports/{date}-btc5m-controlled-paper/evidence"
         directory = root / args.run_id
+        command = live_child_arguments(args, root, started_text, deadline_text)
+        if any(path.is_symlink() for path in (directory, *directory.parents)):
+            raise Refused("CONTROLLED_MODE", "paths", "LIVE_CONTEXT_PATH")
         if directory.exists() or directory.is_symlink():
             raise Refused("DUPLICATE_RUN", "evidence", "DUPLICATE_RUN")
         lock = guard.AccountLock(started["account_identity"], args.mode).acquire()
         guard.arm_live_guard(lock, context)
         root.mkdir(parents=True, exist_ok=True)
         store = live.LiveEventStore(directory, started, data, context)
+        from btc5m_pre_send_exit_recovery import ChildExitCapture
+        capture = ChildExitCapture()
         # All actual trading-secret reads follow the persistent barrier and durable metadata.
         child_env = local_signer.build_child_env(local_signer._read_owned(), environment)
-        command = child_arguments(LIVE_BINARY, directory / "public-config.json", args.run_id,
-                                  started_text, deadline_text)
-        command[command.index("--controlled-mode") + 1] = args.mode
-        command[1:1] = ["--predict-budget-confirmation", args.predict_budget_confirmation,
-                        "--predict-rpc-url", args.predict_rpc_url,
-                        "--controlled-live-contract", args.live_contract,
-                        "--controlled-operations-mode", args.operations_mode,
-                        "--controlled-risk-window-id", args.risk_window_id,
-                        "--controlled-authorization-ref", args.authorization_ref,
-                        "--controlled-live-manifest", str(directory / "live-context.json")]
-        # The operator's declarations travel to the child verbatim and in the
-        # order they were given; with none, the command line is unchanged.
-        if args.predict_reconciled_order:
-            command[1:1] = [item for value in args.predict_reconciled_order
-                            for item in ("--predict-reconciled-order", value)]
         seconds = (deadline - started_at).total_seconds()
         if max(boottime() - started_boot,
                (datetime.datetime.now(datetime.timezone.utc) - started_at).total_seconds()) >= seconds:
@@ -2159,7 +2180,8 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
             process = popen(command, cwd=BOT, env=child_env, shell=False, close_fds=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             pass_fds=())
-            facts, final = supervise(process, store, started_at, started_boot, run_seconds=seconds)
+            facts, final = supervise(process, store, started_at, started_boot,
+                                     run_seconds=seconds, capture=capture)
     except Refused:
         raise
     except guard.GuardRefused as error:
@@ -2177,6 +2199,12 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
                     # Every route that stops the run still gets its ending; a
                     # corrupt/ambiguous audit write is never repaired into one.
                     finish_live_evidence(store, facts, final)
+                    if process is not None and capture is not None:
+                        live._create_file(store.directory / "child-exit-evidence.json", capture.receipt(
+                            args.run_id, store.started["candidate_identity"], command,
+                            ended_bytes=live._read_file(store.directory / "ended.json", 1048576),
+                            context_bytes=live._read_file(store.directory / "live-context.json", 65536),
+                            public_bytes=live._read_file(store.directory / "public-config.json", 1048576)))
                 finally:
                     store.close()
         except (OSError, ValueError):

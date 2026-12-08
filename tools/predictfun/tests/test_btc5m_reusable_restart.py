@@ -1,0 +1,806 @@
+"""RR26 original consumers, isolated public storage and native synthetic transport only."""
+import copy
+import datetime as dt
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import btc5m_control as control
+import btc5m_launch as launch
+import btc5m_live_events as live
+import btc5m_live_guard as guard
+import btc5m_pre_send_exit_recovery as recovery
+import btc5m_startup_equity as equity
+from test_btc5m_startup_equity import intent, n25_safety
+
+SELECTOR = 'bot::runtime::live_control::startup_history::startup_equity::current_takeover::n25_entry_native_probe'
+# Derive from this source, not a control.BOT temporarily patched by another fixture.
+ROOT = Path(__file__).resolve().parents[3].parents[4]
+
+
+def put(path, value):
+    """Create a public fixture once, retaining its canonical original bytes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    live._create_file(path, value if isinstance(value, bytes) else live.canonical(value) + b'\n')
+
+
+class NativeBridge:
+    """One cold original test consumer per attempt, with measured cash transport."""
+    def __init__(self, delta=0, case='current-reusable'):
+        self.case = case
+        self.delta, self.lines, self.receipts = delta, [], []
+        self.fault: tuple[str, str] | None = None
+        self.process = subprocess.Popen([os.environ['R25_NATIVE_TEST_BINARY'], '--ignored', '--exact', SELECTOR, '--nocapture'],
+            env={**os.environ, 'N25_RUNTIME_CASE':case}, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        self.metadata = self.response()
+
+    def response(self):
+        while True:
+            line = self.process.stdout.readline()
+            self.lines.append(line)
+            assert line, ''.join(self.lines)
+            if line.startswith('R25_RESPONSE='):
+                return json.loads(line.removeprefix('R25_RESPONSE='))
+
+    def read(self, operation, config, output, frame=None):
+        from test_btc5m_startup_equity import n25_mutate_native_input
+        fault = self.fault[1] if getattr(self, 'fault', None) and self.fault[0] == operation else ''
+        frame = frame.decode() if isinstance(frame, bytes) else frame
+        if fault:
+            config, frame = n25_mutate_native_input(config, frame, fault)
+        self.process.stdin.write(json.dumps({'operation':operation, 'config':str(config), 'output':str(output),
+            'frame':frame, 'cash_delta_atoms':self.delta, 'fault':fault}) + '\n')
+        self.process.stdin.flush()
+        answer = self.response()
+        if 'refused' in answer:
+            self.refusal = answer['refused']
+            raise ValueError('NATIVE_REFUSED:' + self.refusal)
+        assert answer == {'complete':True}, ''.join(self.lines)
+        value = live.strict_json(output.read_bytes())
+        if self.case.startswith('current-reusable'):
+            assert value['reusable_slot']['operation'] == operation
+            assert all(value['reusable_slot'][name] == 0 for name in ('signatures', 'posts', 'reserves'))
+        self.receipts.append(value)
+        return value
+
+    def finish(self):
+        self.process.stdin.close()
+        assert self.process.wait(timeout=60) == 0
+        self.lines.append(self.process.stdout.read())
+        assert '1 passed; 0 failed' in ''.join(self.lines)
+        assert len(self.receipts) == 3
+        if self.case.startswith('current-reusable'):
+            assert [value['reusable_slot']['operation'] for value in self.receipts] == ['observe', 'verify', 'seed']
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait(timeout=10)
+
+
+def bootstrap_normal(root, activation_path, bridge, identity, run='rr26-normal-origin'):
+    """Produce a finite initial N fixture with real Current reads, seed and events.
+
+    This fixture is not the original-launcher acceptance: all successors below are.
+    """
+    now = dt.datetime.now(dt.timezone.utc)
+    safety = n25_safety(now)
+    if safety['old_run_id'] == run:
+        safety['old_run_id'] = 'rr26-earlier-fixture-origin'
+    account = {**safety['account_identity'], 'trading_address':bridge.metadata['trading_address'].lower(),
+               'signer_address':bridge.metadata['signer_address'].lower()}
+    safety.update(account_identity=account, declared_orders=bridge.metadata['orders'])
+    old_guard = {key:safety['old_' + key] for key in ('run_id', 'risk_window_id', 'authorization_ref', 'candidate_digest')}
+    old_raw = live.canonical({'fixture':'prior activation'}) + b'\n'
+    safety['old_activation_sha256'] = hashlib.sha256(old_raw).hexdigest()
+    data = control.read_public_config(control.BOT / 'tools/predictfun/btc5m-controlled-paper.json')
+    data['bot'].update(enable_trading=True, mock_trading=False)
+    data.pop('controlled_paper', None)
+    data['controlled_run'] = intent()['controlled_run']
+    data['strategies']['limits'].pop('max_loss_usd', None)
+    binding = dict(run_id=run, risk_window_id='rr26-origin-window', authorization_ref='rr26-origin-auth',
+                   attempt_id=run, candidate_identity={'binary_sha256':identity['binary_sha256']})
+    directory = root / 'launch-attempts' / run
+    config = directory / 'account-read-config.json'
+    raw = live.canonical(data) + b'\n'
+    request = equity.bind_observation(data, safety, binding, raw, now)
+    put(config, raw)
+    first = bridge.read('observe', config, directory / 'reconciliation-pass-1.json', request.frame)
+    prepared = first['restart_preparation']
+    record = {'reserved_utc':now.isoformat(), 'run_id':run, 'maximum_controller_invocations':1, 'automatic_retry':False,
+        'restart_preparation':{key:prepared[key] for key in
+            ('intent_sha256', 'context_sha256', 'safety_facts_sha256', 'current_takeover_facts_sha256')}}
+    record['restart_preparation'].update(source_evidence_sha256=safety['source_evidence_sha256'],
+        first_read_sha256=hashlib.sha256((directory / 'reconciliation-pass-1.json').read_bytes()).hexdigest(),
+        candidate_identity=binding['candidate_identity'], old_activation_sha256=safety['old_activation_sha256'],
+        old_guard_sha256=hashlib.sha256(live.canonical(old_guard)).hexdigest())
+    reserved = live.canonical(record) + b'\n'
+    final = equity.materialize_final(data, safety, binding, int(first['account']['collateral_atoms']), prepared,
+                                     hashlib.sha256(reserved).hexdigest(), dt.datetime.now(dt.timezone.utc))
+    approval = final[equity.APPROVAL]
+    put(directory / 'attempt-reserved.json', reserved)
+    put(directory / 'public-config.json', final)
+    put(directory / 'superseded-activation.json', old_raw)
+    put(directory / 'barrier-before-rotation.json', old_guard)
+    bridge.read('verify', directory / 'public-config.json', directory / 'reconciliation-pass-2.json')
+    bridge.read('seed', directory / 'public-config.json', directory / 'seed-receipt.json')
+    bridge.finish()
+    windows = {key:approval[key] for key in ('run_id', 'risk_window_id', 'authorization_ref', 'operations_mode', 'started_at', 'deadline_at')}
+    started = dict(schema_version=live.SCHEMA_VERSION, strategy_contract='phase1_net_shares', **windows,
+        account_identity=account, recovery_policy='COLD_START_REFUSE', cash_recovery_policy='MANUAL_PAUSE',
+        asset_units={'collateral_symbol':'USDT','collateral_decimals':18,'share_decimals':18,'gas_symbol':'BNB','gas_decimals':18},
+        candidate_identity=identity, public_config_identity=launch.public_config_identity(final, control.parameters(final)))
+    context = {key:started[key] for key in set(live.CONTEXT_KEYS.split()) & set(started)}
+    gas = {'payer_address':account['signer_address'],'minimum_balance_atoms':str(launch.MIN_GAS_ATOMS),
+           'maximum_consumption_atoms':str(launch.MIN_GAS_ATOMS)}
+    context.update(schema_version='btc5m-live-context/1', candidate_digest=live.candidate_digest(started), gas_policy=gas)
+    activation = dict(schema_version='btc5m-live-activation/1', authorization_ref=windows['authorization_ref'],
+        risk_window_id=windows['risk_window_id'], operations_mode=windows['operations_mode'], account_identity=account,
+        not_before=windows['started_at'], deadline_at=windows['deadline_at'], candidate_digest=context['candidate_digest'],
+        storage_binding={'deployment_id':'dep-1','database':'tradingagents','collection':'07_trading_btc5m_live_guard',
+            'credential_env':guard.CREDENTIAL_ENV,'endpoint_id':{'scheme':'mongodb','hosts':['172.25.240.1:27017'],'replica_set':None,'tls':False}},
+        gas_policy=gas, takeover_ref='rr26-origin')
+    args = SimpleNamespace(rpc_url='[REDACTED]', declared_order=safety['declared_orders'])
+    put(directory / 'launch-dispatch.json', {'controller_argv':launch.controller_arguments(args, directory / 'public-config.json', windows, account),
+        'run_id':run,'binary_sha256':identity['binary_sha256'],'controller_invocations':1,'automatic_retry':False})
+    store = live.LiveEventStore(root / run, started, final, context)
+    try:
+        for line in bridge.lines:
+            if line.startswith('BTC5M_EVENT ') and json.loads(line.removeprefix('BTC5M_EVENT '))['run_id'] == run:
+                store.append(line.encode(), ack=lambda _: None)
+        control.finish_live_evidence(store, dict(launcher_exit=0,child_returncode=0,child_signal=None,
+            forced_cleanup=False,stop_reason='DEADLINE'), store.relations.final)
+    finally:
+        store.close()
+    put(activation_path, activation)
+    return dict(_id=guard.scope_id(account),schema_version=guard.GUARD_SCHEMA,scope={**account,'host':'rr26-offline'},
+        state='ARMED',run_id=run,risk_window_id=windows['risk_window_id'],authorization_ref=windows['authorization_ref'],
+        candidate_digest=context['candidate_digest'],armed_at=now.isoformat(timespec='milliseconds').replace('+00:00','Z')), account, data
+
+
+@pytest.fixture
+def rr26_environment(monkeypatch, manual_token=None):
+    """Only storage/secrets/transport are synthetic; original qualification stays real."""
+    import pymongo
+    from pymongo.write_concern import WriteConcern
+    assert os.environ.get('RR26_CANONICAL_OVERLAY') == '1', 'requires D8 public overlay; never host data'
+    day = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+    root = ROOT / f'data/reports/{day}-btc5m-controlled-paper/evidence'
+    root.mkdir(parents=True, exist_ok=True)
+    saved = root / ('rr26-fixture.json' if manual_token is None else manual_token + '-fixture.json')
+    if manual_token is not None:
+        # Only the private synthetic overlay is writable; each manual fixture is independent.
+        assert os.environ.get('RR26_CANONICAL_OVERLAY') == '1'
+        if guard.ACTIVATION_PATH.exists():
+            guard.ACTIVATION_PATH.rename(root / (manual_token + '-previous-activation.json'))
+        monkeypatch.setenv('RR26_SYNTHETIC_HISTORY', str(root / (manual_token + '-history.json')))
+    bridges, calls = [], []
+    if not saved.exists():
+        bridge = NativeBridge()
+        bridges.append(bridge)
+        metadata = bridge.metadata
+        monkeypatch.setattr(live, 'TRADING_ADDRESS', metadata['trading_address'].lower())
+        monkeypatch.setattr(live, 'SIGNER_ADDRESS', metadata['signer_address'].lower())
+        record, account, template = bootstrap_normal(root, guard.ACTIVATION_PATH, bridge,
+            control.public_identity({}, live=True), run=manual_token or 'rr26-normal-origin')
+        put(saved, {'record':record,'account':account,'template':template})
+    fixture = live.strict_json(saved.read_bytes())
+    account, template = fixture['account'], fixture['template']
+    monkeypatch.setattr(live, 'TRADING_ADDRESS', account['trading_address'])
+    monkeypatch.setattr(live, 'SIGNER_ADDRESS', account['signer_address'])
+    monkeypatch.setattr(control.local_signer, 'TRADING_ADDRESS', account['trading_address'])
+    monkeypatch.setattr(control.local_signer, 'SIGNER', account['signer_address'])
+    state_file = root / ('rr26-storage.json' if manual_token is None else manual_token + '-storage.json')
+    class Collection:
+        def __init__(self):
+            self.record = live.strict_json(state_file.read_bytes()) if state_file.exists() else fixture['record']
+        def with_options(self, **kwargs): return self
+        def find_one(self, query, *args): return copy.deepcopy(self.record)
+        def delete_one(self, query):
+            assert self.record == query
+            self.record = None
+            calls.append('rotate')
+            return SimpleNamespace(deleted_count=1)
+        def insert_one(self, value):
+            assert self.record is None
+            self.record = copy.deepcopy(value)
+            state_file.write_bytes(live.canonical(value) + b'\n')
+            calls.append('arm')
+            return SimpleNamespace(acknowledged=True)
+    collection = Collection()
+    class Database:
+        def __getitem__(self, name):
+            assert name == '07_trading_btc5m_live_guard'
+            return collection
+        def get_collection(self, name, **kwargs): return self[name]
+        def list_collection_names(self, **kwargs): return ['07_trading_btc5m_live_guard']
+    class Client:
+        def get_database(self, *args, **kwargs): return Database()
+        def close(self): pass
+    uri = 'mongodb://synthetic:synthetic@172.25.240.1:27017/tradingagents?authSource=admin&tls=false'
+    monkeypatch.setattr(launch, '_barrier_collection', lambda:(Client(),uri,Database(),guard,pymongo,WriteConcern))
+    monkeypatch.setattr(pymongo, 'MongoClient', lambda *args, **kwargs:Client())
+    monkeypatch.setattr(control, 'check_environment', lambda env:'synthetic-api')
+    monkeypatch.setattr(control.local_signer, '_read_owned', lambda:b'0' * 63 + b'1')
+    monkeypatch.setenv('YQUANT_PREDICT_FUN_TOKEN', 'synthetic-offline')
+    yield SimpleNamespace(root=root,account=account,template=template,collection=collection,calls=calls,bridges=bridges)
+    for bridge in bridges: bridge.close()
+
+
+def run_successor(env, monkeypatch, name, delta, *, ordinary=False):
+    """Original launcher/dispatch/controller; only normal native transport is bridged."""
+    bridge = NativeBridge(delta)
+    bridge.fault = getattr(env, 'fault', None)
+    env.bridges.append(bridge)
+    old_raw = guard.ACTIVATION_PATH.read_bytes()
+    old = env.collection.record
+    now = dt.datetime.now(dt.timezone.utc)
+    safety = n25_safety(now)
+    safety.update({ 'old_' + key:old[key] for key in ('run_id','risk_window_id','authorization_ref','candidate_digest')})
+    safety.update(old_activation_sha256=hashlib.sha256(old_raw).hexdigest(), account_identity=env.account,
+        takeover_ref=name+'-safety',declared_orders=bridge.metadata['orders'])
+    source = env.root / safety['takeover_ref']
+    put(source / 'operator.json', {'subject':'synthetic-operator','purpose':'offline ownership only'})
+    safety['source_evidence_sha256'] = [{'path':'operator.json','sha256':hashlib.sha256((source / 'operator.json').read_bytes()).hexdigest()}]
+    put(source / 'attempt-reserved.json', safety)
+    config = env.root / (name+'-intent.json')
+    put(config, env.template)
+    real_run, real_reconcile = control.run, control.local_signer.reconcile_account
+    def reconcile(config, rpc_url, orders, output, *, environment, observation_intent=None):
+        value = bridge.read('observe' if observation_intent else 'verify', config, output,
+                            observation_intent.frame if observation_intent else None)
+        return {'exit_code':0,'projection':value}
+    monkeypatch.setattr(control.local_signer, 'reconcile_account', reconcile)
+    if not ordinary:
+        def child(command, **kwargs):
+            env.calls.append('seed')
+            config = Path(command[command.index('--config')+1])
+            bridge.read('seed', config, env.root / (name+'-seed.json'))
+            bridge.finish()
+            # Original supervisor consumes the actual native seed's emitted events.
+            wire = env.root / (name+'-native-events.txt')
+            put(wire, ''.join(line for line in bridge.lines if line.startswith('BTC5M_EVENT ') and
+                json.loads(line.removeprefix('BTC5M_EVENT '))['run_id'] == name).encode())
+            return subprocess.Popen([sys.executable,'-B','-c','import pathlib,sys;sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())',str(wire)],
+                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        monkeypatch.setattr(control, 'run', lambda argv, **kwargs:real_run(argv,popen=child,**kwargs))
+    args = launch.build_parser().parse_args(['--config',str(config),'--auto-prepare','--run-id',name,
+        '--risk-window-id',name+'-window','--authorization-ref',name+'-auth','--takeover-ref',safety['takeover_ref'],
+        '--operations-mode','supervised','--evidence-root',str(env.root)])
+    if hasattr(env, 'before_main'):
+        env.before_main(args)
+    result = launch._main(args)
+    monkeypatch.setattr(control, 'run', real_run)
+    monkeypatch.setattr(control.local_signer, 'reconcile_account', real_reconcile)
+    return result, bridge, args
+
+
+def test_rr26_early_exit_and_0942(rr26_environment, monkeypatch):
+    env = rr26_environment
+    incident = ROOT / 'data/reports/2026-12-08-btc5m-approved-supervised-start-0942/evidence'
+    directory = incident / 'btc5m-live-20261208-0942'
+    archived = {name:(directory / name).read_bytes() for name in
+                ('started.json', 'ended.json', 'public-config.json', 'live-context.json', 'events.jsonl', 'run-log.txt')}
+    ended, started = (live.strict_json(archived[name]) for name in ('ended.json', 'started.json'))
+    assert all(ended[name] is False for name in ('audit_complete', 'cash_complete', 'execution_complete'))
+    assert ended['final_accounting'] is None and not (directory / 'child-exit-evidence.json').exists()
+    historical_guard = live.strict_json((incident / 'post-failure-readback.json').read_bytes())['current_guard']
+    with monkeypatch.context() as context:
+        context.setattr(live, 'TRADING_ADDRESS', started['account_identity']['trading_address'])
+        context.setattr(live, 'SIGNER_ADDRESS', started['account_identity']['signer_address'])
+        with pytest.raises(launch.Refused, match='HISTORY_REQUIRES_TAKEOVER'):
+            launch._stopped_window(historical_guard, started['account_identity'])
+    assert all((directory / name).read_bytes() == value for name, value in archived.items())
+    if os.environ.get('RR26_NO_PROCFS') == '1':
+        assert not Path('/proc/self/fd/0').exists()
+        result, bridge, _ = run_successor(env, monkeypatch, 'rr26-early-a', 0, ordinary=True)
+        assert result['facts']['child_returncode'] == 1 and result['facts']['launcher_exit'] == 1
+        receipt = live.strict_json((env.root / 'rr26-early-a/child-exit-evidence.json').read_bytes())
+        assert receipt['stdout'] == {'bytes':0,'sha256':hashlib.sha256(b'').hexdigest(),'eof':True,'overflow':False}
+        assert receipt['stderr'] == {'bytes':40,'sha256':'d35cce7ddc631ae3164b823d1b59046b56ebed41650c51f9ecef06922a2619ad','eof':True,'overflow':False}
+        assert (env.root / 'rr26-early-a/events.jsonl').read_bytes() == b''
+        assert [row['reusable_slot']['operation'] for row in bridge.receipts] == ['observe','verify']
+        print('RR26_REAL_ORDINARY_E=' + json.dumps(receipt, sort_keys=True))
+    else:
+        assert Path('/proc/self/fd/0').exists()
+        qualified = launch._qualify_predecessor(env.collection.record, env.account, guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
+        assert qualified['qualification']['kind'] == 'PRE_NATIVE_CONTROL_CHANNEL_EXIT'
+        result, bridge, args = run_successor(env, monkeypatch, 'rr26-next-b', 1)
+        assert result['facts']['launcher_exit'] == 0
+        assert len(bridge.receipts) == 3
+        approval = live.strict_json(Path(args.config).read_bytes())[equity.APPROVAL]
+        assert approval['old_run_id'] == 'rr26-early-a'
+        assert bridge.receipts[-1]['reusable_slot']['cash_atoms'] == approval['cash_atoms']
+        print('RR26_E_TO_NATIVE_SEED=' + json.dumps(bridge.receipts[-1]['reusable_slot'], sort_keys=True))
+
+
+def test_rr26_normal_original_consumers(rr26_environment, monkeypatch):
+    env = rr26_environment
+    assert env.collection.record['run_id'] == 'rr26-next-b'
+    old = {name:(env.root / 'rr26-next-b' / name).read_bytes() for name in ('ended.json','events.jsonl')}
+    qualified = launch._qualify_predecessor(env.collection.record, env.account,
+        guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
+    assert qualified['qualification']['kind'] == 'NORMAL_COMPLETE'
+    result, bridge, args = run_successor(env, monkeypatch, 'rr26-next-c', -1)
+    assert result['facts']['launcher_exit'] == 0 and len(bridge.receipts) == 3
+    approval = live.strict_json(Path(args.config).read_bytes())[equity.APPROVAL]
+    assert approval['old_run_id'] == 'rr26-next-b'
+    assert approval['cash_atoms'] == bridge.receipts[-1]['reusable_slot']['cash_atoms']
+    assert all((env.root / 'rr26-next-b' / name).read_bytes() == raw for name,raw in old.items())
+    print('RR26_N_TO_NATIVE_SEED=' + json.dumps(bridge.receipts[-1]['reusable_slot'], sort_keys=True))
+
+
+def test_rr26_two_successors_same_code(rr26_environment, monkeypatch):
+    env = rr26_environment
+    approvals = []
+    for run, predecessor in [('rr26-next-b','rr26-early-a'), ('rr26-next-c','rr26-next-b')]:
+        directory = env.root / 'launch-attempts' / run
+        final = live.strict_json((directory / 'public-config.json').read_bytes())
+        approval = final[equity.APPROVAL]
+        assert approval['old_run_id'] == predecessor
+        first = live.strict_json((directory / 'reconciliation-pass-1.json').read_bytes())
+        second = live.strict_json((directory / 'reconciliation-pass-2.json').read_bytes())
+        seed = live.strict_json((env.root / (run+'-seed.json')).read_bytes())
+        slots = [first['reusable_slot'],second['reusable_slot'],seed['reusable_slot']]
+        assert [slot['operation'] for slot in slots] == ['observe','verify','seed']
+        assert all(slot['cash_atoms'] == approval['cash_atoms'] for slot in slots)
+        assert all(slot[name] == 0 for slot in slots for name in ('signatures','posts','reserves'))
+        approvals.append(approval)
+    assert approvals[0]['cash_atoms'] != approvals[1]['cash_atoms']
+    assert approvals[0]['candidate_identity'] == approvals[1]['candidate_identity']
+    assert approvals[0]['authorization_ref'] != approvals[1]['authorization_ref']
+    assert approvals[0]['risk_window_id'] != approvals[1]['risk_window_id']
+    assert env.collection.record['run_id'] == 'rr26-next-c'
+    ancestor = live.strict_json((env.root / 'launch-attempts/rr26-next-b/barrier-before-rotation.json').read_bytes())
+    with pytest.raises(launch.Refused, match='UNEXPECTED_ACTIVATION'):
+        launch._old_activation(guard.ACTIVATION_PATH, ancestor, env.account)
+    preserved = guard.ACTIVATION_PATH.read_bytes(), copy.deepcopy(env.collection.record)
+    for run in ('rr26-next-b', 'rr26-next-c'):
+        for new_run in (run, run + '-replay'):
+            args = launch.build_parser().parse_args(['--config', str(env.root / 'launch-attempts' / run / 'public-config.json'),
+                '--auto-prepare', '--run-id', new_run, '--authorization-ref', new_run + '-auth', '--operations-mode', 'supervised'])
+            with pytest.raises(launch.Refused, match='RESTART_APPROVAL_REPLAYED'):
+                launch._main(args)
+            assert (guard.ACTIVATION_PATH.read_bytes(), env.collection.record) == preserved
+            assert not env.calls and not env.bridges
+
+
+from test_btc5m_launch import native_main
+import test_btc5m_launch as launch_tests
+import test_btc5m_startup_equity as equity_tests
+from test_btc5m_pre_send_exit_recovery import rr26_causal_copy_refused
+
+
+@pytest.mark.parametrize('shape', ['missing-evidence', 'double-evidence', 'custom', 'bot-root', 'relative', 'symlink', 'argv'])
+def test_rr26_paths_original_entry(native_main, monkeypatch, shape):
+    if shape == 'argv':
+        launch_tests.test_st25_exact_controller_argv_prewrite(native_main, monkeypatch)
+    else:
+        launch_tests.test_rr26_path_shape_precedes_secret(native_main, monkeypatch, shape)
+
+
+@pytest.mark.parametrize('stage', ['observe', 'verify', 'seed'])
+@pytest.mark.parametrize('fault', ['identity', 'chain', 'account-mode', 'signer', 'deployment',
+                                  'old-candidate', 'old-activation', 'declaration'])
+def test_rr26_identity_drift(rr26_environment, stage, fault):
+    equity_tests.rr26_native_fault(rr26_environment, stage, fault)
+
+
+@pytest.mark.parametrize('edge', ['T', 'N', 'before-E', 'E', 'before-D', 'D', 'future-T', 'future-confirmed', 'attempt'])
+def test_rr26_replay_and_expiry(native_main, monkeypatch, edge):
+    if edge == 'attempt':
+        launch_tests.test_main_new_run_never_replays(native_main)
+    else:
+        equity_tests.test_st25_current_time_edges(edge)
+
+
+@pytest.mark.parametrize('case', ['missing-receipt', 'stdout', 'stderr', 'truncated', 'overflow',
+    'no-eof', 'extra-byte', 'signal', 'cleanup', 'unknown-exit', 'argv', 'printer', 'receipt-identity',
+    'elf', 'mode', 'source', 'producer', 'release', 'event', 'unknown-send', 'risk', 'old-causal-family', 'extra-log'])
+def test_rr26_causal_evidence_required(rr26_environment, monkeypatch, case):
+    rr26_causal_copy_refused(rr26_environment, monkeypatch, case)
+
+
+@pytest.mark.parametrize('stage', ['observe', 'verify', 'seed'])
+@pytest.mark.parametrize('fault', ['machine_unknown', 'pagination', 'terminal_owner', 'inflight', 'redeemable'])
+def test_rr26_unknown_send_and_obligations(rr26_environment, stage, fault):
+    equity_tests.rr26_native_fault(rr26_environment, stage, fault)
+
+
+@pytest.mark.parametrize('stage', ['observe', 'verify', 'seed'])
+@pytest.mark.parametrize('key', ['old_loss_latched', 'other_hard_stop', 'occupancy_known_clear'])
+def test_rr26_protective_stop_not_restarted(rr26_environment, stage, key):
+    equity_tests.rr26_native_fault(rr26_environment, stage, 'bool/' + key + '/conflict')
+
+
+@pytest.mark.parametrize('case', ['lock', 'cas', 'write', 'ambiguous', 'reread-schema', 'reread-scope', 'reread-armed'])
+def test_rr26_cas_and_write_unknown(native_main, monkeypatch, case):
+    if case.startswith('reread-'):
+        field = {'schema':'schema_version', 'scope':'scope', 'armed':'armed_at'}[case.removeprefix('reread-')]
+        launch_tests.test_m123_barrier_reread_drift_never_publishes_activation(native_main, monkeypatch, field)
+    else:
+        consumer = {'lock':launch_tests.test_main_respects_an_already_held_real_account_lock,
+            'cas':launch_tests.test_main_compare_and_delete_failure_never_starts_child,
+            'write':launch_tests.test_main_activation_write_failure_preserves_old_bytes,
+            'ambiguous':launch_tests.test_m123_ambiguous_delete_is_not_reissued_or_dispatched}[case]
+        consumer(native_main, monkeypatch)
+
+
+@pytest.mark.parametrize('stage', ['verify', 'seed'])
+@pytest.mark.parametrize('fault', ['cash_plus', 'cash_minus', 'gas_q1', 'K0', 'B', 'R', 'mode', 'deadline', 'mirror', 'expired', 'replay'])
+def test_rr26_equity_and_seed(rr26_environment, stage, fault):
+    equity_tests.rr26_native_fault(rr26_environment, stage, fault)
+
+
+@pytest.mark.parametrize('rpc_url,exit_code', [
+    ('https://rpc.synthetic.invalid/v2/whole-test-key', 0),
+    ('https://user:pass@rpc.synthetic.invalid/key?token=entire', 1)])
+def test_rr26_audit_and_effect_stages(native_main, monkeypatch, capsys, rpc_url, exit_code):
+    launch_tests.test_main_rpc_audit_redacted_only_at_persistence(native_main, monkeypatch, capsys, rpc_url, exit_code)
+
+
+@pytest.mark.parametrize('variant', ['entry-cross', 'explicit-wrong-day', 'handoff-cross-expired'])
+def test_rr26_calendar_current_original_entry(rr26_environment, monkeypatch, variant):
+    equity_tests.rr26_calendar_auto(rr26_environment, monkeypatch, variant)
+
+
+def manual_environment(monkeypatch, token):
+    """Independent SYNTHETIC A, retaining the public 0942 shape, not its bytes."""
+    generator = rr26_environment.__wrapped__(monkeypatch, token)
+    env = next(generator)
+    try:
+        original = env.root / token
+        directory = ROOT / 'data/reports' / (token + '-noncanonical') / 'evidence' / token
+        directory.parent.mkdir(parents=True)
+        original.rename(directory)
+        ended = live.strict_json((directory / 'ended.json').read_bytes())
+        env.normal_ended = copy.deepcopy(ended)
+        ended.update(final_event_seq=None, final_accounting=None, incomplete_reason='AUDIT_UNAVAILABLE',
+            incomplete_detail=None, audit_complete=False, cash_complete=False, execution_complete=False,
+            takeover_required=True, exit_facts=dict(launcher_exit=1, child_returncode=1,
+                child_signal=None, forced_cleanup=False, stop_reason='PROCESS_FAILED'))
+        (directory / 'ended.json').write_bytes(live.canonical(ended) + b'\n')
+        normal_events = [live.strict_json(line) for line in (directory / 'events.jsonl').read_bytes().splitlines()]
+        (directory / 'events.jsonl').write_bytes(b'')
+        env.machine = directory
+        env.token = token
+        env.normal_events = normal_events
+        assert not (directory / 'child-exit-evidence.json').exists()
+        live.check_metadata(*(live.strict_json((directory / name).read_bytes()) for name in
+            ('started.json', 'public-config.json', 'live-context.json')))
+        yield env
+    finally:
+        generator.close()
+
+
+@pytest.fixture
+def rr26_manual_environment(monkeypatch, request):
+    token = 'rr26-manual-' + hashlib.sha256(request.node.nodeid.encode()).hexdigest()[:14]
+    yield from manual_environment(monkeypatch, token)
+
+
+@pytest.mark.parametrize('ended', [[], None, 'not-an-object', 42, True],
+    ids=['array', 'null', 'string', 'number', 'bool'])
+def test_rr26_manual_ended_nonobject_fixed_unknown(rr26_manual_environment, monkeypatch, ended):
+    """Legal JSON non-objects refuse before account reads or any launch effects."""
+    env = rr26_manual_environment
+    activation = guard.ACTIVATION_PATH.read_bytes()
+    record = copy.deepcopy(env.collection.record)
+    target = env.machine / 'ended.json'
+    def before_main(args):
+        target.write_bytes(live.canonical(ended) + b'\n')
+    env.before_main = before_main
+    with pytest.raises(launch.Refused) as refused:
+        run_successor(env, monkeypatch, env.token + '-b', 0)
+    assert refused.value.reason == 'RESTART_OCCUPANCY_UNKNOWN'
+    assert env.bridges[-1].receipts == []
+    assert env.calls == []
+    assert guard.ACTIVATION_PATH.read_bytes() == activation
+    assert env.collection.record == record
+    assert not (env.root / 'launch-attempts' / (env.token + '-b') / 'launch-dispatch.json').exists()
+
+
+def assert_manual_success(env, bridge, args, predecessor):
+    """Original reserved bytes, FINAL and all three real native receipts agree."""
+    final = live.strict_json(Path(args.config).read_bytes())
+    approval = final[equity.APPROVAL]
+    reserved = (Path(args.config).parent / 'attempt-reserved.json').read_bytes()
+    assert 'predecessor_qualification' not in live.strict_json(reserved)
+    assert approval['verified_evidence_sha256'] == hashlib.sha256(reserved).hexdigest()
+    assert approval['old_run_id'] == predecessor
+    assert [row['reusable_slot']['operation'] for row in bridge.receipts] == ['observe', 'verify', 'seed']
+    assert all(row['reusable_slot']['cash_atoms'] == approval['cash_atoms'] for row in bridge.receipts)
+    assert all(row['reusable_slot'][key] == 0 for row in bridge.receipts
+        for key in ('signatures', 'posts', 'reserves'))
+    return approval
+
+
+@pytest.mark.parametrize('label', ['ARMED', 'diagnostic-HOLD', 'takeover-required'])
+def test_rr26_manual_0942_shape_original_consumers(rr26_manual_environment, monkeypatch, label):
+    env = rr26_manual_environment
+    def labelled_source(args):
+        source = env.root / args.takeover_ref
+        (source / 'operator.json').write_bytes(live.canonical({'diagnostic_label':label}) + b'\n')
+        safety = live.strict_json((source / 'attempt-reserved.json').read_bytes())
+        safety['source_evidence_sha256'][0]['sha256'] = hashlib.sha256((source / 'operator.json').read_bytes()).hexdigest()
+        (source / 'attempt-reserved.json').write_bytes(live.canonical(safety) + b'\n')
+    env.before_main = labelled_source
+    archived = {path.name:path.read_bytes() for path in env.machine.iterdir() if path.is_file()}
+    with pytest.raises(launch.Refused):
+        launch._qualify_predecessor(env.collection.record, env.account,
+            guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
+    result, bridge, args = run_successor(env, monkeypatch, env.token + '-b', 1)
+    assert result['facts']['launcher_exit'] == 0
+    assert_manual_success(env, bridge, args, env.token)
+    assert all((env.machine / name).read_bytes() == raw for name, raw in archived.items())
+    ended = live.strict_json((env.machine / 'ended.json').read_bytes())
+    assert ended['final_accounting'] is None
+    assert all(ended[key] is False for key in ('audit_complete', 'cash_complete', 'execution_complete'))
+
+
+def test_rr26_manual_two_successors_same_code(rr26_manual_environment, monkeypatch):
+    env = rr26_manual_environment
+    before = control.public_identity({}, live=True)
+    ancestor = copy.deepcopy(env.collection.record)
+    approvals, receipts = [], []
+    predecessor = env.token
+    for suffix, delta in (('-b', 1), ('-c', -1)):
+        result, bridge, args = run_successor(env, monkeypatch, env.token + suffix, delta)
+        assert result['facts']['launcher_exit'] == 0
+        approvals.append(assert_manual_success(env, bridge, args, predecessor))
+        receipts.extend(bridge.receipts)
+        predecessor = env.token + suffix
+        qualified = launch._qualify_predecessor(env.collection.record, env.account,
+            guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
+        assert qualified['qualification']['kind'] == 'NORMAL_COMPLETE'
+    assert len(receipts) == 6 and approvals[0]['cash_atoms'] != approvals[1]['cash_atoms']
+    assert control.public_identity({}, live=True) == before
+    assert approvals[1]['old_run_id'] == env.token + '-b'
+    assert approvals[0]['candidate_identity'] == approvals[1]['candidate_identity']
+    with pytest.raises(launch.Refused, match='UNEXPECTED_ACTIVATION'):
+        launch._old_activation(guard.ACTIVATION_PATH, ancestor, env.account)
+    preserved = guard.ACTIVATION_PATH.read_bytes(), copy.deepcopy(env.collection.record)
+    for suffix in ('-b', '-c'):
+        final = env.root / 'launch-attempts' / (env.token + suffix) / 'public-config.json'
+        args = launch.build_parser().parse_args(['--config', str(final), '--auto-prepare',
+            '--run-id', env.token + suffix + '-replay', '--authorization-ref', env.token + '-new-auth'])
+        with pytest.raises(launch.Refused, match='RESTART_APPROVAL_REPLAYED'):
+            launch._main(args)
+        assert (guard.ACTIVATION_PATH.read_bytes(), env.collection.record) == preserved
+
+
+@pytest.mark.parametrize('stage', ['first', 'read1', 'read2', 'activate', 'rotate', 'dispatch',
+    'unreadable', 'owner', 'symlink', 'hardlink', 'oversize', 'bad-json', 'identity',
+    'duplicate-run', 'event-sequence', 'event-final-conflict', 'event-unknown-reason', 'unstable-fd',
+    'read2-missing', 'activate-duplicate', 'rotate-missing', 'dispatch-missing', 'read2-inode'])
+@pytest.mark.parametrize('name', ['started.json', 'public-config.json', 'live-context.json', 'ended.json', 'events.jsonl'])
+def test_rr26_manual_pre_activation_drift(rr26_manual_environment, monkeypatch, stage, name):
+    env = rr26_manual_environment
+    target = env.machine / name
+    original = target.read_bytes()
+    old_activation = guard.ACTIVATION_PATH.read_bytes()
+    phase = stage.partition('-')[0]
+    late = phase in ('read1', 'read2', 'activate', 'rotate', 'dispatch')
+    def before_main(args):
+        if late or stage == 'first':
+            return
+        if stage in ('unreadable', 'owner', 'unstable-fd'):
+            actual_open, actual_stat = os.open, os.fstat
+            descriptors, reads = set(), []
+            def opening(path, *arguments, **keywords):
+                if Path(path) == target and stage == 'unreadable':
+                    raise PermissionError('synthetic unreadable')
+                fd = actual_open(path, *arguments, **keywords)
+                if Path(path) == target:
+                    descriptors.add(fd)
+                return fd
+            def metadata(fd):
+                value = actual_stat(fd)
+                if fd not in descriptors:
+                    return value
+                reads.append(True)
+                fields = {key:getattr(value, key) for key in dir(value) if key.startswith('st_')}
+                if stage == 'owner':
+                    fields['st_uid'] += 1
+                elif stage == 'unstable-fd' and len(reads) > 1:
+                    fields['st_mtime_ns'] += 1
+                return SimpleNamespace(**fields)
+            monkeypatch.setattr(os, 'open', opening)
+            monkeypatch.setattr(os, 'fstat', metadata)
+        elif stage == 'symlink':
+            target.rename(target.with_suffix('.original'))
+            target.symlink_to(target.with_suffix('.original').name)
+        elif stage == 'hardlink':
+            os.link(target, target.with_suffix('.linked'))
+        elif stage == 'oversize':
+            target.write_bytes(b' ' * (65537 if name in ('ended.json','live-context.json') else 1048577))
+        elif stage == 'bad-json':
+            target.write_bytes(b'{"duplicate":1,"duplicate":2}\n')
+        elif stage == 'identity':
+            value = copy.deepcopy(env.normal_events[0]) if name == 'events.jsonl' else live.strict_json(original)
+            if name == 'public-config.json':
+                value['bot']['enable_trading'] = False
+            else:
+                value['run_id'] = 'wrong-direct-predecessor'
+            target.write_bytes(live.canonical(value) + b'\n')
+        elif stage == 'duplicate-run':
+            duplicate = ROOT / 'data/reports' / (env.token + '-duplicate') / 'evidence' / env.token
+            duplicate.mkdir(parents=True)
+            for path in env.machine.iterdir():
+                if path.is_file():
+                    (duplicate / path.name).write_bytes(path.read_bytes())
+        else:
+            events = copy.deepcopy(env.normal_events)
+            if stage == 'event-sequence':
+                events[0]['event_seq'] += 1
+            elif stage == 'event-unknown-reason':
+                events[-1]['payload']['stop_reason'] = 'UNSUPPORTED_REASON'
+            else:
+                ended = copy.deepcopy(env.normal_ended)
+                ended['final_event_seq'] += 1
+                (env.machine / 'ended.json').write_bytes(live.canonical(ended) + b'\n')
+            (env.machine / 'events.jsonl').write_bytes(b''.join(live.canonical(event) + b'\n' for event in events))
+    env.before_main = before_main
+    fired = []
+    def mutate():
+        if not fired:
+            if stage.endswith('-missing'):
+                target.unlink()
+            elif stage.endswith('-duplicate'):
+                duplicate = ROOT / 'data/reports' / (env.token + '-late-copy') / 'evidence' / env.token
+                duplicate.mkdir(parents=True)
+                (duplicate / 'started.json').write_bytes((env.machine / 'started.json').read_bytes())
+            elif stage.endswith('-inode'):
+                target.rename(target.with_suffix('.previous'))
+                target.write_bytes(original)
+            else:
+                target.write_bytes(original if name == 'events.jsonl' else original + b'\n')
+            fired.append(True)
+    count = []
+    real_safety = launch._read_startup_safety
+    def read_safety(*args, **kwargs):
+        count.append(True)
+        if stage == 'first':
+            target.unlink()
+        return real_safety(*args, **kwargs)
+    monkeypatch.setattr(launch, '_read_startup_safety', read_safety)
+    real_fresh = launch._restart_fresh
+    def fresh(*args, **kwargs):
+        value = real_fresh(*args, **kwargs)
+        slot = value.get('reusable_slot', {}).get('operation')
+        if phase == {'observe':'read1', 'verify':'read2'}.get(slot):
+            mutate()
+        return value
+    monkeypatch.setattr(launch, '_restart_fresh', fresh)
+    actual_launch = launch.launch
+    def enter(*args, **kwargs):
+        key = {'activate':'write_activation', 'rotate':'rotate_barrier', 'dispatch':'controller'}.get(phase)
+        if key:
+            callback = kwargs[key]
+            def writing(*arguments, **keywords):
+                mutate()
+                return callback(*arguments, **keywords)
+            kwargs[key] = writing
+        return actual_launch(*args, **kwargs)
+    monkeypatch.setattr(launch, 'launch', enter)
+    reason = 'RESTART_APPROVAL_DRIFT' if late and not stage.endswith(('-missing','-duplicate')) else 'RESTART_OCCUPANCY_UNKNOWN'
+    with pytest.raises(launch.Refused, match=reason):
+        run_successor(env, monkeypatch, env.token + '-b', 0)
+    assert count
+    assert env.calls.count('rotate') == (1 if phase == 'dispatch' else 0)
+    assert 'seed' not in env.calls
+    assert len(env.bridges[-1].receipts) == (1 if phase == 'read1' else 2 if late else 0)
+    assert (guard.ACTIVATION_PATH.read_bytes() != old_activation) == (phase in ('rotate', 'dispatch'))
+
+
+@pytest.mark.parametrize('reason', ['LOSS_LATCH', 'SOURCE_NOT_ALLOWED', 'INPUT_CHANGED',
+    'RECONCILIATION_REQUIRED', 'FACT_INCOMPLETE', 'FACT_CONFLICT', 'READ_UNAVAILABLE',
+    'DATA_UNAVAILABLE', 'AUDIT_UNAVAILABLE', 'PARENT_LOST', 'CONTROL_CHANNEL', 'TOTAL_CAP',
+    'event-accounting', 'loss-event', 'stop-event', 'final-accounting', 'conflict-accounting', 'exit-loss']
+    + ['stop/' + item for item in ('SOURCE_NOT_ALLOWED','INPUT_CHANGED','RECONCILIATION_REQUIRED',
+        'FACT_INCOMPLETE','FACT_CONFLICT','READ_UNAVAILABLE','DATA_UNAVAILABLE','AUDIT_UNAVAILABLE',
+        'PARENT_LOST','CONTROL_CHANNEL','TOTAL_CAP')])
+@pytest.mark.parametrize('stage', ['first', 'read2', 'activate', 'rotate', 'dispatch'])
+def test_rr26_manual_machine_protection(rr26_manual_environment, monkeypatch, reason, stage):
+    env = rr26_manual_environment
+    original_activation = guard.ACTIVATION_PATH.read_bytes()
+    safety_bytes, scans, fired = [], [], []
+    actual_reader = launch._read_predecessor_protection
+    def scanning(*args, **kwargs):
+        scans.append(True)
+        return actual_reader(*args, **kwargs)
+    monkeypatch.setattr(launch, '_read_predecessor_protection', scanning)
+    def mutate():
+        if fired:
+            return
+        fired.append(True)
+        if reason == 'exit-loss':
+            ended = live.strict_json((env.machine / 'ended.json').read_bytes())
+            ended['exit_facts']['stop_reason'] = 'LOSS_LATCH'
+            started = live.strict_json((env.machine / 'started.json').read_bytes())
+            live.check_ended(ended, started, live.LiveRelations(env.token, started['risk_window_id']))
+            (env.machine / 'ended.json').write_bytes(live.canonical(ended) + b'\n')
+            return
+        events, ended = copy.deepcopy(env.normal_events), copy.deepcopy(env.normal_ended)
+        final = events[-1]
+        assert final['event_kind'] == 'final'
+        if reason in ('event-accounting', 'final-accounting', 'loss-event', 'stop-event', 'conflict-accounting') or reason.startswith('stop/'):
+            event = copy.deepcopy(events[0])
+            event.update(event_seq=1, event_kind='recovery', market_id=None, token=None,
+                payload={'policy':'COLD_START_REFUSE','state':'ARMED','reason':'NONE'})
+            if reason in ('event-accounting','final-accounting','loss-event','stop-event'):
+                event['accounting']['loss_latched'] = True
+            elif reason == 'conflict-accounting':
+                event['accounting'].update(status='CONFLICT', reason='FACT_CONFLICT')
+            if reason == 'loss-event':
+                event.update(event_kind='loss_latch', payload={'latched':True,
+                    'trigger_net_pnl_atoms':None, 'reason':'LOSS_LATCH'})
+            if reason == 'stop-event' or reason.startswith('stop/'):
+                stopped_reason = 'LOSS_LATCH' if reason == 'stop-event' else reason.removeprefix('stop/')
+                event.update(event_kind='stop', payload={'stop_new_risk':True,
+                    'reason':'MANUAL_STOP' if stopped_reason == 'TOTAL_CAP' else stopped_reason,
+                    'takeover_required':True, 'alert_status':'LOCAL_RECORDED',
+                    'stop_detail':'TOTAL_CAP' if stopped_reason == 'TOTAL_CAP' else None})
+            if reason == 'final-accounting':
+                final['accounting']['loss_latched'] = True
+                events = [final]
+            else:
+                # Later false must not erase the earlier sticky evidence.
+                events = [event, final]
+        else:
+            final['payload'].update(stop_reason='MANUAL_STOP' if reason == 'TOTAL_CAP' else reason,
+                stop_detail='TOTAL_CAP' if reason == 'TOTAL_CAP' else None)
+        for index, event in enumerate(events, 1):
+            event['event_seq'] = index
+        ended.update(final_event_seq=final['event_seq'], final_accounting=final['accounting'],
+            incomplete_detail=final['payload']['stop_detail'], incomplete_reason='AUDIT_UNAVAILABLE')
+        ended['exit_facts']['stop_reason'] = final['payload']['stop_reason']
+        for event in events:
+            live.validate_live_event(event, live.strict_json((env.machine / 'started.json').read_bytes())['public_config_identity'])
+        started = live.strict_json((env.machine / 'started.json').read_bytes())
+        relations = live.LiveRelations(env.token, started['risk_window_id'], started['public_config_identity'])
+        relations.final = final
+        live.check_ended(ended, started, relations)
+        (env.machine / 'events.jsonl').write_bytes(b''.join(live.canonical(event) + b'\n' for event in events))
+        (env.machine / 'ended.json').write_bytes(live.canonical(ended) + b'\n')
+    def before_main(args):
+        path = env.root / args.takeover_ref / 'attempt-reserved.json'
+        safety_bytes.append((path, path.read_bytes()))
+        if stage == 'first':
+            mutate()
+    env.before_main = before_main
+    actual_fresh = launch._restart_fresh
+    def fresh(*args, **kwargs):
+        value = actual_fresh(*args, **kwargs)
+        if stage == 'read2' and value.get('reusable_slot', {}).get('operation') == 'verify':
+            mutate()
+        return value
+    monkeypatch.setattr(launch, '_restart_fresh', fresh)
+    actual_launch = launch.launch
+    def enter(*args, **kwargs):
+        key = {'activate':'write_activation', 'rotate':'rotate_barrier', 'dispatch':'controller'}.get(stage)
+        if key:
+            callback = kwargs[key]
+            def writing(*arguments, **keywords):
+                mutate()
+                return callback(*arguments, **keywords)
+            kwargs[key] = writing
+        return actual_launch(*args, **kwargs)
+    monkeypatch.setattr(launch, 'launch', enter)
+    expected = 'LOSS_LATCH' if reason in ('LOSS_LATCH','event-accounting','loss-event','stop-event','final-accounting','exit-loss') else 'RESTART_OCCUPANCY_UNKNOWN'
+    with pytest.raises(launch.Refused, match=expected):
+        run_successor(env, monkeypatch, env.token + '-b', 0)
+    assert fired and scans and safety_bytes and all(path.read_bytes() == raw for path, raw in safety_bytes)
+    assert 'seed' not in env.calls
+    assert len(env.bridges[-1].receipts) == (0 if stage == 'first' else 2)
+    assert env.calls.count('rotate') == (1 if stage == 'dispatch' else 0)
+    assert (guard.ACTIVATION_PATH.read_bytes() != original_activation) == (stage in ('rotate', 'dispatch'))
+

@@ -47,11 +47,22 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
     probe_name = ("current_takeover::n25_entry_native_probe" if current else
                   {"direct":"d25_entry_native_probe", "helper":"r25_entry_native_probe"}[route])
     selector = "bot::runtime::live_control::startup_history::startup_equity::" + probe_name
-    process = subprocess.Popen([str(binary), "--ignored", "--exact", selector, "--nocapture"],
-        env={**os.environ, "N25_RUNTIME_CASE": route},
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    assert process.stdin is not None and process.stdout is not None
-    env.cleanup(lambda: process.kill() if process.poll() is None else None)
+    def start_probe():
+        child = subprocess.Popen([str(binary), "--ignored", "--exact", selector, "--nocapture"],
+            env={**os.environ, "N25_RUNTIME_CASE": route},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        assert child.stdin is not None and child.stdout is not None
+        env.cleanup(lambda: child.kill() if child.poll() is None else None)
+        return child
+    if current:
+        from test_btc5m_reusable_restart import NativeBridge, bootstrap_normal
+        history = env.config.parent / 'prior-native-transport.json'
+        monkeypatch.setenv('RR26_SYNTHETIC_HISTORY', str(history))
+        prior = NativeBridge(case='current-reusable' if route == 'current' else 'current-reusable-runtime')
+        env.cleanup(prior.close)
+        metadata = prior.metadata
+    else:
+        process = start_probe()
     transcript, receipts, observation_frames, native_calls = [], [], [], []
     cold = failure.split(":")[1:] if failure and failure.startswith("cold:") else None
     native_refusals = []
@@ -65,7 +76,8 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
             if line.startswith("R25_RESPONSE="):
                 return json.loads(line.removeprefix("R25_RESPONSE="))
 
-    metadata = response()
+    if not current:
+        metadata = response()
     monkeypatch.setattr(control.local_signer, "TRADING_ADDRESS", metadata["trading_address"])
     monkeypatch.setattr(control.local_signer, "SIGNER", metadata["signer_address"])
     monkeypatch.setattr(live, "TRADING_ADDRESS", metadata["trading_address"].lower())
@@ -111,6 +123,20 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
         monkeypatch.setattr(control, "public_identity", candidate_identity)
     else:
         monkeypatch.setattr(control, "public_identity", lambda *args, **kwargs: copy.deepcopy(identity))
+    if current:
+        # Current /3 now requires a real N/E predecessor even for the old fixed run.
+        # Produce N through the existing native reads/seed; do not stub qualification.
+        env.activation.unlink()
+        record, prior_account, _ = bootstrap_normal(env.root, env.activation, prior, identity,
+                                                    run=launch.RESTART_OLD_RUN)
+        monkeypatch.setenv('RR26_REPLAY_TEST_HISTORY', '1')
+        process = start_probe()
+        assert response()['orders'] == metadata['orders']
+        assert prior_account == env.account
+        env.collection.record = record
+        env.old.clear()
+        env.old.update(record)
+        old_bytes = env.activation.read_bytes()
     now = dt.datetime.now(dt.timezone.utc)
     source = env.root / "r25-takeover"
     source.mkdir(parents=True)
@@ -271,8 +297,9 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
         def validate_activation(*args, **kwargs):
             result = real_activation(*args, **kwargs)
             final_path = env.root / "launch-attempts/btc5m-unattended-live-012/public-config.json"
-            final_data = json.loads(final_path.read_bytes())
-            clock["at"] = equity._time(final_data[equity.APPROVAL]["expires_at"])
+            if final_path.exists():
+                final_data = json.loads(final_path.read_bytes())
+                clock["at"] = equity._time(final_data[equity.APPROVAL]["expires_at"])
             return result
         monkeypatch.setattr(guard, "validate_activation", validate_activation)
     if scenario == "toctou":
@@ -584,6 +611,15 @@ def n25_mutate_native_input(config, frame, fault):
         safety["startup_settlement_evidence"] = {}
     elif fault == "identity":
         safety["account_identity"]["trading_address"] = "0x" + "9" * 40
+    elif fault in ('chain', 'account-mode', 'signer', 'deployment', 'old-candidate', 'old-activation'):
+        if fault in ('chain', 'account-mode', 'signer'):
+            key, changed = {'chain':('chain_id', 1), 'account-mode':('account_mode', 'eoa'),
+                            'signer':('signer_address', '0x' + '9' * 40)}[fault]
+            safety['account_identity'][key] = changed
+        else:
+            key = {'deployment':'deployment_id', 'old-candidate':'old_candidate_digest',
+                   'old-activation':'old_activation_sha256'}[fault]
+            safety[key] = 'other-deployment' if fault == 'deployment' else '0' * 64
     elif fault == "declaration":
         safety["declared_orders"] = ["0x" + "9" * 64]
     elif fault == "expired":
@@ -681,9 +717,9 @@ def n25_safety(now):
             "scope":"CURRENT_FUNDS_KNOWN_ENTRANCES_TERMINAL_OBLIGATIONS"}}
 
 
-def n25_final(now):
+def n25_final(now, safety=None):
     """Materialize the existing finite Current fixture with the real producer."""
-    safety = n25_safety(now)
+    safety = n25_safety(now) if safety is None else safety
     equity.validate_safety(safety, now)
     binding = {"run_id":"new-run", "risk_window_id":"new-window", "authorization_ref":"new-auth",
         "attempt_id":"new-run", "candidate_identity":{"binary_sha256":"d" * 64}}
@@ -927,8 +963,9 @@ def test_r25_actual_public_identity_and_ordinary_binaries():
     assert control.local_signer.RECONCILE_BINARY == reconcile
     assert control.local_signer.RECONCILE_SHA256 == hashlib.sha256(reconcile.read_bytes()).hexdigest()
     identity = control.public_identity({}, live=True)
-    assert identity["main_head"] == "8be1930f1c7c05845998b4e27668ce86bb66c5f2"
-    assert identity["bot_head"] == "199098e20d77a86e90aee4bda527725636ab5d70"
+    # RR26 final-candidate assertions; historical ST25 evidence keeps its old HEADs.
+    assert identity["main_head"] == "8d43df86426412f5c255e7f5efc2e5c40f2855a6"
+    assert identity["bot_head"] == "618b99d74540dc2f4f219eb58137d055c4f8d701"
     for leaf in ["tools/predictfun/btc5m_control.py", "tools/predictfun/btc5m_launch.py",
                  "tools/predictfun/tests/test_btc5m_launch.py",
                  "tools/predictfun/tests/test_btc5m_parameterization.py",
@@ -948,4 +985,116 @@ def test_r25_actual_public_identity_and_ordinary_binaries():
                                 env={"PATH":"/usr/bin:/bin", "HOME":os.environ["HOME"]})
         assert result.returncode == 0, result.stderr
         assert b"Usage" in result.stdout or b"usage" in result.stdout
+
+
+def test_st25_rr26_dynamic_current_predecessor_and_strict_scope():
+    """Only complete Current /3 moves past the fixed legacy predecessor."""
+    now = dt.datetime.now(dt.timezone.utc)
+    safety = n25_safety(now)
+    safety["old_run_id"] = "rr26-predecessor-b"
+    final = n25_final(now, safety)
+    approval = final[equity.APPROVAL]
+    assert approval["old_run_id"] == safety["old_run_id"]
+    for key in equity.OLD_KEYS:
+        broken = copy.deepcopy(final)
+        broken[equity.APPROVAL]["current_takeover_evidence"][key] = (
+            "c" * 64 if key.endswith(("digest", "sha256")) else "rr26-ancestor-a")
+        with pytest.raises(ValueError):
+            equity.validate_final(broken, now)
+    strict = copy.deepcopy(safety)
+    strict["schema_version"] = "btc5m-restart-safety-facts/2"
+    strict.pop("operator_confirmation")
+    strict["startup_settlement_evidence"] = {}
+    with pytest.raises(ValueError):
+        equity.validate_safety(strict, now)
+
+
+def rr26_native_fault(env, stage, fault):
+    """Run a fresh Current bridge through real preparation and the rejected slot."""
+    from test_btc5m_reusable_restart import NativeBridge, bootstrap_normal
+    bridge = NativeBridge()
+    env.bridges.append(bridge)
+    bridge.fault = (stage, fault)
+    run = 'rr26-fault-' + stage + '-' + __import__('uuid').uuid4().hex[:12]
+    original = {name:(env.root / 'rr26-next-c' / name).read_bytes() for name in ('ended.json', 'events.jsonl')}
+    python_binding = stage == 'observe' and fault in ('deployment', 'old-candidate', 'old-activation')
+    reason = 'RESTART_APPROVAL_DRIFT' if python_binding else 'NATIVE_REFUSED:'
+    with pytest.raises(ValueError, match=reason):
+        bootstrap_normal(env.root, env.root / (run + '-activation.json'), bridge,
+                         control.public_identity({}, live=True), run=run)
+    expected = ['observe'] if python_binding else {'observe':[], 'verify':['observe'], 'seed':['observe', 'verify']}[stage]
+    assert [row['reusable_slot']['operation'] for row in bridge.receipts] == expected
+    if python_binding:
+        bridge.close()
+    else:
+        assert bridge.refusal and bridge.process.wait(timeout=30) == 0
+    assert python_binding or not (env.root / 'launch-attempts' / run /
+                {'observe':'reconciliation-pass-1.json', 'verify':'reconciliation-pass-2.json',
+                 'seed':'seed-receipt.json'}[stage]).exists()
+    assert all((env.root / 'rr26-next-c' / name).read_bytes() == value for name, value in original.items())
+    print('RR26_NATIVE_REFUSED=' + json.dumps({'stage':stage, 'fault':fault,
+        'reason':reason if python_binding else bridge.refusal,
+        'completed_slots':expected, 'native_exit':bridge.process.returncode}))
+
+
+def rr26_calendar_auto(env, monkeypatch, variant):
+    """Real Current consumers; cross-day handoff beyond E refuses without retargeting."""
+    import shutil
+    from types import SimpleNamespace
+    import btc5m_launch as launch
+    import btc5m_live_guard as guard
+    from test_btc5m_reusable_restart import run_successor, recovery
+    real = dt.datetime
+    now = real.now(dt.timezone.utc)
+    prior = real.combine(now.date() - dt.timedelta(days=1), dt.time(15, 59, 59), dt.timezone.utc)
+    clock: dict[str, Any] = {'at':prior}
+    old_activation = guard.ACTIVATION_PATH.read_bytes()
+    class Clock(real):
+        @classmethod
+        def now(cls, tz=None):
+            return (clock['at'] or real.now(dt.timezone.utc)).astimezone(tz)
+    calendar = SimpleNamespace(datetime=Clock, timezone=dt.timezone, timedelta=dt.timedelta)
+    def configure(args):
+        _, input_root, _ = recovery.live_paths(launch.ROOT, prior, args.run_id, None)
+        shutil.copytree(env.root / args.takeover_ref, input_root / args.takeover_ref)
+        args.evidence_root = str(input_root) if variant == 'explicit-wrong-day' else None
+        monkeypatch.setattr(launch, 'dt', calendar)
+        original_account = launch.account_identity
+        def account():
+            clock['at'] = None
+            return original_account()
+        monkeypatch.setattr(launch, 'account_identity', account)
+        if variant == 'handoff-cross-expired':
+            dispatch = control.run
+            def handoff(*values, **kwargs):
+                clock['at'] = now.replace(hour=16, minute=0, second=1)
+                monkeypatch.setattr(control, 'datetime', calendar)
+                return dispatch(*values, **kwargs)
+            monkeypatch.setattr(control, 'run', handoff)
+    env.before_main = configure
+    name = 'rr26-calendar-' + variant
+    try:
+        if variant != 'entry-cross':
+            with pytest.raises((launch.Refused, control.Refused)) as refused:
+                run_successor(env, monkeypatch, name, 0)
+            assert refused.value.reason == ('LIVE_CONTEXT_PATH' if variant == 'explicit-wrong-day' else 'LIVE_CONTEXT')
+            assert len(env.bridges[-1].receipts) == (1 if variant == 'explicit-wrong-day' else 2)
+            if variant == 'handoff-cross-expired':
+                assert refused.value.code == 'RESTART_APPROVAL_DRIFT' and not (env.root / name).exists()
+                attempt = env.root / 'launch-attempts' / name
+                final = json.loads((attempt / 'public-config.json').read_bytes())[equity.APPROVAL]
+                argv = json.loads((attempt / 'launch-dispatch.json').read_bytes())['controller_argv']
+                assert argv[argv.index('--config') + 1] == str(attempt / 'public-config.json')
+                assert recovery.live_paths(launch.ROOT, equity._time(final['started_at']), name, None)[1] == env.root
+        else:
+            result, bridge, args = run_successor(env, monkeypatch, name, 0)
+            assert result['facts']['launcher_exit'] == 0 and len(bridge.receipts) == 3
+            final = json.loads(Path(args.config).read_bytes())[equity.APPROVAL]
+            _, root, _ = recovery.live_paths(launch.ROOT, equity._time(final['started_at']), name, None)
+            assert Path(args.config).parent == root / 'launch-attempts' / name
+            assert json.loads((root / name / 'started.json').read_bytes())['started_at'] == final['started_at']
+        if variant == 'explicit-wrong-day':
+            assert guard.ACTIVATION_PATH.read_bytes() == old_activation and not env.calls
+    finally:
+        env.before_main = lambda args: None
 

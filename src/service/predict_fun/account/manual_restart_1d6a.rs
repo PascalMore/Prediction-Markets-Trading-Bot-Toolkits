@@ -363,7 +363,14 @@ impl RestartApproval {
     /// The approval's own internal consistency: old window, identity, validity
     /// and the risk arithmetic. It never compares cash; that is [`Self::bind`].
     pub fn check(&self, identity: &AccountIdentity, now: DateTime<Utc>) -> Result<(), Refusal> {
-        if self.old_run_id != OLD_RUN_ID {
+        let predecessor_matches = match self.current_takeover() {
+            Some(current) => current.matches_predecessor(
+                &self.old_run_id, &self.old_risk_window_id, &self.old_authorization_ref,
+                &self.old_candidate_digest, &self.old_activation_sha256,
+            ),
+            None => self.old_run_id == OLD_RUN_ID,
+        };
+        if !predecessor_matches {
             return Err(Refusal::ApprovalDrift);
         }
         self.account.check().map_err(|_| Refusal::ApprovalDrift)?;

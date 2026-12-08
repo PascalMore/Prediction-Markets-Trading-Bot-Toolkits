@@ -90,7 +90,7 @@ pub(in crate::service::predict_fun::account) fn bind(
     for key in ["run_id", "risk_window_id", "authorization_ref", "attempt_id"] { id(&binding[key])?; }
     exact(&binding["candidate_identity"], &["binary_sha256"])?;
     digest(&binding["candidate_identity"]["binary_sha256"])?;
-    if binding["attempt_id"] != binding["run_id"] || safety["old_run_id"] != OLD_RUN_ID { return Err(Refusal::ApprovalDrift); }
+    if binding["attempt_id"] != binding["run_id"] { return Err(Refusal::ApprovalDrift); }
     for key in ["run_id", "risk_window_id", "authorization_ref"] {
         if binding[key] == safety[format!("old_{key}")] { return Err(Refusal::ApprovalReplayed); }
     }
@@ -135,6 +135,15 @@ pub(in crate::service::predict_fun::account) fn bind(
 }
 
 impl ValidatedCurrentTakeover {
+    /// Compare the outer approval with the same validated, opaque Current OLD tuple.
+    pub(in crate::service::predict_fun::account) fn matches_predecessor(
+        &self, run: &str, window: &str, authorization: &str, candidate: &str, activation: &str,
+    ) -> bool {
+        ["old_run_id", "old_risk_window_id", "old_authorization_ref",
+            "old_candidate_digest", "old_activation_sha256"]
+            .into_iter().zip([run, window, authorization, candidate, activation])
+            .all(|(key, expected)| self.safety[key].as_str() == Some(expected))
+    }
     /// Capacity is derived only from the complete S3 declaration verified by bind.
     pub(in crate::service::predict_fun::account) fn declared_order_count(&self) -> usize {
         self.safety["declared_orders"].as_array().expect("validated S3 declaration").len()

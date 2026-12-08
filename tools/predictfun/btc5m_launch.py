@@ -385,7 +385,8 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
            controller: Callable[..., dict[str, Any]],
            read_secret: Callable[[], dict[str, str]],
            candidate_identity: Callable[[], dict[str, Any]],
-           validate: Callable[[dict[str, Any], dict[str, Any], dt.datetime], Any]) -> dict[str, Any]:
+           validate: Callable[[dict[str, Any], dict[str, Any], dt.datetime], Any],
+           bind_final_root: Callable[[Path], None] | None = None) -> dict[str, Any]:
     """Preflight, then the three durable actions, in order, at most once.
 
     Every precondition is checked before the activation is written, the old
@@ -449,6 +450,17 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
     if existing is None or {key: existing.get(key) for key in target} != target:
         raise Refused("UNEXPECTED_BARRIER")
     validate(activation, context, now)
+    import btc5m_control as control
+    command = controller_arguments(args, Path(args.config), windows, account)
+    controller_args = control.build_parser().parse_args(command)
+    child = control.live_child_arguments(controller_args, Path(args.evidence_root) if getattr(args, "evidence_root", None)
+                                         else None, windows["started_at"], windows["deadline_at"])
+    final_root = Path(child[child.index("--controlled-live-manifest") + 1]).parent.parent
+    if bind_final_root is not None:
+        bind_final_root(final_root)
+    control.validate_live_start(controller_args, data,
+                                entry_utc=dt.datetime.now(dt.timezone.utc),
+                                entry_boot=control.boottime(), identity=identity)
     if getattr(args, "startup_equity_approval", None) is not None:
         reserved = live._read_file(Path(args.config).parent / "attempt-reserved.json", 65536)
         if hashlib.sha256(reserved).hexdigest() != args.startup_equity_approval["verified_evidence_sha256"]:
@@ -459,17 +471,13 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
             "committed_budget_atoms": params["budget"], "declared_orders": list(args.declared_order or ()),
             "reconciliation_sha256": checked["reconciliation_sha256"],
             "maximum_controller_invocations": 1, "automatic_retry": False})
-    import btc5m_control as control
-    command = controller_arguments(args, Path(args.config), windows, account)
-    controller_args = control.build_parser().parse_args(command)
-    control.validate_live_start(controller_args, data,
-                                entry_utc=dt.datetime.now(dt.timezone.utc),
-                                entry_boot=control.boottime(), identity=identity)
     write_activation(activation)
     rotate_barrier(existing)
+    audit_command = command.copy()
+    audit_command[audit_command.index("--predict-rpc-url") + 1] = "[REDACTED]"
     write_evidence("launch-dispatch.json", {
         "dispatched_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "launcher_pid": os.getpid(), "controller_argv": command,
+        "launcher_pid": os.getpid(), "controller_argv": audit_command,
         "binary_sha256": identity["binary_sha256"],
         "run_id": windows["run_id"], "deadline_at": windows["deadline_at"],
         "operations_mode": windows["operations_mode"],
@@ -923,6 +931,125 @@ def _pre_send_window(previous: Path, reports: Path, existing: dict, old_bytes: b
         raise Refused(error.reason) from None
 
 
+def _current_history_record(public: dict, started: dict, seed: dict, seed_raw: bytes,
+                            directory: Path) -> tuple[list[str], dict[str, bytes]]:
+    """Decode the actual Current record through its historical A3 and native Q1."""
+    import btc5m_live_events as live
+    import btc5m_startup_equity as equity
+    try:
+        equity.validate_final(public)  # Validate at historical T, not today's clock.
+        approval = public[RESTART_KEY]
+        if (seed_raw != equity.canonical(seed) + b"\n"
+                or hashlib.sha256(seed_raw).hexdigest() != approval["verified_evidence_sha256"]
+                or seed["run_id"] != approval["run_id"]
+                or approval["candidate_identity"] != {"binary_sha256":started["candidate_identity"]["binary_sha256"]}
+                or any(approval[key] != started[key] for key in
+                       ("run_id", "risk_window_id", "authorization_ref", "started_at", "deadline_at", "operations_mode"))):
+            raise Refused("HISTORY_IDENTITY")
+        sources = {name: live._read_file(directory / name, limit) for name, limit in (
+            ("account-read-config.json", 131072), ("reconciliation-pass-1.json", 1048576),
+            ("launch-dispatch.json", 65536), ("barrier-before-rotation.json", 65536),
+            ("superseded-activation.json", 65536))}
+        intent = live.strict_json(sources["account-read-config.json"])
+        first = live.strict_json(sources["reconciliation-pass-1.json"])
+        prepared = first["restart_preparation"]
+        safety = approval["current_takeover_evidence"]
+        binding = {key: approval[key] for key in equity.BIND_KEYS}
+        frame = equity.bind_observation(intent, safety, binding, sources["account-read-config.json"],
+                                       _parse_time(approval["started_at"])).frame
+        equity.verify_preparation(prepared, "OBSERVATION", frame=frame)
+        record = seed["restart_preparation"]
+        expected = {key: prepared[key] for key in ("intent_sha256", "context_sha256", "safety_facts_sha256",
+                                                  "current_takeover_facts_sha256")}
+        expected.update(source_evidence_sha256=safety["source_evidence_sha256"],
+            first_read_sha256=hashlib.sha256(sources["reconciliation-pass-1.json"]).hexdigest(),
+            candidate_identity=binding["candidate_identity"], old_activation_sha256=safety["old_activation_sha256"],
+            old_guard_sha256=hashlib.sha256(live.canonical(live.strict_json(sources["barrier-before-rotation.json"]))).hexdigest())
+        old_guard = live.strict_json(sources["barrier-before-rotation.json"])
+        if (hashlib.sha256(sources["superseded-activation.json"]).hexdigest() != safety["old_activation_sha256"]
+                or any(old_guard[key] != safety["old_" + key] for key in
+                       ("run_id", "risk_window_id", "authorization_ref", "candidate_digest"))):
+            raise Refused("HISTORY_IDENTITY")
+        if (any(record.get(key) != value for key, value in expected.items())
+                or prepared["current_takeover_facts_sha256"] != approval["current_takeover_facts_sha256"]):
+            raise Refused("HISTORY_IDENTITY")
+        dispatch = live.strict_json(sources["launch-dispatch.json"])
+        orders = approval["declared_orders"]
+        argv = dispatch["controller_argv"]
+        if (dispatch["run_id"] != approval["run_id"] or dispatch["binary_sha256"] != binding["candidate_identity"]["binary_sha256"]
+                or [argv[index + 1] for index, value in enumerate(argv) if value == "--predict-reconciled-order"] != orders
+                or argv[argv.index("--config") + 1] != str(directory / "public-config.json")
+                or any(argv[argv.index(option) + 1] != approval[key] for option, key in (
+                    ("--run-id", "run_id"), ("--risk-window-id", "risk_window_id"),
+                    ("--authorization-ref", "authorization_ref"), ("--deadline-at", "deadline_at")))):
+            raise Refused("HISTORY_IDENTITY")
+        return list(orders), sources
+    except (ValueError, LookupError, TypeError, live.LiveInvalid):
+        raise Refused("HISTORY_IDENTITY") from None
+
+
+def _reusable_exit_window(previous: Path, metadata: dict[str, bytes], existing: dict,
+                          old_bytes: bytes, now: dt.datetime) -> dict:
+    """Read a bounded direct-run E bundle and measure its fixed release inputs."""
+    import stat
+    import btc5m_control as control
+    import btc5m_live_events as live
+    import btc5m_pre_send_exit_recovery as reusable
+    try:
+        run = existing["run_id"]
+        matches = list((ROOT / "data/reports").glob(f"*/evidence/launch-attempts/{run}/attempt-reserved.json"))
+        if len(matches) != 1 or matches[0].parent.parent.parent != previous.parent:
+            raise Refused("HISTORY_MISSING_OR_AMBIGUOUS")
+        directory = matches[0].parent
+        seed_raw = live._read_file(matches[0], 65536)
+        started, public = (live.strict_json(metadata[name]) for name in ("started.json", "public-config.json"))
+        orders, sources = _current_history_record(public, started, live.strict_json(seed_raw), seed_raw, directory)
+        controller_args = control.build_parser().parse_args(live.strict_json(sources["launch-dispatch.json"])["controller_argv"])
+        expected = controller_arguments(argparse.Namespace(rpc_url="[REDACTED]", declared_order=orders),
+                                        directory / "public-config.json", started, started["account_identity"])
+        if expected != live.strict_json(sources["launch-dispatch.json"])["controller_argv"]:
+            raise Refused("HISTORY_IDENTITY")
+        argv = control.live_child_arguments(controller_args, previous.parent, started["started_at"], started["deadline_at"])
+        files = {**{previous / name: raw for name, raw in metadata.items()}, matches[0]: seed_raw,
+                 **{directory / name: raw for name, raw in sources.items()}}
+        for name in ("events.jsonl", "run-log.txt", "child-exit-evidence.json"):
+            files[previous / name] = live._read_file(previous / name, 65536)
+        files[directory / "public-config.json"] = live._read_file(directory / "public-config.json", 1048576)
+        manifest_raw = live._read_file(ROOT / reusable.REUSABLE_RELEASE, 131072)
+        digest = started["candidate_identity"]["binary_sha256"]
+        if hashlib.sha256(manifest_raw).hexdigest() != reusable.REUSABLE_RELEASES.get(digest):
+            raise Refused("HISTORY_REQUIRES_TAKEOVER")
+        files[ROOT / reusable.REUSABLE_RELEASE] = manifest_raw
+        manifest = live.strict_json(manifest_raw)["polymarket-toolkits"]
+        inputs = manifest["depfile_inputs"]
+        if not 0 < len(inputs) <= 128 or manifest["path"] != str(control.LIVE_BINARY):
+            raise Refused("HISTORY_IDENTITY")
+        measured, total = {}, 0
+        for name in inputs:
+            path = Path(name)
+            if path.is_absolute() or ".." in path.parts:
+                raise Refused("HISTORY_IDENTITY")
+            raw = live._read_file(control.BOT / path, 4194304 - total)
+            total += len(raw)
+            measured[name] = hashlib.sha256(raw).hexdigest()
+        binary = live._read_file(control.LIVE_BINARY, 268435456)
+        mode = stat.S_IMODE(control.LIVE_BINARY.stat().st_mode)
+        facts = {"binary": (str(control.LIVE_BINARY), hashlib.sha256(binary).hexdigest(), mode),
+                 "sources": measured, "source_bytes": total, "child_argv": argv, "declared_orders": orders,
+                 "producer_sources": {name: hashlib.sha256(live._read_file(control.BOT / name, 1048576)).hexdigest()
+                    for name in ("tools/predictfun/btc5m_control.py", "tools/predictfun/btc5m_pre_send_exit_recovery.py")}}
+        predecessor = {"old_" + key: existing[key] for key in ("run_id", "risk_window_id", "authorization_ref", "candidate_digest")}
+        predecessor["old_activation_sha256"] = hashlib.sha256(old_bytes).hexdigest()
+        projection = reusable.qualify_reusable_pre_send(
+            {str(path.relative_to(ROOT)): raw for path, raw in files.items()}, facts,
+            predecessor=predecessor, activation_bytes=old_bytes, now=now)
+        return {"kind": projection["kind"], "orders": orders, "qualification": projection}
+    except reusable.Rejected as error:
+        raise Refused(error.reason) from None
+    except (OSError, ValueError, LookupError, TypeError, live.LiveInvalid):
+        raise Refused("HISTORY_REQUIRES_TAKEOVER") from None
+
+
 def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = None,
                     now: dt.datetime | None = None) -> dict[str, Any]:
     """Read the stopped window's own audit and say what kind of stop it was.
@@ -951,27 +1078,43 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
         ("public-config.json", 1024 * 1024), ("live-context.json", live.MAX_LINE_BYTES))}
     started, ended, public, context = map(live.strict_json, metadata.values())
     live.check_metadata(started, public, context)
+    if old_bytes is not None:
+        import btc5m_live_guard as guard
+        try:
+            guard.validate_activation(live.strict_json(old_bytes), context, _parse_time(started["started_at"]))
+        except guard.GuardRefused:
+            raise Refused("HISTORY_IDENTITY") from None
     if (started.get("run_id") != run or ended.get("run_id") != run
             or started.get("account_identity") != account
             or any(started.get(key) != existing.get(key) for key in
                    ("risk_window_id", "authorization_ref"))
-            or live.candidate_digest(started) != existing["candidate_digest"]
-            or ((partial_release or ended.get("audit_complete") is not True)
-                and not payout_recovery.known_ended(ended))):
+            or live.candidate_digest(started) != existing["candidate_digest"]):
+        raise Refused("HISTORY_IDENTITY")
+    if ended.get("audit_complete") is not True and public.get(RESTART_KEY, {}).get("schema_version") == "btc5m-manual-restart/3":
+        if old_bytes is None or now is None:
+            raise Refused("HISTORY_REQUIRES_TAKEOVER")
+        return _reusable_exit_window(previous, metadata, existing, old_bytes, now)
+    if ((partial_release or ended.get("audit_complete") is not True)
+            and not payout_recovery.known_ended(ended)):
         raise Refused("HISTORY_IDENTITY")
 
     seeds = list(reports.glob(f"*/evidence/launch-attempts/{run}/attempt-reserved.json"))
     budget = None
     seed_budget = None
     seed = seed_raw = None
+    current_sources = {}
+    current = public.get(RESTART_KEY, {}).get("schema_version") == "btc5m-manual-restart/3"
     if len(seeds) == 1:
         seed_raw = live._read_file(seeds[0], 1024 * 1024)
         seed = live.strict_json(seed_raw)
         if seed.get("run_id") != run:
             raise Refused("HISTORY_IDENTITY")
-        orders = seed["declared_orders"]
-        seed_budget = seed.get("committed_budget_atoms")
-    elif not seeds:
+        if current:
+            orders, current_sources = _current_history_record(public, started, seed, seed_raw, seeds[0].parent)
+        else:
+            orders = seed["declared_orders"]
+            seed_budget = seed.get("committed_budget_atoms")
+    elif not seeds and not current:
         # Read-only compatibility with the previous approved scratch launch's
         # public dispatch evidence. Never execute or modify that scratch script.
         declarations = []
@@ -1185,8 +1328,44 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
         signed = entry.get("signed_hash")
         if signed is not None and signed not in orders:
             orders.append(signed)
-    return {"kind": kind, "orders": orders, "budget_atoms": budget,
-            "unresolved": unresolved, "recovery": recovery}
+    result = {"kind": kind, "orders": orders, "budget_atoms": budget,
+              "unresolved": unresolved, "recovery": recovery}
+    if kind == "HEALTHY" and seed_raw is not None and (current or old_bytes is not None):
+        if not current:
+            if seed is None:
+                raise Refused("HISTORY_IDENTITY")
+            dispatch_raw = live._read_file(seeds[0].parent / "launch-dispatch.json", 65536)
+            dispatch = live.strict_json(dispatch_raw)
+            argv = dispatch["controller_argv"]
+            if (dispatch["run_id"] != run or dispatch["binary_sha256"] != started["candidate_identity"]["binary_sha256"]
+                    or [argv[i + 1] for i, value in enumerate(argv) if value == "--predict-reconciled-order"] != seed["declared_orders"]):
+                raise Refused("HISTORY_IDENTITY")
+            current_sources["launch-dispatch.json"] = dispatch_raw
+        sources = {**{previous / name: raw for name, raw in metadata.items()},
+                   seeds[0]: seed_raw,
+                   **{seeds[0].parent / name: raw for name, raw in current_sources.items()}}
+        result["source_sha256"] = {str(path.relative_to(ROOT)): hashlib.sha256(raw).hexdigest()
+                                   for path, raw in sources.items()}
+        result["source_sha256"][str(event_path.relative_to(ROOT))] = prefix_hash.hexdigest()
+    return result
+
+
+def _qualify_predecessor(existing: dict, account: dict, old_bytes: bytes, now: dt.datetime) -> dict:
+    """Project only the lock-read direct predecessor and its actual N/E sources."""
+    predecessor = {"old_" + key: existing[key] for key in
+                   ("run_id", "risk_window_id", "authorization_ref", "candidate_digest")}
+    predecessor["old_activation_sha256"] = hashlib.sha256(old_bytes).hexdigest()
+    stopped = _stopped_window(existing, account, old_bytes=old_bytes, now=now)
+    if stopped["kind"] == "HEALTHY" and stopped.get("source_sha256"):
+        qualification = {"kind": "NORMAL_COMPLETE", "predecessor": predecessor,
+                         "source_sha256": stopped["source_sha256"]}
+    elif stopped["kind"] == "PRE_NATIVE_CONTROL_CHANNEL_EXIT":
+        qualification = stopped["qualification"]
+    else:
+        raise Refused("HISTORY_REQUIRES_TAKEOVER")
+    if qualification["predecessor"] != predecessor or len(qualification["source_sha256"]) > 16:
+        raise Refused("HISTORY_IDENTITY")
+    return {"orders": stopped["orders"], "qualification": qualification}
 
 
 def _reconciled_identity_matches(value: Any) -> bool:
@@ -1332,7 +1511,14 @@ def _read_startup_safety(root: Path, args, existing: dict, old_bytes: bytes,
         raise Refused("RESTART_OCCUPANCY_UNKNOWN")
     raw = live._read_file(source_root / "attempt-reserved.json", 49152)
     safety = live.strict_json(raw)
-    equity.validate_safety(safety, now)
+    try:
+        equity.validate_safety(safety, now)
+    except ValueError as error:
+        if safety.get("schema_version") != "btc5m-restart-safety-facts/3":
+            raise
+        reason = str(error)
+        raise Refused(reason if reason in ("RESTART_APPROVAL_EXPIRED", "RESTART_OCCUPANCY_UNKNOWN",
+            "DECLARED_ORDERS_MISMATCH") else "RESTART_APPROVAL_DRIFT") from None
     if raw != equity.canonical(safety) + b"\n":
         raise Refused("RESTART_APPROVAL_DRIFT")
     expected = {"old_run_id":args.old_run, "old_risk_window_id":args.old_risk_window,
@@ -1371,6 +1557,137 @@ def _read_startup_safety(root: Path, args, existing: dict, old_bytes: bytes,
     return safety
 
 
+def _read_predecessor_protection(existing: dict, old_bytes: bytes, safety: dict,
+                                 now: dt.datetime) -> tuple:
+    """Read bounded direct-predecessor facts, not historical recovery qualification."""
+    import stat
+    import btc5m_live_events as live
+    import btc5m_live_guard as guard
+    try:
+        run = existing["run_id"]
+        live.require(type(run) is str and live.PUBLIC_ID.fullmatch(run) is not None)
+        reports = ROOT / "data/reports"
+        matches, count = [], 0
+        with os.scandir(reports) as entries:
+            for entry in entries:
+                count += 1
+                live.require(count <= 4096)
+                directory = Path(entry.path) / "evidence" / run
+                if directory.exists() or directory.is_symlink():
+                    matches.append(directory)
+        live.require(len(matches) == 1)
+        directory = matches[0]
+        files, snapshots, total = {}, [], 0
+        attributes = ("st_uid", "st_dev", "st_ino", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+        for name, limit in (("started.json", 1048576), ("public-config.json", 1048576),
+                            ("live-context.json", 65536), ("ended.json", 65536), ("events.jsonl", 1048576)):
+            path = directory / name
+            live.require(not any(part.is_symlink() for part in (path, *path.parents)))
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as stream:
+                before = os.fstat(stream.fileno())
+                live.require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                             and before.st_nlink == 1 and before.st_size <= limit)
+                raw = stream.read(limit + 1)
+                identity = tuple(getattr(before, key) for key in attributes)
+                after, current_path = os.fstat(stream.fileno()), path.lstat()
+                live.require(len(raw) <= limit and identity == tuple(getattr(after, key) for key in attributes))
+                live.require(identity == tuple(getattr(current_path, key) for key in attributes))
+            total += len(raw)
+            live.require(total <= 4194304)
+            files[name] = raw
+            snapshots.append((str(path), raw, hashlib.sha256(raw).hexdigest(), identity))
+        started, public, context, ended = (live.strict_json(files[name]) for name in
+            ("started.json", "public-config.json", "live-context.json", "ended.json"))
+        live.check_metadata(started, public, context)
+        live.require(started["account_identity"] == safety["account_identity"]
+                     and started["asset_units"]["collateral_symbol"] == safety["asset"]["collateral_symbol"]
+                     and started["asset_units"]["collateral_decimals"] == safety["asset"]["collateral_decimals"])
+        for key in ("run_id", "risk_window_id", "authorization_ref"):
+            live.require(started[key] == existing[key] == safety["old_" + key])
+        live.require(live.candidate_digest(started) == existing["candidate_digest"] == safety["old_candidate_digest"])
+        activation = live.strict_json(old_bytes)
+        guard.validate_activation(activation, context, live.timestamp(started["started_at"]))
+        live.require(activation["storage_binding"]["deployment_id"] == safety["deployment_id"])
+        live.require(type(ended) is dict)
+        ended.setdefault("incomplete_detail", None)
+        live.exact(ended, live.ENDED_KEYS)
+        live.require(ended["schema_version"] == live.SCHEMA_VERSION and ended["run_id"] == run)
+        exit_facts = ended["exit_facts"]
+        live.exact(exit_facts, "launcher_exit child_returncode child_signal forced_cleanup stop_reason")
+        for key in ("launcher_exit", "child_returncode"):
+            live.require(exit_facts[key] is None or (type(exit_facts[key]) is int and -255 <= exit_facts[key] <= 255))
+        for value, kind in ((exit_facts["child_signal"], "positive?"), (exit_facts["forced_cleanup"], "bool"),
+                            (exit_facts["stop_reason"], "reason"), (ended["incomplete_reason"], "reason?"),
+                            (ended["final_event_seq"], "positive?")):
+            live._scalar(value, kind)
+        detail = ended["incomplete_detail"]
+        live.require(detail is None or (type(detail) is str and live.DETAIL.fullmatch(detail) is not None))
+        flags = ("execution_complete", "cash_complete", "audit_complete", "takeover_required")
+        for key in flags:
+            live._scalar(ended[key], "bool")
+        reasons, accounts, final = [(exit_facts["stop_reason"], detail)], [], None
+        events = files["events.jsonl"].splitlines(keepends=True)
+        live.require(len(events) <= 16384)
+        for sequence, line in enumerate(events, 1):
+            live.require(line.endswith(b"\n") and len(live.EVENT_PREFIX + line) <= 65536 and final is None)
+            event = live.validate_live_event(live.EVENT_PREFIX + line, started["public_config_identity"])
+            live.require(event["run_id"] == run and event["risk_window_id"] == existing["risk_window_id"]
+                         and event["event_seq"] == sequence
+                         and live.timestamp(started["started_at"]) <= live.timestamp(event["event_time"]) <= now)
+            accounts.append(event["accounting"])
+            kind, payload = event["event_kind"], event["payload"]
+            if kind == "loss_latch":
+                reasons.append(("LOSS_LATCH", None))
+            if kind in ("stop", "final"):
+                reasons.append((payload["reason" if kind == "stop" else "stop_reason"], payload["stop_detail"]))
+            if kind == "final":
+                final = event
+        if ended["final_accounting"] is not None:
+            live.check_accounting(ended["final_accounting"], *live.frozen_window(started["public_config_identity"]))
+            accounts.append(ended["final_accounting"])
+        if final is None:
+            live.require(ended["final_event_seq"] is None and ended["final_accounting"] is None
+                         and ended["audit_complete"] is False and ended["incomplete_reason"] not in (None, "NONE"))
+        else:
+            live.require(ended["final_event_seq"] == final["event_seq"] and ended["final_accounting"] == final["accounting"]
+                         and exit_facts["stop_reason"] == final["payload"]["stop_reason"]
+                         and detail == final["payload"]["stop_detail"]
+                         and all(ended[key] == final["payload"][key] for key in flags))
+        unhealthy = (final is None or exit_facts["forced_cleanup"] or exit_facts["launcher_exit"] != 0
+            or exit_facts["child_returncode"] != 0 or exit_facts["child_signal"] is not None
+            or not all(ended[key] for key in ("execution_complete", "cash_complete", "audit_complete")))
+        live.require(not unhealthy or ended["incomplete_reason"] not in (None, "NONE"))
+        if any(reason == "LOSS_LATCH" for reason, _ in reasons) or any(value["loss_latched"] for value in accounts):
+            raise Refused("LOSS_LATCH")
+        allowed = {"NONE", "DEADLINE", "MANUAL_STOP", "PROCESS_FAILED", "CASH_PENDING", "NOT_APPLICABLE"}
+        if (any(reason not in allowed or (reason == "MANUAL_STOP" and detail is not None) for reason, detail in reasons)
+                or any(value["status"] == "CONFLICT" or value["reason"] == "FACT_CONFLICT" for value in accounts)):
+            raise Refused("RESTART_OCCUPANCY_UNKNOWN")
+        return tuple(snapshots)
+    except (OSError, ValueError, LookupError, TypeError, live.LiveInvalid, guard.GuardRefused):
+        raise Refused("RESTART_OCCUPANCY_UNKNOWN") from None
+
+
+def _recheck_manual_inputs(args, frozen: dict, read_guard, expected_guard: dict | None,
+                           expected_activation: bytes) -> None:
+    """Compare actual stage inputs with the immutable first-check values."""
+    import btc5m_control as control
+    import btc5m_live_events as live
+    import btc5m_live_guard as guard
+    if read_guard() != expected_guard:
+        raise Refused("BARRIER_DRIFT")
+    now = dt.datetime.now(dt.timezone.utc)
+    safety = _read_startup_safety(args.startup_source_root, args, frozen["guard"],
+        frozen["activation"], frozen["safety"]["account_identity"], now)
+    if safety != frozen["safety"] or control.public_identity({}, live=True) != frozen["candidate"]:
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != expected_activation:
+        raise Refused("ACTIVATION_DRIFT")
+    if _read_predecessor_protection(frozen["guard"], frozen["activation"], frozen["safety"], now) != frozen["protection"]:
+        raise Refused("RESTART_APPROVAL_DRIFT")
+
+
 def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict) -> None:
     """Original two slots; only proof-qualified first facts can materialize final."""
     import btc5m_control as control
@@ -1388,16 +1705,16 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
         "candidate_identity":{"binary_sha256":args.startup_candidate_identity["binary_sha256"]}}
     intent_bytes = equity.canonical(data) + b"\n"
     request = equity.bind_observation(data, safety, binding, intent_bytes, dt.datetime.now(dt.timezone.utc))
-    descriptor = guard._directory(directory.parent)
-    os.close(descriptor)
-    directory.mkdir(mode=0o700, exist_ok=False)
-    first_config, first_path = directory / "account-read-config.json", directory / "reconciliation-pass-1.json"
+    first_directory = args.startup_source_root / args.takeover_ref
+    first_config, first_path = first_directory / "account-read-config.json", first_directory / "reconciliation-pass-1.json"
     live._create_file(first_config, intent_bytes)
     first_start = dt.datetime.now(dt.timezone.utc)
     first = control.local_signer.reconcile_account(first_config, args.rpc_url, args.declared_order,
         first_path, environment=environment, observation_intent=request)
     first_value = _restart_fresh(first, first_path, first_config, args.declared_order, first_start, request)
-    if equity.canonical(_read_startup_safety(args.startup_source_root, args, args.startup_old_guard,
+    if hasattr(args, "recheck_manual"):
+        args.recheck_manual()
+    elif equity.canonical(_read_startup_safety(args.startup_source_root, args, args.startup_old_guard,
             args.startup_old_bytes, safety["account_identity"], dt.datetime.now(dt.timezone.utc))) != equity.canonical(safety):
         raise Refused("RESTART_APPROVAL_DRIFT")
     if frozen_identity != args.startup_candidate_identity:
@@ -1412,12 +1729,36 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
                {"settlement_set_sha256":prepared["settlement_set_sha256"],"settlement_facts_sha256":prepared["settlement_facts_sha256"]}),
             "candidate_identity":binding["candidate_identity"],"old_guard_sha256":hashlib.sha256(_canonical(args.startup_old_guard)).hexdigest(),
             "old_activation_sha256":safety["old_activation_sha256"]}}
+    if hasattr(args, "predecessor_qualification"):
+        record["predecessor_qualification"] = args.predecessor_qualification
     reserved = equity.canonical(record) + b"\n"
-    live._create_file(directory / "attempt-reserved.json", reserved)
     frozen = dt.datetime.now(dt.timezone.utc)
     final = equity.materialize_final(data, safety, binding, _atoms(first_value["account"]["collateral_atoms"]),
         prepared, hashlib.sha256(reserved).hexdigest(), frozen)
+    import btc5m_pre_send_exit_recovery as reusable
+    approval = final[RESTART_KEY]
+    try:
+        _, final_root, _ = reusable.live_paths(ROOT, _parse_time(approval["started_at"]),
+            args.run_id, Path(args.evidence_root) if args.evidence_root else None)
+    except reusable.Rejected:
+        raise Refused("LIVE_CONTEXT_PATH") from None
+    directory = final_root / "launch-attempts" / args.run_id
     config, second_path = directory / "public-config.json", directory / "reconciliation-pass-2.json"
+    controller_args = control.build_parser().parse_args(controller_arguments(
+        args, config, approval, safety["account_identity"]))
+    control.live_child_arguments(controller_args, final_root, approval["started_at"], approval["deadline_at"])
+    if any(path.is_symlink() for path in (directory, *directory.parents)):
+        raise Refused("LIVE_CONTEXT_PATH")
+    first_bytes = live._read_file(first_path, 1048576)
+    if hashlib.sha256(first_bytes).hexdigest() != record["restart_preparation"]["first_read_sha256"]:
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    descriptor = guard._directory(directory.parent)
+    os.close(descriptor)
+    directory.mkdir(mode=0o700, exist_ok=False)
+    args.final_evidence_root = final_root
+    live._create_file(directory / "attempt-reserved.json", reserved)
+    live._create_file(directory / "account-read-config.json", intent_bytes)
+    live._create_file(directory / "reconciliation-pass-1.json", first_bytes)
     final_bytes = equity.canonical(final) + b"\n"
     live._create_file(config, final_bytes)
     if live._read_file(config, 131072) != final_bytes or live._read_file(directory / "attempt-reserved.json", 65536) != reserved:
@@ -1433,7 +1774,9 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
         raise Refused("RECONCILIATION_DRIFT")
     # Revalidate the same frozen local evidence after the second cold read,
     # before preflight can lead to activation/CAS/controller handoff.
-    if (equity.canonical(_read_startup_safety(args.startup_source_root, args, args.startup_old_guard,
+    if hasattr(args, "recheck_manual"):
+        args.recheck_manual()
+    elif (equity.canonical(_read_startup_safety(args.startup_source_root, args, args.startup_old_guard,
             args.startup_old_bytes, safety["account_identity"], dt.datetime.now(dt.timezone.utc))) != equity.canonical(safety)
             or args.startup_candidate_identity != frozen_identity):
         raise Refused("RESTART_APPROVAL_DRIFT")
@@ -1652,6 +1995,24 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
             control.check_startup_intent(template)
         else:
             control.check_fixed_values(template, control.MODE_SIGNED_FUTURE_LIVE)
+    import btc5m_pre_send_exit_recovery as reusable
+    if args.evidence_root is not None and not Path(args.evidence_root).is_absolute():
+        raise Refused("LIVE_CONTEXT_PATH")
+    input_root = (Path(args.evidence_root) if args.evidence_root else
+                  reusable.live_paths(ROOT, dt.datetime.now(dt.timezone.utc), args.run_id, None)[1])
+    try:
+        reusable.live_paths(ROOT, None, args.run_id, input_root)
+        if any(path.is_symlink() for path in (input_root, *input_root.parents)):
+            raise reusable.Rejected("LIVE_CONTEXT_PATH")
+    except reusable.Rejected:
+        raise Refused("LIVE_CONTEXT_PATH") from None
+    root = input_root
+    directory = root / "launch-attempts" / args.run_id
+    if (directory.exists() or directory.is_symlink() or (root / args.run_id).exists()
+            or (root / args.run_id).is_symlink()
+            or any((ROOT / "data/reports").glob(f"*/evidence/{args.run_id}"))
+            or any((ROOT / "data/reports").glob(f"*/evidence/launch-attempts/{args.run_id}"))):
+        raise Refused("DUPLICATE_RUN")
     control.local_signer._check_environment(os.environ)
     control.public_identity({}, live=True)  # Fail before account credentials on a bad deployment.
     account = account_identity()
@@ -1660,15 +2021,6 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
         if not _reconciled_identity_matches(projection.get("account_identity")):
             raise Refused("RECONCILIATION_ACCOUNT")
     now = dt.datetime.now(dt.timezone.utc)
-    date = now.astimezone(dt.timezone(dt.timedelta(hours=8))).date()
-    root = Path(args.evidence_root) if args.evidence_root else (
-        ROOT / f"data/reports/{date}-btc5m-controlled-paper/evidence")
-    directory = root / "launch-attempts" / args.run_id
-    if (directory.exists() or directory.is_symlink() or (root / args.run_id).exists()
-            or (root / args.run_id).is_symlink()
-            or any((ROOT / "data/reports").glob(f"*/evidence/{args.run_id}"))
-            or any((ROOT / "data/reports").glob(f"*/evidence/launch-attempts/{args.run_id}"))):
-        raise Refused("DUPLICATE_RUN")
     client = None
     lock = guard.AccountLock(account, control.MODE_SIGNED_FUTURE_LIVE).acquire()
     previous_uri = os.environ.get(guard.CREDENTIAL_ENV)
@@ -1704,11 +2056,19 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
         guard._uri_matches(uri, binding)
         if args.deployment_id is not None and args.deployment_id != binding["deployment_id"]:
             raise Refused("STORAGE_BINDING")
-        stopped = None
+        stopped, frozen_manual = None, None
         if args.auto_prepare:
             if source_phase == "INTENT":
                 args.deployment_id = args.deployment_id or binding["deployment_id"]
                 args.startup_safety = _read_startup_safety(root, args, existing, old_bytes, account, now)
+                if args.startup_safety["schema_version"] == "btc5m-restart-safety-facts/3":
+                    import copy
+                    frozen_manual = copy.deepcopy({"safety":args.startup_safety, "guard":existing,
+                        "activation":old_bytes, "candidate":args.startup_candidate_identity})
+                    frozen_manual["protection"] = _read_predecessor_protection(existing, old_bytes,
+                        frozen_manual["safety"], now)
+                    args.recheck_manual = lambda frozen=frozen_manual: _recheck_manual_inputs(args, frozen,
+                        lambda: read_barrier(account["trading_address"]), existing, old_bytes)
                 stopped = {"kind":"MANUAL_RESTART", "orders":args.startup_safety["declared_orders"]}
             restart = _restart_approval(source_data, now)
             if source_phase == "INTENT":
@@ -1752,8 +2112,12 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
                 directory.mkdir(mode=0o700, exist_ok=False)
             live._create_file(directory / name, live.canonical(value) + b"\n")
 
+        new_activation_bytes = old_bytes
         def activate(value: dict) -> None:
+            nonlocal new_activation_bytes
             guard._uri_matches(uri, value["storage_binding"])
+            if hasattr(args, "recheck_manual"):
+                args.recheck_manual()
             if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != old_bytes:
                 raise Refused("ACTIVATION_DRIFT")
             live._create_file(directory / "superseded-activation.json", old_bytes)
@@ -1768,8 +2132,16 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
             live._sync_directory(directory)
             if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != raw:
                 raise Refused("ACTIVATION_WRITE")
+            new_activation_bytes = raw
+
+        def recheck_written(expected_guard: dict | None) -> None:
+            if frozen_manual is not None:
+                with pymongo.timeout(20):
+                    _recheck_manual_inputs(args, frozen_manual, lambda: collection.find_one({"_id":scope}),
+                        expected_guard, new_activation_bytes)
 
         def rotate(record: dict) -> None:
+            recheck_written(existing)
             evidence("barrier-before-rotation.json", record)
             with pymongo.timeout(20):
                 deleted = collection.delete_one(record)
@@ -1779,6 +2151,7 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
                      "new_run_id": args.run_id, "deleted_count": 1, "readback_absent": True})
 
         def dispatch(command: list[str], *, environment: dict) -> dict:
+            recheck_written(None)
             # The controller owns the same cooperative account lock thereafter.
             # During this handoff, no other launcher can rotate an absent barrier.
             lock.close()
@@ -1791,14 +2164,20 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
                 raise Refused("BARRIER_DRIFT")
             return observed
 
+        def bind_final_root(final_root: Path) -> None:
+            nonlocal root, directory
+            root = final_root
+            directory = root / "launch-attempts" / args.run_id
+
         if args.auto_prepare:
             prepare_account(args, directory, environment, stopped)
+            bind_final_root(getattr(args, "final_evidence_root", root))
         return launch(args, fetch_account=lambda: account,
                       read_barrier=read_barrier,
                       rotate_barrier=rotate, write_activation=activate, write_evidence=evidence,
                       controller=dispatch, read_secret=lambda: environment,
                       candidate_identity=lambda: control.public_identity({}, live=True),
-                      validate=guard.validate_activation)
+                      validate=guard.validate_activation, bind_final_root=bind_final_root)
     finally:
         lock.close()
         if previous_uri is None:

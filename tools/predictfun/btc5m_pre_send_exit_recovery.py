@@ -4,7 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import btc5m_live_events as live
 
@@ -65,6 +65,74 @@ DEADLINE = "2026-11-28T06:17:16.121Z"
 DIGEST = "dcd196c3a0bfd80bac619b48d57676783dcfe10fc8b8e7af1f48d24e794f7c0d"
 ACTIVATION_SHA = "beb2fc8d07a82ee950484e24520a084f9e47225245f04703e27f43d95aee6f13"
 HISTORY_KEYS = ("claimed_win", "settled_zero")
+
+
+def live_paths(project_root: Path, started_at: dt.datetime | None, run_id: str,
+               supplied_evidence_root: Path | None) -> tuple[Path, Path, Path]:
+    """Compute canonical paths without I/O; only date equality waits for final T."""
+    _require(project_root.is_absolute() and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", run_id) is not None,
+             "LIVE_CONTEXT_PATH")
+    date = None
+    if started_at is not None:
+        _require(started_at.tzinfo is not None, "LIVE_CONTEXT_PATH")
+        date = started_at.astimezone(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+    if supplied_evidence_root is None:
+        _require(date is not None, "LIVE_CONTEXT_PATH")
+        supplied_evidence_root = project_root / f"data/reports/{date}-btc5m-controlled-paper/evidence"
+    root = Path(supplied_evidence_root)
+    _require(root.is_absolute() and root.name == "evidence"
+             and root.parent.parent == project_root / "data/reports", "LIVE_CONTEXT_PATH")
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})-btc5m-controlled-paper", root.parent.name)
+    if match is None:
+        raise Rejected("LIVE_CONTEXT_PATH")
+    try:
+        day = dt.date.fromisoformat(match[1]).isoformat()
+    except ValueError:
+        raise Rejected("LIVE_CONTEXT_PATH") from None
+    _require(date is None or day == date, "LIVE_CONTEXT_PATH")
+    return root.parent, root, root / run_id / "live-context.json"
+
+
+class ChildExitCapture:
+    """Hash original streams without retaining output or changing supervision."""
+
+    def __init__(self) -> None:
+        self._counts = {name: 0 for name in ("stdout", "stderr")}
+        self._hashes = {name: hashlib.sha256() for name in self._counts}
+        self._eof = {name: False for name in self._counts}
+        self._overflow = {name: False for name in self._counts}
+
+    def feed(self, stream: str, chunk: bytes) -> None:
+        """Observe each actual os.read result before parsing, redaction or dropping."""
+        if not chunk:
+            self._eof[stream] = True
+            return
+        self._counts[stream] += len(chunk)
+        self._hashes[stream].update(chunk)
+        self._overflow[stream] |= self._counts[stream] > 65536 or self._eof[stream]
+
+    def snapshot(self) -> dict:
+        """Return complete public stream measurements, never raw output."""
+        return {name: {"bytes": count, "sha256": self._hashes[name].hexdigest(),
+                       "eof": self._eof[name], "overflow": self._overflow[name]}
+                for name, count in self._counts.items()}
+
+    def receipt(self, run_id: str, identity: dict, argv: list[str], *, ended_bytes: bytes,
+                context_bytes: bytes, public_bytes: bytes) -> bytes:
+        """Encode measurements with the caller's readback of the persisted ending."""
+        ended = live.strict_json(ended_bytes)
+        facts = ended["exit_facts"]
+        _require(set(facts) == set("launcher_exit child_returncode child_signal forced_cleanup stop_reason".split()))
+        audited = list(argv)
+        audited[audited.index("--predict-rpc-url") + 1] = "[REDACTED]"
+        receipt = {"schema_version": "btc5m-child-exit-evidence/1", "run_id": run_id,
+                   "attempt_id": run_id, "candidate_identity": identity, "child_argv": audited,
+                   "context_sha256": _sha(context_bytes),
+                   "public_config_file_sha256": _sha(public_bytes),
+                   **self.snapshot(), "exit_facts": facts}
+        raw = live.canonical(receipt) + b"\n"
+        _require(len(raw) <= 65536)
+        return raw
 
 
 class Rejected(Exception):
@@ -282,6 +350,128 @@ def _old_reads(first: dict, second: dict, summary: dict, proof: dict, orders: li
     _require(_equal({k: v for k, v in left.items() if k not in HISTORY_KEYS},
                     {k: v for k, v in right.items() if k not in HISTORY_KEYS}), HISTORY)
     return expected
+
+
+REUSABLE_RELEASE = "data/reports/2026-12-08-btc5m-reusable-restart/evidence/artifacts.json"
+# Ordinary release depfile/Cargo manifest measured offline; never supplied by S3.
+REUSABLE_RELEASES = {
+    "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db":
+        "d37bcc7890cf362becd47b45bf11685ce802a3afce96e77a9515b6d0e963ef5d",
+}
+REUSABLE_CAUSAL_SOURCES = {
+    "src/main.rs": "7d9e9b28c687a01357bd735d3a7f9c00d98d88a00582cd2dcb0f593718379088",
+    "src/config/controlled_live.rs": "e946ece11ca7687c3e9ba7c66b2a4c362ea20a9b551044d83a3043bfa00eeed6",
+}
+
+
+def qualify_reusable_pre_send(evidence_bytes: dict[str, bytes], artifact_facts: dict, *,
+                             predecessor: dict, activation_bytes: bytes, now: dt.datetime) -> dict:
+    """Qualify one release-bound early exit; grant neither cash nor trading permission.
+
+    The caller reads the unique direct predecessor under its original account lock.
+    Artifact facts are measured from fixed release paths, not operator evidence.
+    """
+    try:
+        return _reusable_bound(evidence_bytes, artifact_facts, predecessor, activation_bytes, now)
+    except (live.LiveInvalid, LookupError, TypeError, ValueError, AttributeError, OverflowError):
+        raise Rejected(HISTORY) from None
+
+
+def _reusable_bound(evidence, artifacts, predecessor, activation_bytes, now):
+    _require(0 < len(evidence) <= 16, HISTORY)
+    _require(all(type(name) is str and not PurePosixPath(name).is_absolute()
+                 and ".." not in PurePosixPath(name).parts and type(raw) is bytes
+                 for name, raw in evidence.items()), HISTORY)
+    run = predecessor["old_run_id"]
+    _require(re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", run) is not None)
+    locations = [name for name in evidence if name.endswith(f"/{run}/started.json")]
+    _require(len(locations) == 1, HISTORY)
+    directory = PurePosixPath(locations[0]).parent
+    root = directory.parent
+    attempt = root / "launch-attempts" / run
+
+    def raw(name, *, base=directory, limit=65536):
+        value = evidence[str(base / name)]
+        _require(len(value) <= limit, HISTORY)
+        return value
+
+    def load(name, *, base=directory, limit=65536):
+        return live.strict_json(raw(name, base=base, limit=limit))
+
+    started, ended, public, context = (load(name, limit=limit) for name, limit in (
+        ("started.json", 1048576), ("ended.json", 1048576),
+        ("public-config.json", 1048576), ("live-context.json", 65536)))
+    live.check_metadata(started, public, context)
+    activation = live.strict_json(activation_bytes)
+    _require(_sha(activation_bytes) == predecessor["old_activation_sha256"])
+    _require(live.candidate_digest(started) == predecessor["old_candidate_digest"])
+    for key in ("run_id", "risk_window_id", "authorization_ref"):
+        _require(started[key] == predecessor["old_" + key])
+    _require(all(activation[key] == context[key] for key in
+                 ("authorization_ref", "risk_window_id", "candidate_digest", "account_identity",
+                  "operations_mode", "gas_policy")))
+    _require(activation["not_before"] == started["started_at"]
+             and activation["deadline_at"] == started["deadline_at"]
+             and _time(started["started_at"]) <= now)
+    _, canonical_root, _ = live_paths(Path(PROD), _time(started["started_at"]), run, Path(PROD / root))
+    _require(str(canonical_root) == str(PROD / root))
+    identity = started["candidate_identity"]
+    binary_sha = identity["binary_sha256"]
+    manifest_raw = evidence[REUSABLE_RELEASE]
+    _require(len(manifest_raw) <= 131072
+             and _sha(manifest_raw) == REUSABLE_RELEASES.get(binary_sha), HISTORY)
+    manifest = live.strict_json(manifest_raw)["polymarket-toolkits"]
+    _require(artifacts["binary"] == (manifest["path"], binary_sha, 0o500)
+             and manifest["sha256"] == binary_sha, HISTORY)
+    inputs = manifest["depfile_inputs"]
+    _require(type(inputs) is dict and 0 < len(inputs) <= 128
+             and artifacts["source_bytes"] <= 4194304, HISTORY)
+    _require(artifacts["sources"] == inputs, HISTORY)
+    for name, digest in REUSABLE_CAUSAL_SOURCES.items():
+        _require(inputs[name] == identity["files"][name] == digest, HISTORY)
+    for name in ("Cargo.toml", "Cargo.lock"):
+        _require(inputs[name] == identity["files"][name], HISTORY)
+    producers = artifacts["producer_sources"]
+    _require(set(producers) == {"tools/predictfun/btc5m_control.py",
+                                "tools/predictfun/btc5m_pre_send_exit_recovery.py"}, HISTORY)
+    _require(all(identity["files"][name] == digest for name, digest in producers.items()), HISTORY)
+    receipt_raw = raw("child-exit-evidence.json")
+    receipt = live.strict_json(receipt_raw)
+    _require(receipt_raw == live.canonical(receipt) + b"\n", HISTORY)
+    _require(set(receipt) == set("schema_version run_id attempt_id candidate_identity child_argv "
+             "context_sha256 public_config_file_sha256 stdout stderr exit_facts".split()), HISTORY)
+    _require(receipt["schema_version"] == "btc5m-child-exit-evidence/1"
+             and receipt["run_id"] == receipt["attempt_id"] == run
+             and _equal(receipt["candidate_identity"], identity)
+             and receipt["context_sha256"] == _sha(raw("live-context.json"))
+             and receipt["public_config_file_sha256"] == _sha(raw("public-config.json", limit=1048576)), HISTORY)
+    dispatch = load("launch-dispatch.json", base=attempt)
+    _require(dispatch["run_id"] == run and dispatch["binary_sha256"] == binary_sha
+             and dispatch["controller_invocations"] == 1 and dispatch["automatic_retry"] is False)
+    _require(_equal(receipt["child_argv"], artifacts["child_argv"]), HISTORY)
+    seed_raw = raw("attempt-reserved.json", base=attempt)
+    seed = live.strict_json(seed_raw)
+    _require(seed_raw == live.canonical(seed) + b"\n" and seed["run_id"] == run)
+    approval = public["manual_restart_1d6a"]
+    _require(approval["schema_version"] == "btc5m-manual-restart/3"
+             and approval["verified_evidence_sha256"] == _sha(seed_raw)
+             and approval["declared_orders"] == artifacts["declared_orders"])
+    _require(raw("public-config.json", base=attempt, limit=1048576)
+             == raw("public-config.json", limit=1048576))
+    exit_facts = dict(launcher_exit=1, child_returncode=1, child_signal=None,
+                      forced_cleanup=False, stop_reason="PROCESS_FAILED")
+    _require(_equal(receipt["exit_facts"], exit_facts), HISTORY)
+    _require(_equal(ended, dict(schema_version=live.SCHEMA_VERSION, run_id=run,
+        audit_complete=False, cash_complete=False, execution_complete=False, takeover_required=True,
+        final_accounting=None, final_event_seq=None, incomplete_detail=None,
+        incomplete_reason="AUDIT_UNAVAILABLE", exit_facts=exit_facts)), HISTORY)
+    for name, count, digest in (("stdout", 0, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            ("stderr", 40, "d35cce7ddc631ae3164b823d1b59046b56ebed41650c51f9ecef06922a2619ad")):
+        _require(_equal(receipt[name], dict(bytes=count, sha256=digest, eof=True, overflow=False)), HISTORY)
+    _require(raw("events.jsonl") == b"" and raw("run-log.txt")
+             == b"[stderr] Error: CONTROLLED_MODE: CONTROL_CHANNEL\n\n", HISTORY)
+    return {"kind": "PRE_NATIVE_CONTROL_CHANNEL_EXIT", "predecessor": dict(predecessor),
+            "source_sha256": {name: _sha(value) for name, value in evidence.items()}}
 
 
 def qualify(evidence: dict[str, bytes], artifacts: dict[str, tuple[str, int]], *,

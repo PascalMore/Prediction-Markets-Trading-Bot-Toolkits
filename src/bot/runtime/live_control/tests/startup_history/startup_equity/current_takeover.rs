@@ -9,9 +9,10 @@ async fn n25_entry_native_probe() {
     let case = std::env::var("N25_RUNTIME_CASE").unwrap_or_else(|_| "current".into());
     let ready_permit = case.starts_with("current-ready-");
     let case = case.replacen("current-ready-", "current-", 1);
-    let runtime = case != "current";
+    let reusable = case.starts_with("current-reusable");
+    let runtime = (case != "current" && !reusable) || case == "current-reusable-runtime";
     let capacity = case.strip_prefix("current-capacity-").map(|count| count.parse::<usize>().unwrap());
-    let (source, entry, cash_facts, hashes) = if let Some(count) = capacity {
+    let (mut source, entry, cash_facts, mut hashes) = if let Some(count) = capacity {
         assert!([32, 40, 41, 50].contains(&count));
         let (source, facts, hashes) = restart::capacity_fixture(50, count, "mixed").await;
         (source, Value::Null, facts, hashes)
@@ -22,6 +23,9 @@ async fn n25_entry_native_probe() {
         let (source, entry, facts, hashes) = crate::service::predict_fun::account::runtime_claims::b25_entry_fixture().await;
         (source, entry, facts, hashes.to_vec())
     };
+    if reusable || std::env::var("RR26_REPLAY_TEST_HISTORY").as_deref() == Ok("1") {
+        (source, hashes) = restart::tests::rr26_history_transport(source, hashes);
+    }
     let identity = source.identity();
     println!("R25_RESPONSE={}", json!({"trading_address":identity.trading_address,
         "signer_address":identity.signer_address,"orders":hashes,"entry":entry}));
@@ -37,8 +41,16 @@ async fn n25_entry_native_probe() {
         let wire: Value = serde_json::from_str(&raw).unwrap();
         let started = chrono::Utc::now();
         let fault = request["fault"].as_str().unwrap_or("");
-        let trader = n25_fault_trader(&source, &hashes, fault);
+        let trader = if reusable {
+            let delta = request["cash_delta_atoms"].as_i64().unwrap_or(0);
+            crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(
+                &source, &hashes, i8::try_from(delta).unwrap())
+        } else { n25_fault_trader(&source, &hashes, fault) };
+        let trader = if reusable && !fault.is_empty() { n25_fault_trader(&trader, &hashes, fault) } else { trader };
+        let signs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let trader = if reusable { restart::n25_on_block(trader, Arc::new(|| {}), signs.clone()) } else { trader };
         let before = cash_facts.rpc_calls.lock().unwrap().len();
+        let before_rest = cash_facts.rest_calls.lock().unwrap().len();
         let (result, seed_receipt, slot_stats) = crate::service::predict_fun::PredictFunTrader::cap25_measure(Box::pin(async {
         let (snapshot, preparation) = if operation == "observe" {
             let settings = RestartReadSettings::from_raw(&raw)?;
@@ -59,7 +71,7 @@ async fn n25_entry_native_probe() {
             let approval = restart::for_live(&raw, &hashes, approved["run_id"].as_str().unwrap(),
                 approved["risk_window_id"].as_str().unwrap(), approved["authorization_ref"].as_str().unwrap())?.unwrap();
             install_restart_entry_context(&trader, params.budget, approval.clone(), &hashes);
-            for delta in if capacity.is_none() { vec![-1, 1] } else { vec![] } {
+            for delta in if capacity.is_none() && !reusable { vec![-1, 1] } else { vec![] } {
                 let broken = crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(&source, &hashes, delta);
                 install_restart_entry_context(&broken, params.budget, approval.clone(), &hashes);
                 if operation == "verify" {
@@ -103,13 +115,22 @@ async fn n25_entry_native_probe() {
                 trader.runtime_account_observation(&[]).await.unwrap();
                 if case == "current-obligations" {
                     n25_nonempty_obligations(&params, &approval).await;
-                } else if runtime && capacity.is_none() {
+                } else if runtime && capacity.is_none() && !reusable {
                     for delta in if ["current-runtime", "current-mixed"].contains(&case.as_str()) { vec![-1, 1] } else { vec![0] } {
                         n25_runtime_consumers(&params, &approval, approved, &hashes, &case, delta, ready_permit).await;
                     }
                 }
-                if capacity.is_none() { n25_loss_and_send(&params, &approval).await; }
-                crate::bot::runtime::live_events::stop_on_lane(&broker, "DEADLINE").unwrap();
+                if capacity.is_none() && !reusable { n25_loss_and_send(&params, &approval).await; }
+                if reusable {
+                    let state = broker.state.lock();
+                    assert!(state.live.attempts.is_empty() && state.live.reservations.is_empty());
+                    assert!(!cash_facts.rest_calls.lock().unwrap().iter().any(|path| path == "/orders"));
+                }
+                if reusable {
+                    broker.state.lock().live.controlled.as_mut().unwrap().stop("DEADLINE", false, chrono::Utc::now());
+                } else {
+                    crate::bot::runtime::live_events::stop_on_lane(&broker, "DEADLINE").unwrap();
+                }
                 let events = crate::bot::runtime::live_events::prepare_final(&mut broker.state.lock(), true).unwrap();
                 crate::bot::runtime::live_events::flush_events(events).unwrap();
                 (snapshot, Value::Null)
@@ -135,13 +156,22 @@ async fn n25_entry_native_probe() {
             "current qualification must not invoke old payment prover");
         let mut value = projection(&snapshot, &hashes, started, chrono::Utc::now());
         if capacity.is_some() {
-            if operation == "seed" { preparation = seed_receipt.expect("original seed must actually emit Current Q1"); }
+            if operation == "seed" { preparation = seed_receipt.clone().expect("original seed must actually emit Current Q1"); }
             let sha = &preparation["current_takeover_facts_sha256"];
             assert!(sha.as_str().is_some());
             assert!(slot_stats["rpc"].as_u64().unwrap() > 0 && slot_stats["rest"].as_u64().unwrap() > 0);
             value["capacity_slot"] = json!({"operation":operation,"stats":slot_stats,
                 "current_takeover_facts":preparation["current_takeover_facts"],"q1_sha256":sha});
             println!("CAP25_SLOT {}", value["capacity_slot"]);
+        }
+        if reusable {
+            assert_eq!(signs.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(!cash_facts.rest_calls.lock().unwrap().iter().any(|path| path == "/orders"));
+            value["reusable_slot"] = json!({"operation":operation,"cash_atoms":snapshot.collateral_atoms.unwrap().to_string(),
+                "stats":slot_stats,"transport_rpc":calls.len()-before,
+                "transport_rest":cash_facts.rest_calls.lock().unwrap().len()-before_rest,
+                "signatures":0,"posts":0,"reserves":0,
+                "seed_preparation":seed_receipt});
         }
         if operation != "seed" { value["restart_preparation"] = preparation; }
         value["test_receipt"] = json!({"operation":operation,"opening_claim_cash":if operation == "seed" {Some("0")} else {None}});

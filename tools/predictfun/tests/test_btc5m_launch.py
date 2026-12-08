@@ -679,7 +679,22 @@ def native_main(tmp_path, monkeypatch, request):
     argv = [value for key, value in vars(args).items()
             if key not in ('params', 'auto_prepare') and value is not None
             for value in ('--' + key.replace('_', '-'), str(value))]
-    root = tmp_path / 'data/reports/current/evidence'
+    # Exercise the unchanged canonical algorithm on a synthetic project tree.
+    # This fixture uses a native test consumer, never the ordinary release ELF.
+    original_bot = control.BOT
+    fixture_bot = tmp_path / original_bot.relative_to(original_bot.parents[4])
+    fixture_bot.mkdir(parents=True)
+    for name in ('src', 'tools', 'docs', 'Cargo.toml', 'Cargo.lock'):
+        (fixture_bot / name).symlink_to(original_bot / name, target_is_directory=(original_bot / name).is_dir())
+    for original, target in ((original_bot.parents[4], tmp_path), (original_bot, fixture_bot)):
+        if (original / '.git').exists():
+            (target / '.git').symlink_to(original / '.git', target_is_directory=(original / '.git').is_dir())
+    monkeypatch.setattr(control, 'BOT', fixture_bot)
+    candidate_binary = Path(os.environ['R25_LIVE_BINARY'])
+    monkeypatch.setattr(control, 'LIVE_BINARY', candidate_binary)
+    monkeypatch.setattr(control, 'LIVE_BINARY_SHA256', __import__('hashlib').sha256(candidate_binary.read_bytes()).hexdigest())
+    today = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+    root = tmp_path / f'data/reports/{today}-btc5m-controlled-paper/evidence'
     argv += ['--evidence-root', str(root)]
     return SimpleNamespace(argv=argv, root=root, config=config, record=record, calls=calls,
                            children=child_calls, collection=collection, old=barrier,
@@ -687,9 +702,137 @@ def native_main(tmp_path, monkeypatch, request):
                            real_run=real_run, cleanup=request.addfinalizer)
 
 
-def test_st25_prewrite_refusal_has_no_production_effects(native_main, monkeypatch):
+@pytest.mark.parametrize('variant', ['default', 'explicit', 'entry-cross', 'handoff-cross', 'explicit-wrong-day'])
+def test_rr26_calendar_original_entry(native_main, monkeypatch, variant):
+    """Keep canonical ROOT/date/argv binding through both UTC+08 day boundaries."""
+    import btc5m_control as control
+    env = native_main
+    initial = dt.datetime.combine(dt.datetime.now(dt.timezone.utc).date(),
+                                  dt.time(15, 59, 59), tzinfo=dt.timezone.utc)
+    clock = {'at': initial}
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock['at'].astimezone(tz)
+    calendar = SimpleNamespace(datetime=Clock, timezone=dt.timezone, timedelta=dt.timedelta)
+    monkeypatch.setattr(launch, 'dt', calendar)
+    monkeypatch.setattr(control, 'datetime', calendar)
+    import btc5m_live_guard as calendar_guard
+    monkeypatch.setattr(calendar_guard, 'dt', calendar)
+    record = json.loads(env.record.read_bytes())
+    def shift(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in ('started_at', 'finished_at'):
+                    value[key] = (initial - dt.timedelta(seconds=1)).isoformat()
+                else:
+                    shift(item)
+        elif isinstance(value, list):
+            for item in value:
+                shift(item)
+    shift(record)
+    env.record.write_text(json.dumps(record))
+    argv = list(env.argv)
+    if variant in ('default', 'entry-cross'):
+        index = argv.index('--evidence-root')
+        del argv[index:index + 2]
+    account = launch.account_identity
+    def fetch_account():
+        if variant in ('entry-cross', 'explicit-wrong-day'):
+            clock['at'] = initial + dt.timedelta(seconds=2)
+        return account()
+    monkeypatch.setattr(launch, 'account_identity', fetch_account)
+    if variant == 'handoff-cross':
+        real_run = control.run
+        def handoff(*args, **kwargs):
+            clock['at'] = initial + dt.timedelta(seconds=2)
+            return real_run(*args, **kwargs)
+        monkeypatch.setattr(control, 'run', handoff)
+    if variant == 'explicit-wrong-day':
+        with pytest.raises(control.Refused) as refused:
+            launch._main(launch.build_parser().parse_args(argv))
+        assert refused.value.reason == 'LIVE_CONTEXT_PATH'
+        assert not env.children and env.activation.read_bytes() == env.old_bytes
+        assert not list(launch.ROOT.glob('data/reports/*/evidence/launch-attempts/*'))
+        return
+    result = launch._main(launch.build_parser().parse_args(argv))
+    assert result['facts']['launcher_exit'] == 0 and len(env.children) == 1
+    command = env.children[0][0]
+    expected = launch.ROOT / ('data/reports/' + (clock['at'] if variant == 'entry-cross' else initial).astimezone(
+        dt.timezone(dt.timedelta(hours=8))).date().isoformat() + '-btc5m-controlled-paper/evidence')
+    assert str(expected / 'btc5m-unattended-live-012/live-context.json') in command
+    attempt = expected / 'launch-attempts/btc5m-unattended-live-012'
+    assert (attempt / 'attempt-reserved.json').is_file() and (attempt / 'launch-dispatch.json').is_file()
+    assert json.loads((expected / 'btc5m-unattended-live-012/started.json').read_bytes())['started_at'] == result['windows']['started_at']
+
+
+@pytest.mark.parametrize('shape', ['missing-evidence', 'double-evidence', 'custom', 'bot-root', 'relative', 'symlink'])
+def test_rr26_path_shape_precedes_secret(native_main, monkeypatch, shape):
+    """Original entry must reject known bad shape without account/secret access."""
+    import btc5m_control as control
+    env = native_main
+    day = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+    canonical = launch.ROOT / f'data/reports/{day}-btc5m-controlled-paper/evidence'
+    paths = {'missing-evidence': canonical.parent, 'double-evidence': canonical / 'evidence',
+             'custom': launch.ROOT / 'data/reports/current/evidence', 'bot-root': control.BOT / f'data/reports/{day}-btc5m-controlled-paper/evidence',
+             'relative': Path('data/reports') / canonical.parent.name / 'evidence'}
+    if shape == 'symlink':
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+        target = launch.ROOT / 'redirected-evidence'
+        target.mkdir()
+        canonical.symlink_to(target, target_is_directory=True)
+        paths['symlink'] = canonical
+    argv = list(env.argv)
+    argv[argv.index('--evidence-root') + 1] = str(paths[shape])
+    calls = []
+    def forbidden(*args, **kwargs):
+        calls.append('secret-or-account')
+        raise AssertionError('path gate was late')
+    monkeypatch.setattr(launch, 'account_identity', forbidden)
+    monkeypatch.setattr(control, 'public_identity', forbidden)
+    with pytest.raises(launch.Refused, match='LIVE_CONTEXT_PATH'):
+        launch._main(launch.build_parser().parse_args(argv))
+    assert calls == [] and not (env.root / 'launch-attempts').exists()
+
+
+def _manual_st25_early_refusal(env, monkeypatch, scenario):
+    """Keep the native consumer, but expect the new manual launcher gate first."""
+    import btc5m_control as control
     from test_btc5m_startup_equity import test_r25_original_launcher_native_read_read_seed
-    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, 'current', 'prewrite')
+    processes, initial = [], []
+    actual_prepare = launch._prepare_startup_equity
+    def prepare(*args, **kwargs):
+        initial.append((env.activation.read_bytes(), copy.deepcopy(env.collection.record)))
+        return actual_prepare(*args, **kwargs)
+    monkeypatch.setattr(launch, '_prepare_startup_equity', prepare)
+    actual_popen = control.subprocess.Popen
+    def popen(*args, **kwargs):
+        process = actual_popen(*args, **kwargs)
+        processes.append(process)
+        return process
+    monkeypatch.setattr(control.subprocess, 'Popen', popen)
+    reason = 'RESTART_APPROVAL_DRIFT' if scenario == 'prewrite' else 'RESTART_APPROVAL_EXPIRED'
+    try:
+        with pytest.raises(launch.Refused, match=reason):
+            test_r25_original_launcher_native_read_read_seed(env, monkeypatch, None, 'current', scenario)
+        assert env.children == []
+        assert env.calls == ([] if scenario == 'prewrite' else ['delete'])
+        assert len(initial) == 1
+        assert (env.activation.read_bytes() != initial[0][0]) == (scenario == 'toctou')
+        assert env.collection.record == (initial[0][1] if scenario == 'prewrite' else None)
+        attempt = env.root / 'launch-attempts/btc5m-unattended-live-012'
+        assert (attempt / 'launch-dispatch.json').exists() == (scenario == 'toctou')
+        if scenario == 'toctou':
+            assert json.loads((attempt / 'launch-dispatch.json').read_bytes())['controller_invocations'] == 1
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+
+
+def test_st25_prewrite_refusal_has_no_production_effects(native_main, monkeypatch):
+    _manual_st25_early_refusal(native_main, monkeypatch, 'prewrite')
 
 
 def test_st25_exact_controller_argv_prewrite(native_main, monkeypatch):
@@ -712,13 +855,63 @@ def test_st25_exact_controller_argv_prewrite(native_main, monkeypatch):
     assert samples[0][1]['entry_utc'] < samples[1][1]['entry_utc']
     assert not samples[0][0]['duration_supplied']
     dispatch = json.loads((env.root / 'launch-attempts/btc5m-unattended-live-012/launch-dispatch.json').read_bytes())
-    assert dispatch['controller_argv'] == calls[0][1] and dispatch['controller_invocations'] == 1
+    audit = calls[0][1].copy()
+    audit[audit.index('--predict-rpc-url') + 1] = '[REDACTED]'
+    assert dispatch['controller_argv'] == audit and dispatch['controller_invocations'] == 1
     assert len(env.children) == 1
 
 
+@pytest.mark.parametrize('rpc_url,exit_code', [
+    ('https://rpc.invalid/v2/synthetic-path-key', 0),
+    ('https://rpc.invalid/?key=synthetic-query-key', 1),
+    ('https://synthetic-user:synthetic-password@rpc.invalid/', 1),
+])
+def test_main_rpc_audit_redacted_only_at_persistence(native_main, monkeypatch, capsys,
+                                                    rpc_url, exit_code):
+    """Real launch files and controller boundary; URL policy remains unchanged."""
+    import btc5m_control as control
+    env = native_main
+    env.argv[env.argv.index('--rpc-url') + 1] = rpc_url
+    orders = ['0x' + letter * 64 for letter in 'abcd']
+    record = json.loads(env.record.read_text())
+    record['reconciliation']['declared_orders'] = orders
+    env.record.write_text(json.dumps(record))
+    for order in orders:
+        env.argv += ['--declared-order', order]
+    controller_calls = []
+    original_run = control.run
+    def controller(command, **kwargs):
+        controller_calls.append(list(command))
+        return original_run(command, **kwargs)
+    monkeypatch.setattr(control, 'run', controller)
+    original_argv = list(env.argv)
+    assert launch.main(env.argv) == exit_code
+    assert env.argv == original_argv and len(controller_calls) == 1
+    command = controller_calls[0]
+    rpc_index = command.index('--predict-rpc-url') + 1
+    assert command[rpc_index] == rpc_url
+    assert [command[index + 1] for index, value in enumerate(command)
+            if value == '--predict-reconciled-order'] == orders
+    dispatch_path = env.root / 'launch-attempts/btc5m-unattended-live-012/launch-dispatch.json'
+    dispatch = json.loads(dispatch_path.read_bytes())
+    expected_audit = command.copy()
+    expected_audit[rpc_index] = '[REDACTED]'
+    assert dispatch['controller_argv'] == expected_audit
+    assert dispatch['controller_invocations'] == 1 and dispatch['automatic_retry'] is False
+    assert len(env.children) == (1 if exit_code == 0 else 0)
+    if env.children:
+        child = env.children[0][0]
+        assert child[child.index('--predict-rpc-url') + 1] == rpc_url
+    output = capsys.readouterr()
+    for value in (rpc_url, 'synthetic-path-key', 'synthetic-query-key',
+                  'synthetic-user', 'synthetic-password'):
+        assert value not in output.out + output.err
+        assert all(value.encode() not in path.read_bytes()
+                   for path in env.root.rglob('*') if path.is_file())
+
+
 def test_st25_controller_entry_rechecks_after_prewrite(native_main, monkeypatch):
-    from test_btc5m_startup_equity import test_r25_original_launcher_native_read_read_seed
-    test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, None, 'current', 'toctou')
+    _manual_st25_early_refusal(native_main, monkeypatch, 'toctou')
 
 
 def test_main_real_files_guard_and_controller_reach_one_no_send_child(native_main):
@@ -781,7 +974,7 @@ def automatic_main(native_main, monkeypatch):
     env = native_main
     previous = env.root / env.old['run_id']
     previous.parent.mkdir(parents=True, exist_ok=True)
-    frames = native_stream('claim_wait::the_real_producer_pays_the_claim_and_the_reader_can_follow_it')
+    frames = native_stream('bot::runtime::live_control::candidate_tests::claim_wait::the_real_producer_pays_the_claim_and_the_reader_can_follow_it')
     started, public, context = metadata(frames[0])
     for value in (started, context):
         value.update(run_id=env.old['run_id'], risk_window_id=env.old['risk_window_id'],
@@ -1183,7 +1376,7 @@ def test_native_order_original_pair_replays_with_frozen_clock(native_order_main,
 
     monkeypatch.setattr(launch, 'dt', SimpleNamespace(datetime=ReplayClock, timezone=dt.timezone))
     monkeypatch.setattr(local_signer, 'reconcile_account', original)
-    args = launch.build_parser().parse_args(env.argv)
+    args = launch.build_parser().parse_args([*env.argv, '--operations-mode', 'unattended'])
     args.declared_order = before[0]['reconciliation']['declared_orders']
     launch.prepare_account(args, env.root / 'launch-attempts/original-pair-replay', {})
     assert len(calls) == 2 and env.native_pair == before
@@ -1833,3 +2026,152 @@ def test_stopped_window_kind_matrix(overrides, expected):
     ended['exit_facts'].update(exit_overrides)
     assert launch._stopped_window_kind(ended, final, ended['final_accounting'],
                                        ended['exit_facts']) == expected
+
+
+def test_rr26_hold_preserved(native_main):
+    """A HOLD predecessor is never cleared by choosing a new run or cash basis."""
+    env = native_main
+    env.collection.record['state'] = 'HOLD'
+    preserved = env.activation.read_bytes(), copy.deepcopy(env.collection.record)
+    assert launch.main(env.argv) == 1
+    assert (env.activation.read_bytes(), env.collection.record) == preserved
+    assert not env.calls and not env.children
+    assert not list(env.root.glob('launch-attempts/*'))
+
+
+def test_current_history_record_a3_and_source_bindings(tmp_path):
+    """Synthetic decoder unit test, not native producer/three-slot acceptance."""
+    import hashlib
+    import btc5m_live_events as live
+    import btc5m_startup_equity as equity
+    from test_btc5m_startup_equity import n25_final, n25_safety, intent
+    now = dt.datetime(2026, 12, 8, 4, 0, tzinfo=dt.timezone.utc)
+    safety = n25_safety(now)
+    activation = b'{"synthetic":"old activation"}\n'
+    safety['old_activation_sha256'] = hashlib.sha256(activation).hexdigest()
+    approval = n25_final(now, safety)[equity.APPROVAL]
+    binding = {key:approval[key] for key in equity.BIND_KEYS}
+    intent_raw = equity.canonical(intent()) + b'\n'
+    frame = equity.bind_observation(intent(), safety, binding, intent_raw, now).frame
+    facts = {'schema_version':'btc5m-current-takeover-facts/1', 'binding':binding,
+        'old_target':{key:safety[key] for key in equity.OLD_KEYS}, 'safety_facts_sha256':equity._sha(safety),
+        'account_facts':{'collateral_atoms':approval['cash_atoms'], 'gas_atoms':'4984148700000000',
+            'positions':[], 'positions_explained':True, 'settled_zero':[], 'retired_history_claims':[], 'open_orders':[]}}
+    prepared = {'phase':'OBSERVATION', 'approval_cash_checked':False,
+        **{key:json.loads(frame)[key] for key in ('intent_sha256', 'safety_facts_sha256')},
+        'context_sha256':hashlib.sha256(frame).hexdigest(), 'current_takeover_facts':facts,
+        'current_takeover_facts_sha256':equity._sha(facts)}
+    first_raw = equity.canonical({'restart_preparation':prepared}) + b'\n'
+    old_guard = {key:safety['old_' + key] for key in
+                 ('run_id', 'risk_window_id', 'authorization_ref', 'candidate_digest')}
+    record = {key:prepared[key] for key in ('intent_sha256', 'context_sha256', 'safety_facts_sha256',
+                                           'current_takeover_facts_sha256')}
+    record.update(source_evidence_sha256=safety['source_evidence_sha256'],
+        first_read_sha256=hashlib.sha256(first_raw).hexdigest(), candidate_identity=binding['candidate_identity'],
+        old_activation_sha256=safety['old_activation_sha256'],
+        old_guard_sha256=hashlib.sha256(live.canonical(old_guard)).hexdigest())
+    seed = {'run_id':binding['run_id'], 'restart_preparation':record}
+    seed_raw = equity.canonical(seed) + b'\n'
+    final = equity.materialize_final(intent(), safety, binding, int(approval['cash_atoms']), prepared,
+                                     hashlib.sha256(seed_raw).hexdigest(), now)
+    approval = final[equity.APPROVAL]
+    started = {key:approval[key] for key in
+               ('run_id', 'risk_window_id', 'authorization_ref', 'started_at', 'deadline_at', 'operations_mode')}
+    started['candidate_identity'] = binding['candidate_identity']
+    argv = ['--config', str(tmp_path / 'public-config.json')]
+    for option, key in (('--run-id','run_id'), ('--risk-window-id','risk_window_id'),
+                        ('--authorization-ref','authorization_ref'), ('--deadline-at','deadline_at')):
+        argv += [option, approval[key]]
+    argv += ['--predict-reconciled-order', safety['declared_orders'][0]]
+    dispatch = {'run_id':binding['run_id'], 'binary_sha256':binding['candidate_identity']['binary_sha256'],
+                'controller_argv':argv}
+    sources = {'account-read-config.json':intent_raw, 'reconciliation-pass-1.json':first_raw,
+               'launch-dispatch.json':live.canonical(dispatch) + b'\n',
+               'barrier-before-rotation.json':live.canonical(old_guard) + b'\n',
+               'superseded-activation.json':activation}
+    for name, raw in sources.items():
+        (tmp_path / name).write_bytes(raw)
+    orders, actual = launch._current_history_record(final, started, seed, seed_raw, tmp_path)
+    assert orders == safety['declared_orders'] and actual == sources
+    assert 'declared_orders' not in seed
+    for key in ('first_read_sha256', 'old_guard_sha256', 'old_activation_sha256', 'current_takeover_facts_sha256'):
+        bad = copy.deepcopy(seed)
+        bad['restart_preparation'][key] = 'f' * 64
+        bad_raw = equity.canonical(bad) + b'\n'
+        broken = copy.deepcopy(final)
+        broken[equity.APPROVAL]['verified_evidence_sha256'] = hashlib.sha256(bad_raw).hexdigest()
+        with pytest.raises(launch.Refused, match='HISTORY_IDENTITY'):
+            launch._current_history_record(broken, started, bad, bad_raw, tmp_path)
+
+
+@pytest.mark.parametrize('stage', ['read1', 'read2', 'activate', 'rotate', 'dispatch'])
+@pytest.mark.parametrize('material', ['safety', 'guard', 'activation', 'candidate', 'source', 'expiry', 'orders'])
+def test_rr26_manual_common_rechecks(monkeypatch, request, stage, material):
+    """Original entry checks common inputs at each write, independent of N/E."""
+    import hashlib
+    import btc5m_control as control
+    import btc5m_live_events as live
+    import btc5m_live_guard as guard
+    from test_btc5m_reusable_restart import manual_environment, run_successor
+    token = 'rr26-common-' + hashlib.sha256(request.node.nodeid.encode()).hexdigest()[:14]
+    generator = manual_environment(monkeypatch, token)
+    env = next(generator)
+    old_activation = guard.ACTIVATION_PATH.read_bytes()
+    fired = []
+    try:
+        actual = launch.launch
+        def check(*args, **kwargs):
+            key = {'activate':'write_activation', 'rotate':'rotate_barrier', 'dispatch':'controller'}.get(stage)
+            if key:
+                callback = kwargs[key]
+                def writing(*arguments, **keywords):
+                    mutate()
+                    return callback(*arguments, **keywords)
+                kwargs[key] = writing
+            return actual(*args, **kwargs)
+        def mutate():
+            if not fired:
+                fired.append(True)
+                if material == 'guard':
+                    env.collection.record = {**(env.collection.record or {}), 'state':'CONFLICT'}
+                elif material == 'activation':
+                    guard.ACTIVATION_PATH.write_bytes(guard.ACTIVATION_PATH.read_bytes() + b'\n')
+                elif material == 'candidate':
+                    identity = control.public_identity
+                    def changed(*arguments, **keywords):
+                        result = identity(*arguments, **keywords)
+                        result['binary_sha256'] = 'f' * 64
+                        return result
+                    monkeypatch.setattr(control, 'public_identity', changed)
+                else:
+                    source = env.root / (token + '-b-safety') / 'attempt-reserved.json'
+                    value = live.strict_json(source.read_bytes())
+                    if material == 'source':
+                        (source.parent / 'operator.json').write_bytes(b'{}\n')
+                    elif material == 'expiry':
+                        value['expires_at'] = value['not_before']
+                    elif material == 'orders':
+                        value['declared_orders'] = ['0x' + 'f' * 64]
+                    else:
+                        value['operator_confirmation']['subject'] = 'synthetic-changed-operator'
+                    source.write_bytes(live.canonical(value) + b'\n')
+        monkeypatch.setattr(launch, 'launch', check)
+        actual_fresh = launch._restart_fresh
+        def fresh(*args, **kwargs):
+            value = actual_fresh(*args, **kwargs)
+            if stage == {'observe':'read1', 'verify':'read2'}.get(value.get('reusable_slot', {}).get('operation')):
+                mutate()
+            return value
+        monkeypatch.setattr(launch, '_restart_fresh', fresh)
+        expected = {'guard':'BARRIER_DRIFT', 'activation':'ACTIVATION_DRIFT',
+                    'candidate':'RESTART_APPROVAL_DRIFT', 'safety':'RESTART_APPROVAL_DRIFT',
+                    'source':'RESTART_APPROVAL_DRIFT', 'expiry':'RESTART_APPROVAL_EXPIRED',
+                    'orders':'DECLARED_ORDERS_MISMATCH'}[material]
+        with pytest.raises(launch.Refused, match=expected):
+            run_successor(env, monkeypatch, token + '-b', 0)
+        assert fired and 'seed' not in env.calls
+        assert env.calls.count('rotate') == (1 if stage == 'dispatch' else 0)
+        assert (guard.ACTIVATION_PATH.read_bytes() != old_activation) == (stage in ('rotate','dispatch') or material == 'activation')
+        assert len(env.bridges[-1].receipts) == (1 if stage == 'read1' else 2)
+    finally:
+        generator.close()

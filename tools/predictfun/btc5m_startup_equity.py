@@ -251,7 +251,8 @@ def validate_safety(safety: dict[str, Any], now: dt.datetime) -> None:
 def _scope(outer: dict[str, Any], now: dt.datetime) -> None:
     for key in ("old_run_id", "old_risk_window_id", "old_authorization_ref", "deployment_id"):
         _id(outer[key])
-    _require(outer["old_run_id"] == OLD_RUN)
+    if outer["schema_version"] not in ("btc5m-restart-safety-facts/3", FINAL_SCHEMAS[1]):
+        _require(outer["old_run_id"] == OLD_RUN)
     for key in ("old_candidate_digest", "old_activation_sha256"):
         _digest(outer[key])
     _account(outer["account_identity"])
