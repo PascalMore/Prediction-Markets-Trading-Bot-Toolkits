@@ -768,6 +768,7 @@ impl PredictFunTrader {
         use reqwest::Method;
         let identity = self.identity();
         let result: anyhow::Result<RuntimeAccountObservation> = async {
+            let mut recovery_guard = current_takeover::RecoveryGuard::for_context(self);
             // Positions populate the market cache used by declared-order history.
             // Keep other legs concurrent, and keep the original error priority.
             let position_history = async {
@@ -933,7 +934,7 @@ impl PredictFunTrader {
             // Recheck the whole batch: an earlier owner must not race a later await.
             self.commit_at_claim_read_generation(closed.unwrap_or_default(), &mut || Ok(()))?;
             if closed.is_none() {
-                current_takeover::qualify(&chain, &history.totals, &mut explanation,
+                current_takeover::qualify(&chain, &history.totals, &history.recovery_orders, &mut explanation,
                     &positions, &open_orders, collateral_atoms, gas_atoms).await?;
                 startup_settlement::qualify_cold_read(&chain, &history.totals, &mut explanation,
                     &positions, &open_orders, collateral_atoms).await?;
@@ -978,6 +979,7 @@ impl PredictFunTrader {
                     slot.borrow_mut().evidence = Some(chain.cash_anchor(collateral_atoms).map(|anchor| (anchor, None)));
                 });
             }
+            recovery_guard.disarm();
             Ok(observation)
         }.await.map_err(|error| {
             if error.is::<CashObservationPending>() || error.is::<PositionLag>() { return error; }

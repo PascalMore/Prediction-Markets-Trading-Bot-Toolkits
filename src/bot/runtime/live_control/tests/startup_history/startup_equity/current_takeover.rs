@@ -10,9 +10,13 @@ async fn n25_entry_native_probe() {
     let ready_permit = case.starts_with("current-ready-");
     let case = case.replacen("current-ready-", "current-", 1);
     let reusable = case.starts_with("current-reusable");
-    let runtime = (case != "current" && !reusable) || case == "current-reusable-runtime";
+    let recovery = case == "current-recovery";
+    let runtime = !recovery && ((case != "current" && !reusable) || case == "current-reusable-runtime");
     let capacity = case.strip_prefix("current-capacity-").map(|count| count.parse::<usize>().unwrap());
-    let (mut source, entry, cash_facts, mut hashes) = if let Some(count) = capacity {
+    let (mut source, entry, cash_facts, mut hashes) = if recovery {
+        let (source,hashes,facts,_) = crate::service::predict_fun::PredictFunTrader::r27_archived_fixture("").await;
+        (source,Value::Null,facts,hashes)
+    } else if let Some(count) = capacity {
         assert!([32, 40, 41, 50].contains(&count));
         let (source, facts, hashes) = restart::capacity_fixture(50, count, "mixed").await;
         (source, Value::Null, facts, hashes)
@@ -41,7 +45,14 @@ async fn n25_entry_native_probe() {
         let wire: Value = serde_json::from_str(&raw).unwrap();
         let started = chrono::Utc::now();
         let fault = request["fault"].as_str().unwrap_or("");
-        let trader = if reusable {
+        let mut recovery_calls = None;
+        let trader = if recovery {
+            let (trader,declared,_,calls) = crate::service::predict_fun::PredictFunTrader::r27_archived_fixture(fault).await;
+            recovery_calls = Some(calls);
+            assert_eq!(declared,hashes);
+            assert_eq!(trader.identity(),identity,"each cold slot retains the archived public identity");
+            trader
+        } else if reusable {
             let delta = request["cash_delta_atoms"].as_i64().unwrap_or(0);
             crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(
                 &source, &hashes, i8::try_from(delta).unwrap())
@@ -51,17 +62,20 @@ async fn n25_entry_native_probe() {
         let trader = if reusable { restart::n25_on_block(trader, Arc::new(|| {}), signs.clone()) } else { trader };
         let before = cash_facts.rpc_calls.lock().unwrap().len();
         let before_rest = cash_facts.rest_calls.lock().unwrap().len();
-        let (result, seed_receipt, slot_stats) = crate::service::predict_fun::PredictFunTrader::cap25_measure(Box::pin(async {
+        let (result, seed_receipt, mut slot_stats) = crate::service::predict_fun::PredictFunTrader::cap25_measure(Box::pin(async {
         let (snapshot, preparation) = if operation == "observe" {
             let settings = RestartReadSettings::from_raw(&raw)?;
+
             let frame = request["frame"].as_str().unwrap();
             let observation = restart::RestartObservation::from_frame(&raw, frame.as_bytes(), &hashes,
                 Path::new(config), Path::new(output), started)?;
+
             let budget = crate::config::run_parameters::StartupEquityIntent::from_raw(&raw).unwrap().budget;
             let reader = restart::ReadOnlyRestartReader::from_fixture(settings, observation.clone(), trader, RunContext {
                 confirmation:None, reconciled_orders:hashes.to_vec(), rpc_url:Some(parse_rpc_url("https://synthetic.invalid").unwrap()),
                 budget_atoms:Some(budget), restart_approval:None, restart_observation:Some(observation),
             })?;
+
             let read = reader.observe().await?;
             assert_eq!(read.preparation()["approval_cash_checked"], false);
             (read.snapshot().clone(), read.preparation().clone())
@@ -71,7 +85,7 @@ async fn n25_entry_native_probe() {
             let approval = restart::for_live(&raw, &hashes, approved["run_id"].as_str().unwrap(),
                 approved["risk_window_id"].as_str().unwrap(), approved["authorization_ref"].as_str().unwrap())?.unwrap();
             install_restart_entry_context(&trader, params.budget, approval.clone(), &hashes);
-            for delta in if capacity.is_none() && !reusable { vec![-1, 1] } else { vec![] } {
+            for delta in if capacity.is_none() && !reusable && !recovery { vec![-1, 1] } else { vec![] } {
                 let broken = crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(&source, &hashes, delta);
                 install_restart_entry_context(&broken, params.budget, approval.clone(), &hashes);
                 if operation == "verify" {
@@ -120,8 +134,8 @@ async fn n25_entry_native_probe() {
                         n25_runtime_consumers(&params, &approval, approved, &hashes, &case, delta, ready_permit).await;
                     }
                 }
-                if capacity.is_none() && !reusable { n25_loss_and_send(&params, &approval).await; }
-                if reusable {
+                if capacity.is_none() && !reusable && !recovery { n25_loss_and_send(&params, &approval).await; }
+                if reusable || recovery {
                     let state = broker.state.lock();
                     assert!(state.live.attempts.is_empty() && state.live.reservations.is_empty());
                     assert!(!cash_facts.rest_calls.lock().unwrap().iter().any(|path| path == "/orders"));
@@ -143,6 +157,9 @@ async fn n25_entry_native_probe() {
             Err(error) => {
                 assert!(!fault.is_empty(), "unexpected refusal: {error:#}");
                 assert!(!Path::new(output).exists(), "a failed read must not publish a receipt");
+                if let Some(calls) = &recovery_calls {
+                    assert!(!calls.lock().iter().any(|call| call == "SIGN_FORBIDDEN" || call == "WRITE_FORBIDDEN"));
+                }
                 assert!(!cash_facts.rest_calls.lock().unwrap().iter().any(|path| path == "/orders"));
                 println!("R25_RESPONSE={}", json!({"refused":format!("{error:#}")}));
                 std::io::stdout().flush().unwrap();
@@ -150,7 +167,7 @@ async fn n25_entry_native_probe() {
             }
         };
         assert!(snapshot.complete && snapshot.positions_explained && snapshot.positions.is_empty() && snapshot.open_orders.is_empty());
-        if !runtime { assert!(!snapshot.claimed_win.is_empty(), "nonempty terminal history, no historical payment proof"); }
+        if !runtime && !recovery { assert!(!snapshot.claimed_win.is_empty(), "nonempty terminal history, no historical payment proof"); }
         let calls = cash_facts.rpc_calls.lock().unwrap();
         assert!(!calls[before..].iter().any(|method| ["eth_getBlockReceipts", "eth_getCode"].contains(&method.as_str())),
             "current qualification must not invoke old payment prover");
@@ -164,7 +181,16 @@ async fn n25_entry_native_probe() {
                 "current_takeover_facts":preparation["current_takeover_facts"],"q1_sha256":sha});
             println!("CAP25_SLOT {}", value["capacity_slot"]);
         }
-        if reusable {
+        if reusable || recovery {
+            if let Some(calls) = &recovery_calls {
+                let calls = calls.lock();
+                assert!(!calls.iter().any(|call| call == "SIGN_FORBIDDEN" || call == "WRITE_FORBIDDEN"));
+                for hash in &hashes { assert!(calls.iter().any(|call| call == &format!("/orders/{hash}")), "full cold history {hash}"); }
+                slot_stats["rpc"] = json!(calls.iter().filter(|call| call.starts_with("RPC:")).count());
+                slot_stats["rest"] = json!(calls.iter().filter(|call| call.starts_with('/')).count());
+                slot_stats["history_orders"] = json!(hashes.len());
+                slot_stats["cache_hits"] = json!(0);
+            }
             assert_eq!(signs.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert!(!cash_facts.rest_calls.lock().unwrap().iter().any(|path| path == "/orders"));
             value["reusable_slot"] = json!({"operation":operation,"cash_atoms":snapshot.collateral_atoms.unwrap().to_string(),
@@ -172,6 +198,11 @@ async fn n25_entry_native_probe() {
                 "transport_rest":cash_facts.rest_calls.lock().unwrap().len()-before_rest,
                 "signatures":0,"posts":0,"reserves":0,
                 "seed_preparation":seed_receipt});
+        }
+        if recovery {
+            assert!(slot_stats["rpc"].as_u64().unwrap() > 0 && slot_stats["rest"].as_u64().unwrap() > 0);
+            let proof = if operation == "seed" { &value["reusable_slot"]["seed_preparation"] } else { &preparation };
+            assert!(proof["recovery_result"]["business_facts_sha256"].as_str().is_some());
         }
         if operation != "seed" { value["restart_preparation"] = preparation; }
         value["test_receipt"] = json!({"operation":operation,"opening_claim_cash":if operation == "seed" {Some("0")} else {None}});

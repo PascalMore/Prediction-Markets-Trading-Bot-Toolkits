@@ -13,7 +13,7 @@ import math
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 POLICY = "startup_equity_percent_v1"
 APPROVAL = "manual_restart_1d6a"
@@ -29,7 +29,8 @@ NEW_KEYS = set("schema_version loss_policy max_loss_bps budget_atoms operations_
 SAFETY_KEYS = OLD_KEYS | set("schema_version takeover_ref account_identity deployment_id asset declared_orders not_before expires_at known_entrances_not_concurrent old_loss_latched other_hard_stop occupancy_known_clear funds_ownership_confirmed source_evidence_sha256 startup_settlement_evidence".split())
 CURRENT_SAFETY_KEYS = (SAFETY_KEYS - {"startup_settlement_evidence"}) | {"operator_confirmation"}
 CURRENT_NEW_KEYS = (NEW_KEYS - {"startup_settlement_evidence", "startup_settlement_facts_sha256"}) | {"current_takeover_evidence", "current_takeover_facts_sha256"}
-FINAL_SCHEMAS = ("btc5m-manual-restart/2", "btc5m-manual-restart/3")
+FINAL_SCHEMAS = ("btc5m-manual-restart/2", "btc5m-manual-restart/3", "btc5m-manual-restart/4")
+RECOVERY_KEYS = {"recovery_input", "recovery_input_sha256", "recovery_facts_sha256"}
 CONFIRMATION_SCOPE = "CURRENT_FUNDS_KNOWN_ENTRANCES_TERMINAL_OBLIGATIONS"
 
 
@@ -41,6 +42,183 @@ def _require(condition: bool, code: str = "RESTART_APPROVAL_DRIFT") -> None:
 def canonical(value: Any) -> bytes:
     """Original canonical JSON identity (no LF)."""
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()
+
+
+# Finite old-producer recognition, established from the archived old-commit blobs.
+# These digests describe the predecessor; they never pin the current recovery candidate.
+OLD_PRODUCER_FILES = {
+    "src/service/predict_fun/controlled.rs": "eb85d5a4a5b44ab078c09864d9b6ca9da0238708dc606b9ae4669b7e8eb96abc",
+    "src/bot/runtime/live_accounting.rs": "b2913ddf83dd52c4494f3215a9ffe8f777af501f9281f9a9f8d5e1ff443e4a89",
+    "src/bot/runtime/live_control.rs": "a2b657ab92bea5472807ddde5987f70b1a3050734ed31c3f38e71479e80422b8",
+    "src/bot/runtime/live_events.rs": "eac8542874744704b12d365d5188c8f578bc2e7cbcb022176f7a36dd56f85521",
+    "src/bot/runtime/live/order_wait.rs": "2999aea83f287678661e5e2e9a8300fba9e64e17a25480a39fcae3174ea84214",
+    "src/bin/btc5m_reconcile.rs": "03b0443f91400f9544a0ac13942df4b51cab9b1fd0d1f0a96ed2c94dd3d55c5f",
+    "tools/predictfun/btc5m_live_events.py": "3f6364c6ba1f78746e44b7fcdac956b285f977664c98055afee5dab77a11bc66",
+}
+OLD_WRAPPER_FILES = {
+    "tools/predictfun/btc5m_control.py": "48ef5d62ff5614811241dc016097008faca008ff61a80f3b74dd4e5310e62be3",
+    "tools/predictfun/btc5m_launch.py": "6b11f58b6190e18c27537e90076161c54d3f67cd9787fc413c8c3f8f45f6b5a1",
+}
+OLD_TEST_INDEX = {
+    "src/bot/runtime/live_control/tests.rs",
+    "src/bot/runtime/live_control/tests/r16_diagnostics.rs",
+    "tools/predictfun/tests/test_btc5m_r16_integrated.py",
+}
+OLD_PIN_INDEX = (set(OLD_PRODUCER_FILES) - {
+    "src/service/predict_fun/controlled.rs", "src/bot/runtime/live_accounting.rs",
+    "src/bin/btc5m_reconcile.rs",
+}) | {"tools/predictfun/btc5m_control.py"} | OLD_TEST_INDEX
+
+
+def recognize_old_producer(started: dict[str, Any], source_pins: dict[str, Any]) -> dict[str, str]:
+    """Check the finite predecessor identity; boolean indexes establish no proof.
+
+    Return the original recorded digests for audit, including existence-only test
+    indexes and the two recorded wrappers. Do not read Git or the current source.
+    """
+    import btc5m_live_events as live
+    reason = "UNRECOGNIZED_OLD_PRODUCER"
+    identity = started.get("candidate_identity")
+    _require(type(identity) is dict, reason)
+    identity = cast(dict[str, Any], identity)
+    _keys(identity, {"main_head", "bot_head", "binary_sha256", "files"})
+    _require(identity["main_head"] == "8d43df86426412f5c255e7f5efc2e5c40f2855a6"
+             and identity["bot_head"] == "618b99d74540dc2f4f219eb58137d055c4f8d701"
+             and identity["binary_sha256"] == "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db"
+             and live.candidate_digest(started) == "c3d5f7c8263c93c96e56dba7806954280baf772dab2acebb38531de99c9f1d48", reason)
+    files = identity["files"]
+    _require(type(files) is dict, reason)
+    for path, digest in {**OLD_PRODUCER_FILES, **OLD_WRAPPER_FILES}.items():
+        _require(files.get(path) == digest, reason)
+    for path in OLD_TEST_INDEX:
+        _require(path in files and type(files[path]) is str and re.fullmatch(r"[0-9a-f]{64}", files[path]) is not None, reason)
+    _require(type(source_pins) is dict and type(source_pins.get("files")) is list, reason)
+    paths = []
+    for row in source_pins["files"]:
+        _require(type(row) is dict and type(row.get("path")) is str, reason)
+        # run_pinned/sha_match are deliberately neither hashes nor evidence.
+        paths.append(row["path"])
+    _require(len(paths) == len(set(paths)) and set(paths) == OLD_PIN_INDEX, reason)
+    return {path: files[path] for path in sorted(set(OLD_PRODUCER_FILES) | set(OLD_WRAPPER_FILES) | OLD_TEST_INDEX)}
+
+
+def recovery_declaration(public_config: dict[str, Any], events: list[dict[str, Any]]) -> list[str]:
+    """Derive all declared history in original order plus first accepted new hashes.
+
+    The caller must first validate metadata and stage the entire accepted stream.
+    This function compares case-insensitive hash identity without repairing bytes.
+    """
+    approval = public_config.get(APPROVAL)
+    _require(type(approval) is dict, "DECLARED_ORDERS_MISMATCH")
+    approval = cast(dict[str, Any], approval)
+    history = approval.get("declared_orders")
+    _require(type(history) is list and bool(history), "DECLARED_ORDERS_MISMATCH")
+    history = cast(list[Any], history)
+    result, seen, owners = [], set(), {}
+    for value in history:
+        _require(type(value) is str and re.fullmatch(r"0x[0-9a-fA-F]{64}", value) is not None, "DECLARED_ORDERS_MISMATCH")
+        _require(value.lower() not in seen, "DECLARED_ORDERS_MISMATCH")
+        result.append(value)
+        seen.add(value.lower())
+    for event in events:
+        if event["event_kind"] not in ("order", "execution"):
+            continue
+        payload = event["payload"]
+        value = payload["signed_hash"]
+        if value is None:
+            continue
+        _require(type(value) is str and re.fullmatch(r"0x[0-9a-fA-F]{64}", value) is not None, "DECLARED_ORDERS_MISMATCH")
+        owner = (payload["candidate_id"], payload["attempt_id"], event["market_id"], event["token"])
+        previous = owners.setdefault(value.lower(), (value, owner))
+        _require(previous == (value, owner), "DECLARED_ORDERS_MISMATCH")
+        if value.lower() not in seen:
+            seen.add(value.lower())
+            result.append(value)
+    return result
+
+
+RECOVERY_INPUT_KEYS: set[str] = set("schema_version safety_facts_sha256 binding candidate_identity predecessor source_root sources accepted_seq unresolved".split())
+RECOVERY_ROLES: set[str] = set("started public_config live_context ended events stop_output source_pins old_activation".split())
+RECOVERY_CONSTRAINT_KEYS: set[str] = set("candidate_id attempt_id signed_hash market_id token prepared_seq send_permit_seq request_gross_atoms max_cash_atoms min_net_shares_atoms expires_at removal_locked_until accounting known_execution".split())
+
+
+def _reports_path(value: Any) -> str:
+    _require(type(value) is str and 0 < len(value) <= 240 and not value.startswith("/")
+             and "\\" not in value and "\x00" not in value
+             and all(part not in ("", ".", "..") for part in value.split("/")))
+    return value
+
+
+def validate_recovery_input(value: dict[str, Any], safety: dict[str, Any],
+                            binding: dict[str, Any]) -> None:
+    """Validate a bounded untrusted request, not its source authority or finality."""
+    import btc5m_live_events as live
+    _keys(value, RECOVERY_INPUT_KEYS)
+    _require(value["schema_version"] == "btc5m-unknown-recovery-input/1"
+             and safety["schema_version"] == "btc5m-restart-safety-facts/3"
+             and value["safety_facts_sha256"] == _sha(safety) and value["binding"] == binding
+             and len(canonical(value) + b"\n") <= 32768)
+    _keys(binding, BIND_KEYS)
+    candidate = value["candidate_identity"]
+    _keys(candidate, {"main_head", "bot_head", "binary_sha256", "files"})
+    for key in ("main_head", "bot_head"):
+        _require(type(candidate[key]) is str and re.fullmatch(r"[0-9a-f]{40}", candidate[key]) is not None)
+    _digest(candidate["binary_sha256"])
+    _require(binding["candidate_identity"] == {"binary_sha256":candidate["binary_sha256"]})
+    _require(type(candidate["files"]) is dict and 0 < len(candidate["files"]) <= 1000)
+    for path, digest in candidate["files"].items():
+        _reports_path(path)
+        _digest(digest)
+    _keys(value["predecessor"], OLD_KEYS | {"old_guard_sha256"})
+    _require(all(value["predecessor"][key] == safety[key] for key in OLD_KEYS))
+    _digest(value["predecessor"]["old_guard_sha256"])
+    _reports_path(value["source_root"])
+    sources = value["sources"]
+    _require(type(sources) is list and len(sources) == len(RECOVERY_ROLES))
+    sources = cast(list[dict[str, Any]], sources)
+    roles, paths = set(), set()
+    for source in sources:
+        _keys(source, {"role", "path", "sha256"})
+        _require(source["role"] in RECOVERY_ROLES and source["role"] not in roles)
+        roles.add(source["role"])
+        path = _reports_path(source["path"])
+        _require(path not in paths)
+        paths.add(path)
+        _digest(source["sha256"])
+        if source["role"] == "old_activation":
+            _require(source["sha256"] == safety["old_activation_sha256"])
+    accepted = _integer(value["accepted_seq"], 1, 16384)
+    rows = value["unresolved"]
+    _require(type(rows) is list and bool(rows))
+    rows = cast(list[dict[str, Any]], rows)
+    hashes, owners = [], set()
+    for row in rows:
+        _keys(row, RECOVERY_CONSTRAINT_KEYS)
+        for key in ("candidate_id", "attempt_id", "market_id", "token"):
+            live._scalar(row[key], "id")
+        live._scalar(row["signed_hash"], "hash")
+        _require(row["signed_hash"] in safety["declared_orders"])
+        owner = (row["candidate_id"], row["attempt_id"])
+        _require(owner not in owners)
+        owners.add(owner)
+        hashes.append(row["signed_hash"])
+        _require(_integer(row["prepared_seq"], 1, accepted) < _integer(row["send_permit_seq"], 1, accepted))
+        for key in ("request_gross_atoms", "max_cash_atoms", "min_net_shares_atoms"):
+            _require(_decimal(row[key]) > 0)
+        _require(_decimal(row["min_net_shares_atoms"]) <= _decimal(row["request_gross_atoms"]))
+        _time(row["expires_at"], millis=True)
+        if row["removal_locked_until"] is not None:
+            _time(row["removal_locked_until"], millis=True)
+        live.check_accounting(row["accounting"])
+        _require(row["accounting"]["loss_latched"] is False and row["accounting"]["status"] != "CONFLICT"
+                 and row["accounting"]["reason"] != "FACT_CONFLICT")
+        _require(type(row["known_execution"]) is list and len(row["known_execution"]) <= accepted)
+        for event in cast(list[dict[str, Any]], row["known_execution"]):
+            checked = live.validate_live_event(event)
+            _require(checked["event_kind"] == "execution" and checked["event_seq"] <= accepted
+                     and checked["payload"]["signed_hash"] == row["signed_hash"]
+                     and checked["payload"]["attempt_id"] == row["attempt_id"])
+    _require(hashes == sorted(hashes) and len({item.lower() for item in hashes}) == len(hashes))
 
 
 def _sha(value: Any) -> str:
@@ -251,7 +429,7 @@ def validate_safety(safety: dict[str, Any], now: dt.datetime) -> None:
 def _scope(outer: dict[str, Any], now: dt.datetime) -> None:
     for key in ("old_run_id", "old_risk_window_id", "old_authorization_ref", "deployment_id"):
         _id(outer[key])
-    if outer["schema_version"] not in ("btc5m-restart-safety-facts/3", FINAL_SCHEMAS[1]):
+    if outer["schema_version"] not in ("btc5m-restart-safety-facts/3", *FINAL_SCHEMAS[1:]):
         _require(outer["old_run_id"] == OLD_RUN)
     for key in ("old_candidate_digest", "old_activation_sha256"):
         _digest(outer[key])
@@ -270,8 +448,9 @@ def validate_final(data: dict[str, Any], now: dt.datetime | None = None) -> dict
     """Validate all final bindings, returning complete exact native money inputs."""
     _require(classify_public_run(data) == "FINAL", "RESTART_APPROVAL_REQUIRED")
     approval = data[APPROVAL]
-    current = approval["schema_version"] == FINAL_SCHEMAS[1]
-    _keys(approval, BASE_KEYS | (CURRENT_NEW_KEYS if current else NEW_KEYS))
+    current = approval["schema_version"] in FINAL_SCHEMAS[1:]
+    recovery = approval["schema_version"] == FINAL_SCHEMAS[2]
+    _keys(approval, BASE_KEYS | (CURRENT_NEW_KEYS if current else NEW_KEYS) | (RECOVERY_KEYS if recovery else set[str]()))
     started = _time(approval["started_at"], millis=True)
     deadline = _time(approval["deadline_at"], millis=True)
     _scope(approval, started if now is None else now)
@@ -304,6 +483,10 @@ def validate_final(data: dict[str, Any], now: dt.datetime | None = None) -> dict
         _require(type(safety) is dict and safety.get("schema_version") == "btc5m-restart-safety-facts/3")
         validate_safety(safety, started if now is None else now)
         _require(all(safety[key] == approval[key] for key in BASE_KEYS & CURRENT_SAFETY_KEYS))
+        if recovery:
+            validate_recovery_input(approval["recovery_input"], safety, {key:approval[key] for key in BIND_KEYS})
+            _require(approval["recovery_input_sha256"] == _sha(approval["recovery_input"]))
+            _digest(approval["recovery_facts_sha256"])
         for key in ("cash_atoms", "remaining_loss_atoms", "budget_atoms"):
             _decimal(approval[key])
     else:
@@ -318,7 +501,8 @@ class RestartObservationIntent:
 
 
 def bind_observation(data: dict[str, Any], safety: dict[str, Any], binding: dict[str, Any],
-                     intent_bytes: bytes, now: dt.datetime) -> RestartObservationIntent:
+                     intent_bytes: bytes, now: dt.datetime, *,
+                     recovery_input: dict[str, Any] | None = None) -> RestartObservationIntent:
     """Bind the original intent and current operator facts before read1."""
     parse_intent(data)
     validate_safety(safety, now)
@@ -332,6 +516,9 @@ def bind_observation(data: dict[str, Any], safety: dict[str, Any], binding: dict
     _require(intent_bytes == canonical(data) + b"\n")
     frame = {"kind": "btc5m-startup-observation/2" if safety["schema_version"] == "btc5m-restart-safety-facts/3" else "btc5m-startup-observation/1", "intent_sha256": hashlib.sha256(intent_bytes).hexdigest(),
              "safety_facts_sha256": _sha(safety), "safety_facts": safety, "binding": binding}
+    if recovery_input is not None:
+        validate_recovery_input(recovery_input, safety, binding)
+        frame.update(kind="btc5m-startup-observation/3", recovery_input=recovery_input)
     encoded = canonical(frame) + b"\n"
     _require(len(encoded) <= 65536)
     return RestartObservationIntent(encoded)
@@ -340,8 +527,8 @@ def bind_observation(data: dict[str, Any], safety: dict[str, Any], binding: dict
 def verify_preparation(value: dict[str, Any], phase: str, *, frame: bytes | None = None,
                        approval: dict[str, Any] | None = None) -> dict[str, Any]:
     """Verify the full native facts and their two distinct canonical LF digests."""
-    if ((frame is not None and json.loads(frame).get("kind") == "btc5m-startup-observation/2")
-            or (approval is not None and approval.get("schema_version") == FINAL_SCHEMAS[1])):
+    if ((frame is not None and json.loads(frame).get("kind") in ("btc5m-startup-observation/2", "btc5m-startup-observation/3"))
+            or (approval is not None and approval.get("schema_version") in FINAL_SCHEMAS[1:])):
         return _verify_current_preparation(value, phase, frame=frame, approval=approval)
     common = set("phase approval_cash_checked settlement_set_sha256 settlement_facts_sha256 settlement_facts".split())
     fields = set("intent_sha256 context_sha256 safety_facts_sha256".split()) if phase == "OBSERVATION" else {"verified_evidence_sha256", "public_config_sha256"}
@@ -388,7 +575,7 @@ def bind_controller(data: dict[str, Any], *, run: str, window: str, authorizatio
 
 def materialize_final(data: dict[str, Any], safety: dict[str, Any], binding: dict[str, Any], cash: int,
                       preparation: dict[str, Any], verified_evidence_sha256: str,
-                      started: dt.datetime) -> dict[str, Any]:
+                      started: dt.datetime, *, recovery_input: dict[str, Any] | None = None) -> dict[str, Any]:
     """Materialize only derived loss and one complete approval, without any I/O."""
     params = parse_intent(data)
     validate_safety(safety, started)
@@ -418,6 +605,14 @@ def materialize_final(data: dict[str, Any], safety: dict[str, Any], binding: dic
                  and facts["account_facts"]["collateral_atoms"] == str(cash))
         approval.update(current_takeover_evidence=copy.deepcopy(safety),
                         current_takeover_facts_sha256=preparation["current_takeover_facts_sha256"])
+        if recovery_input is not None:
+            validate_recovery_input(recovery_input, safety, binding)
+            _verify_recovery_result(preparation, recovery_input, _sha(facts))
+            approval.update(schema_version=FINAL_SCHEMAS[2], recovery_input=copy.deepcopy(recovery_input),
+                recovery_input_sha256=_sha(recovery_input),
+                recovery_facts_sha256=preparation["recovery_result"]["business_facts_sha256"])
+        else:
+            _require("recovery_result" not in preparation and "schema_version" not in preparation)
     else:
         approval.update(startup_settlement_evidence=copy.deepcopy(safety["startup_settlement_evidence"]),
                         startup_settlement_facts_sha256=preparation["settlement_facts_sha256"])
@@ -471,7 +666,10 @@ def _verify_current_preparation(value: dict[str, Any], phase: str, *, frame: byt
                                 approval: dict[str, Any] | None) -> dict[str, Any]:
     _require(phase in ("OBSERVATION", "FINAL"))
     fields = {"intent_sha256", "context_sha256", "safety_facts_sha256"} if phase == "OBSERVATION" else {"verified_evidence_sha256", "public_config_sha256"}
-    _keys(value, {"phase", "approval_cash_checked", "current_takeover_facts", "current_takeover_facts_sha256"} | fields)
+    recovery = ((frame is not None and json.loads(frame).get("kind") == "btc5m-startup-observation/3")
+                or (approval is not None and approval.get("schema_version") == FINAL_SCHEMAS[2]))
+    _keys(value, {"phase", "approval_cash_checked", "current_takeover_facts", "current_takeover_facts_sha256"} | fields
+          | ({"schema_version", "recovery_result", "recovery_result_sha256"} if recovery else set()))
     _require(value["phase"] == phase and value["approval_cash_checked"] is (phase == "FINAL"))
     if phase == "OBSERVATION":
         _require(type(frame) is bytes)
@@ -489,6 +687,27 @@ def _verify_current_preparation(value: dict[str, Any], phase: str, *, frame: byt
     facts = value["current_takeover_facts"]
     _validate_current_facts(facts, safety, binding)
     _require(value["current_takeover_facts_sha256"] == _sha(facts))
+    if recovery:
+        source = json.loads(cast(bytes, frame)) if phase == "OBSERVATION" else cast(dict[str, Any], approval)
+        _verify_recovery_result(value, source["recovery_input"], _sha(facts))
+        if phase == "FINAL":
+            _require(value["recovery_result"]["business_facts_sha256"] == source["recovery_facts_sha256"])
     if phase == "FINAL":
         _require(facts["account_facts"]["collateral_atoms"] == approval["cash_atoms"], "CASH_BUDGET_MISMATCH")
     return facts
+
+
+def _verify_recovery_result(value: dict[str, Any], recovery_input: dict[str, Any], q1_sha: str) -> None:
+    """Check strict P1/R without treating a digest as machine terminal evidence."""
+    _require(value["schema_version"] == "btc5m-unknown-recovery-preparation/1"
+             and len(canonical(value) + b"\n") <= 65536)
+    result = value["recovery_result"]
+    _keys(result, {"schema_version", "input_sha256", "business_facts_sha256",
+                   "current_takeover_facts_sha256", "observation_evidence_sha256"})
+    _require(result["schema_version"] == "btc5m-unknown-recovery-result/1"
+             and len(canonical(result) + b"\n") <= 4096)
+    for key in ("input_sha256", "business_facts_sha256", "current_takeover_facts_sha256", "observation_evidence_sha256"):
+        _digest(result[key])
+    _require(result["input_sha256"] == _sha(recovery_input)
+             and result["current_takeover_facts_sha256"] == q1_sha
+             and value["recovery_result_sha256"] == _sha(result))

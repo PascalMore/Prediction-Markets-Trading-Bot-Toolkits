@@ -403,6 +403,7 @@ class LiveRelations:
         self.positions = None
         self.previous_accounting = None
         self.previous_cash = None
+        self.economic_generation = 0
 
     def stage(self, event: dict) -> LiveRelations:
         """Return a validated next index; callers commit only after durable readback."""
@@ -416,6 +417,9 @@ class LiveRelations:
 
     def _apply(self, event: dict) -> None:
         kind, payload, accounting = event["event_kind"], event["payload"], event["accounting"]
+        if (kind in ("reservation", "execution", "stop") or accounting["loss_latched"]
+                or (self.previous_accounting is not None and accounting != self.previous_accounting)):
+            self.economic_generation += 1
         require(not self.latched or accounting["loss_latched"])
         self.latched |= accounting["loss_latched"]
         market_token = (event["market_id"], event["token"])
@@ -486,7 +490,8 @@ class LiveRelations:
             phase, previous = payload["attempt_phase"], attempt["phase"]
             transitions = {None: {"PREPARED", "CLOSED"}, "PREPARED": {"PREPARED", "MAY_HAVE_SUBMITTED", "CLOSED"},
                            "MAY_HAVE_SUBMITTED": {"SUBMITTED", "CLOSED"}, "SUBMITTED": {"SUBMITTED", "CLOSED"}, "CLOSED": {"CLOSED"}}
-            require(phase in transitions[previous])
+            unknown_pair = self._unknown_observation_pair(attempt, event)
+            require(phase in transitions[previous] or unknown_pair)
             if phase == "MAY_HAVE_SUBMITTED":
                 candidate = self.candidates[attempt["candidate"]]
                 require(candidate["phase"] == "FINAL_SEND" and candidate["eligible"]
@@ -501,6 +506,9 @@ class LiveRelations:
             if phase == "PREPARED" and payload["signed_hash"] is not None and payload["reason"] == "NONE":
                 require(not attempt.get("acked") and payload["min_net_shares_atoms"] not in (None, "0"))
                 attempt["acked"] = True
+            attempt["unknown_pair_used"] = attempt.get("unknown_pair_used", False) or unknown_pair
+            attempt["last_order"] = copy.deepcopy(event)
+            attempt["order_watermark"] = self._order_watermark(attempt)
         elif kind == "execution":
             attempt = self._attempt(payload, market_token)
             self._bind(attempt, payload)
@@ -559,6 +567,40 @@ class LiveRelations:
                     require(int(accounting["cash"]) == int(before["cash"]) - int(delta))
         self.previous_accounting = copy.deepcopy(accounting)
         self.previous_cash = accounting["cash"]
+
+    def _order_watermark(self, attempt: dict) -> tuple:
+        """Freeze only accepted economic observations, not wire or execution state."""
+        return copy.deepcopy((self.economic_generation, attempt["remaining"], attempt["execution"],
+                              attempt["applied"], attempt["watermark"]))
+
+    def _unknown_observation_pair(self, attempt: dict, event: dict) -> bool:
+        """Recognize the one diagnostic-only SEND_PERMIT -> POST UNKNOWN observation."""
+        prior = attempt.get("last_order")
+        if (prior is None or attempt.get("unknown_pair_used") or self.stopped or self.latched
+                or attempt["execution"] is not None
+                or attempt.get("order_watermark") != self._order_watermark(attempt)):
+            return False
+        before, after = prior["payload"], event["payload"]
+        first, second = before["diagnostic"], after["diagnostic"]
+        if (first is None or second is None or not before["signed_hash"]
+                or before["attempt_phase"] != "MAY_HAVE_SUBMITTED"
+                or before["submission"] != "UNKNOWN" or before["reason"] != "NONE"
+                or (first["stage"], first["detail"]) != ("SEND_PERMIT", "NONE")
+                or after["reason"] != "FACT_INCOMPLETE"
+                or (second["stage"], second["detail"]) != ("POST", "SUBMISSION_UNKNOWN")
+                or before["venue_order_id"] is not None or after["venue_order_id"] is not None):
+            return False
+        return (all(event[key] == prior[key] for key in
+                    ("run_id", "risk_window_id", "market_id", "token", "accounting"))
+                and all(after[key] == value for key, value in before.items()
+                        if key not in ("reason", "diagnostic"))
+                and timestamp(event["event_time"]) >= timestamp(prior["event_time"])
+                and first["checked_at"] is not None and second["checked_at"] is not None
+                and timestamp(second["checked_at"]) >= timestamp(first["checked_at"])
+                and first["checked_elapsed_ms"] is not None
+                and second["checked_elapsed_ms"] is not None
+                and second["checked_elapsed_ms"] >= first["checked_elapsed_ms"]
+                and second["tick_started_elapsed_ms"] == first["tick_started_elapsed_ms"])
 
     def _attempt(self, payload: dict, identity: tuple) -> dict:
         attempt = self.attempts.get(payload["attempt_id"])
@@ -742,6 +784,92 @@ def candidate_digest(started: dict) -> str:
     """Digest the two frozen public identity objects, never an environment."""
     return hashlib.sha256(canonical({key: started[key] for key in
                                     ("candidate_identity", "public_config_identity")})).hexdigest()
+
+
+def archived_unknown_constraints(events: list[dict], stop_output: dict, ended: dict,
+                                 public_identity: dict | None = None) -> list[dict]:
+    """Extract accepted bounds only after recognizing the archived diagnostic refusal.
+
+    The reconstructed rejected frame is staged in isolation, never appended to
+    the accepted prefix. This pure helper does not establish source authority,
+    candidate identity, operator approval, or current machine terminal facts.
+    """
+    require(bool(events))
+    first = events[0]
+    relation = LiveRelations(first["run_id"], first["risk_window_id"], public_identity)
+    prepared, permits, executions = {}, {}, {}
+    for event in events:
+        relation = relation.stage(event)
+        payload = event["payload"]
+        if event["event_kind"] == "order":
+            attempt = payload["attempt_id"]
+            if payload["attempt_phase"] == "PREPARED" and payload["signed_hash"] is not None:
+                prepared[attempt] = event
+            if (payload["attempt_phase"] == "MAY_HAVE_SUBMITTED"
+                    and payload["submission"] == "UNKNOWN" and payload["reason"] == "NONE"
+                    and payload["diagnostic"] is not None
+                    and (payload["diagnostic"]["stage"], payload["diagnostic"]["detail"]) == ("SEND_PERMIT", "NONE")):
+                permits[attempt] = event
+        elif event["event_kind"] == "execution":
+            executions.setdefault(payload["attempt_id"], []).append(event)
+    require(not relation.stopped and not relation.latched and relation.final is None)
+    exact(ended, ENDED_KEYS)
+    require(ended["schema_version"] == SCHEMA_VERSION and ended["run_id"] == first["run_id"])
+    require(all(ended[key] is False for key in ("audit_complete", "cash_complete", "execution_complete")))
+    require(all(ended[key] is None for key in ("final_accounting", "final_event_seq", "incomplete_detail")))
+    require(ended["incomplete_reason"] == "AUDIT_UNAVAILABLE" and ended["takeover_required"] is True)
+    require(type(ended["exit_facts"]) is dict
+            and all(type(ended["exit_facts"].get(key)) is int for key in ("launcher_exit", "child_returncode"))
+            and ended["exit_facts"].get("forced_cleanup") is False)
+    require(ended["exit_facts"] == {"stop_reason":"OUTPUT_INVALID", "launcher_exit":1,
+        "child_returncode":0, "child_signal":None, "forced_cleanup":False})
+    exact(stop_output, "schema_version run_id bytes child_returncode newline_terminated occurred_at stream text truncated")
+    require(stop_output["schema_version"] == "btc5m-stop-output/1"
+            and stop_output["run_id"] == first["run_id"] and stop_output["stream"] == "stdout"
+            and stop_output["truncated"] is False and stop_output["newline_terminated"] is True
+            and type(stop_output["child_returncode"]) is int and stop_output["child_returncode"] == 0
+            and type(stop_output["bytes"]) is int and 0 < stop_output["bytes"] <= 65536)
+    timestamp(stop_output["occurred_at"])
+    text = stop_output["text"]
+    require(type(text) is str and text.startswith(EVENT_PREFIX.decode()) and text.endswith("\n")
+            and text.count("\n") == 1 and text.count("<REDACTED>") == 1)
+    # Inspect the strict object before schema validation: only its top-level
+    # token may be redacted (a naturally occurring token "1" proves nothing).
+    template = strict_json(text[len(EVENT_PREFIX):].replace("<REDACTED>", '"rr27-redacted-token"').encode())
+    require(type(template) is dict and template.get("token") == "rr27-redacted-token")
+    template["token"] = "1"
+    template = validate_live_event(template, public_identity)
+    tokens = {event["token"] for event in events if event["event_kind"] == "order"
+              and all(event[key] == template[key] for key in ("run_id", "risk_window_id", "market_id"))
+              and all(event["payload"][key] == template["payload"][key]
+                      for key in ("attempt_id", "candidate_id", "signed_hash"))}
+    require(len(tokens) == 1 and template["token"] == "1")
+    token = next(iter(tokens))
+    require(type(token) is str)
+    restored = text.replace("<REDACTED>", json.dumps(token, ensure_ascii=True)).encode()
+    require(len(restored) == stop_output["bytes"])
+    rejected = validate_live_event(restored, public_identity)
+    require(rejected["event_seq"] == len(events) + 1)
+    attempt = relation.attempts.get(rejected["payload"]["attempt_id"])
+    require(attempt is not None and relation._unknown_observation_pair(attempt, rejected))
+    relation.stage(rejected)  # Strict schema/relationships; discard the staged result.
+    result = []
+    bound_keys = ("request_gross_atoms", "max_cash_atoms", "min_net_shares_atoms", "expires_at", "removal_locked_until")
+    for attempt_id, state in relation.attempts.items():
+        if relation._closed(state):
+            continue
+        require(attempt_id in prepared and attempt_id in permits and state["hash"] is not None)
+        before, permit = prepared[attempt_id], permits[attempt_id]
+        require(all(before["payload"][key] == permit["payload"][key] for key in bound_keys)
+                and before["payload"]["signed_hash"] == permit["payload"]["signed_hash"] == state["hash"])
+        result.append({"candidate_id":state["candidate"], "attempt_id":attempt_id,
+            "signed_hash":state["hash"], "market_id":permit["market_id"], "token":permit["token"],
+            "prepared_seq":before["event_seq"], "send_permit_seq":permit["event_seq"],
+            **{key:permit["payload"][key] for key in bound_keys},
+            "accounting":copy.deepcopy(permit["accounting"]),
+            "known_execution":copy.deepcopy(executions.get(attempt_id, []))})
+    require(bool(result) and len({row["signed_hash"].lower() for row in result}) == len(result))
+    return sorted(result, key=lambda row: row["signed_hash"])
 
 
 def check_metadata(started: dict, public_config: dict, context: dict) -> None:

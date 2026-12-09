@@ -618,6 +618,11 @@ fn verify_heads(before: &BlockIdentity, after: &BlockIdentity) -> Result<(), Fai
     Ok(())
 }
 
+fn attach_restart_preparation(mut projection: Value, preparation: Option<Value>) -> Value {
+    if let Some(preparation) = preparation { projection["restart_preparation"] = preparation; }
+    projection
+}
+
 async fn run(args: Args) -> Result<(String, bool), Failure> {
     use polymarket_toolkits::config::{run_parameters::{public_run_phase, PublicRunPhase},
         startup_observation::RestartReadSettings, Credentials, RunParameters};
@@ -694,8 +699,8 @@ async fn run(args: Args) -> Result<(String, bool), Failure> {
     let finished_at = Utc::now();
     verify_read(&identity, &snapshot)?;
     verify_heads(&before, &after)?;
-    let mut projection = project(&identity, &snapshot, &args.reconciled_orders, &before, &after, started_at, finished_at);
-    if let Some(prepared) = prepared { projection["restart_preparation"] = prepared.preparation().clone(); }
+    let projection = project(&identity, &snapshot, &args.reconciled_orders, &before, &after, started_at, finished_at);
+    let projection = attach_restart_preparation(projection, prepared.map(|p| p.preparation().clone()));
     write_projection(&args.output, &projection)?;
     Ok((args.output.display().to_string(), snapshot.positions_explained))
 }
@@ -749,6 +754,18 @@ async fn main() -> ExitCode {
 mod tests {
     //! Offline only: no socket, credential, signer or venue is used here.
     use super::*;
+
+    #[test]
+    fn rr27_production_attach_preserves_projection_and_absent_preparation() {
+        let original = json!({"existing":[1,null,"public"],"complete":false});
+        let preparation = json!({"fixture":"opaque-not-a-success-claim"});
+        assert_eq!(attach_restart_preparation(original.clone(), None), original);
+        let attached = attach_restart_preparation(original.clone(), Some(preparation.clone()));
+        assert_eq!(attached["restart_preparation"], preparation);
+        let mut remaining = attached;
+        remaining.as_object_mut().unwrap().remove("restart_preparation");
+        assert_eq!(serde_json::to_vec(&remaining).unwrap(), serde_json::to_vec(&original).unwrap());
+    }
     use alloy_primitives::U256;
     use polymarket_toolkits::models::VenueId;
 

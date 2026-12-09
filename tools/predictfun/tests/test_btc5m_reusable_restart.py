@@ -31,6 +31,190 @@ def put(path, value):
     live._create_file(path, value if isinstance(value, bytes) else live.canonical(value) + b'\n')
 
 
+@pytest.mark.parametrize('fault', [None, 'missing-incident', 'extra-declaration', 'ancestor-activation',
+    'activate-first-read', 'rotate-first-read', 'dispatch-first-read', 'verify-invalid-bound', 'seed-invalid-bound',
+    'source-byte', 'source-stat', 'producer-index'])
+def test_rr27_archived_complete_main(monkeypatch, fault):
+    """L1: readonly archived bytes; finite TEST_FIXTURE guard/operator and raw machine inputs.
+
+    Run each parameter in a fresh canonical bwrap overlay, never the host ROOT.
+    """
+    import pymongo
+    from pymongo.write_concern import WriteConcern
+    from test_btc5m_startup_equity import r27_archived_source
+    assert os.environ.get('RR27_FRESH_OVERLAY') == '1'
+    paths, _, started, public, events, _ = r27_archived_source()
+    archive = paths[0].parent
+    originals = {path:path.read_bytes() for path in archive.iterdir() if path.is_file()}
+    context = live.strict_json((archive / 'live-context.json').read_bytes())
+    now = dt.datetime.now(dt.timezone.utc)
+    root = ROOT / ('data/reports/' + now.astimezone(dt.timezone(dt.timedelta(hours=8))).date().isoformat() + '-btc5m-controlled-paper/evidence')
+    account = context['account_identity']
+    old_activation = dict(schema_version='btc5m-live-activation/1', takeover_ref='rr27-l1-predecessor',
+        not_before=context['started_at'], storage_binding={'deployment_id':'r27-fixture-dep',
+        'database':'tradingagents','collection':'07_trading_btc5m_live_guard','credential_env':guard.CREDENTIAL_ENV,
+        'endpoint_id':{'scheme':'mongodb','hosts':['172.25.240.1:27017'],'replica_set':None,'tls':False}},
+        **{key:context[key] for key in ('authorization_ref','risk_window_id','operations_mode','account_identity','deadline_at','candidate_digest','gas_policy')})
+    guard.validate_activation(old_activation,context,live.timestamp(context['started_at']))
+    old_bytes = live.canonical(old_activation)+b'\n'
+    put(guard.ACTIVATION_PATH,old_bytes)
+    safety = n25_safety(now)
+    safety.update(takeover_ref='rr27-l1-next-safety',account_identity=account,deployment_id='r27-fixture-dep',
+        declared_orders=equity.recovery_declaration(public,events),old_activation_sha256=hashlib.sha256(old_bytes).hexdigest(),
+        operator_confirmation={'subject':'rr27-fixture-operator','confirmed_at':now.isoformat(timespec='milliseconds').replace('+00:00','Z'),'scope':equity.CONFIRMATION_SCOPE})
+    safety.update({'old_'+key:context[key] for key in ('run_id','risk_window_id','authorization_ref','candidate_digest')})
+    source = root/safety['takeover_ref']
+    put(source/'operator.json',{'TEST_FIXTURE':'finite operator responsibility only'})
+    put(source/'old-activation.json',old_bytes)
+    safety['source_evidence_sha256'] = [{'path':name,'sha256':hashlib.sha256((source/name).read_bytes()).hexdigest()}
+        for name in ('operator.json','old-activation.json')]
+    if fault == 'missing-incident': safety['declared_orders'].pop()
+    if fault == 'extra-declaration': safety['declared_orders'].append('0x'+'f'*64)
+    if fault == 'ancestor-activation':
+        old_activation['authorization_ref'] = 'btc5m-live-20261208-0942-auth'
+        guard.ACTIVATION_PATH.write_bytes(live.canonical(old_activation)+b'\n')
+    put(source/'attempt-reserved.json',safety)
+    producer_calls = []
+    real_producer = equity.recognize_old_producer
+    def producer(*values):
+        producer_calls.append(True)
+        return real_producer(*values)
+    monkeypatch.setattr(equity, 'recognize_old_producer', producer)
+    if fault == 'source-byte':
+        (source/'operator.json').write_bytes((source/'operator.json').read_bytes()+b'\n')
+    if fault == 'source-stat':
+        os.link(source/'operator.json', source/'operator-stat-witness.json')
+        assert (source/'operator.json').stat().st_nlink == 2
+
+    record = dict(_id=guard.scope_id(account),schema_version=guard.GUARD_SCHEMA,
+        scope={**account,'host':'rr27-fixture'},state='ARMED',armed_at=started['started_at'],
+        **{key:context[key] for key in ('run_id','risk_window_id','authorization_ref','candidate_digest')})
+    calls, reads = [], []
+    class Collection:
+        def __init__(self): self.record=copy.deepcopy(record)
+        def with_options(self, **kwargs):
+            assert kwargs['write_concern'].document == {'w':'majority','j':True}
+            return self
+        def find_one(self, query, *args):
+            assert query == {'_id':record['_id']}
+            reads.append(copy.deepcopy(self.record))
+            return copy.deepcopy(self.record)
+        def delete_one(self, query):
+            assert query == self.record
+            self.record=None
+            calls.append('rotate')
+            return SimpleNamespace(deleted_count=1)
+        def insert_one(self,value):
+            assert self.record is None
+            self.record=copy.deepcopy(value)
+            calls.append('arm')
+            return SimpleNamespace(acknowledged=True)
+    collection=Collection()
+    class Database:
+        def __getitem__(self,name):
+            assert name=='07_trading_btc5m_live_guard'
+            return collection
+        def get_collection(self,name,**kwargs): return self[name]
+        def list_collection_names(self,**kwargs): return ['07_trading_btc5m_live_guard']
+    class Client:
+        def get_database(self,*args,**kwargs): return Database()
+        def close(self): pass
+    monkeypatch.setattr(launch,'_barrier_collection',lambda:(Client(),'mongodb://172.25.240.1:27017/tradingagents?tls=false',Database(),guard,pymongo,WriteConcern))
+    monkeypatch.setattr(pymongo,'MongoClient',lambda *args,**kwargs:Client())
+    monkeypatch.setattr(control,'check_environment',lambda env:'synthetic-offline')
+    monkeypatch.setattr(control.local_signer,'_read_owned',lambda:b'0'*63+b'1')
+    monkeypatch.setenv('YQUANT_PREDICT_FUN_TOKEN','synthetic-offline')
+    data=control.read_public_config(control.BOT/'tools/predictfun/btc5m-controlled-paper.json')
+    data['bot'].update(enable_trading=True,mock_trading=False)
+    data.pop('controlled_paper',None)
+    data['controlled_run']=intent()['controlled_run']
+    data['strategies']['limits'].pop('max_loss_usd',None)
+    config=root/'rr27-l1-next-intent.json'
+    put(config,data)
+    args=launch.build_parser().parse_args(['--config',str(config),'--auto-prepare','--run-id','rr27-l1-next',
+        '--authorization-ref','rr27-l1-next-auth','--risk-window-id','rr27-l1-next-window',
+        '--takeover-ref',safety['takeover_ref'],'--operations-mode','supervised','--evidence-root',str(root)])
+    bridge=NativeBridge(case='current-recovery')
+    if fault in ('verify-invalid-bound','seed-invalid-bound'):
+        bridge.fault=(fault.split('-')[0],'r27-bound-atom')
+    assert bridge.metadata['orders']==equity.recovery_declaration(public,events)
+    real_run=control.run
+    def reconcile(config,rpc_url,orders,output,*,environment,observation_intent=None):
+        assert orders==bridge.metadata['orders']
+        value=bridge.read('observe' if observation_intent else 'verify',config,output,
+            observation_intent.frame if observation_intent else None)
+        return {'exit_code':0,'projection':value}
+    monkeypatch.setattr(control.local_signer,'reconcile_account',reconcile)
+    def child(command,**kwargs):
+        calls.append('seed')
+        final=Path(command[command.index('--config')+1])
+        bridge.read('seed',final,root/'rr27-l1-next-seed.json')
+        bridge.finish()
+        wire=root/'rr27-l1-next-native-events.txt'
+        put(wire,''.join(line for line in bridge.lines if line.startswith('BTC5M_EVENT ') and
+            live.strict_json(line.removeprefix('BTC5M_EVENT '))['run_id']=='rr27-l1-next').encode())
+        return subprocess.Popen([sys.executable,'-B','-c','import pathlib,sys;sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())',str(wire)],
+            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+    monkeypatch.setattr(control,'run',lambda argv,**kwargs:real_run(argv,popen=child,**kwargs))
+    stages={'activate-first-read':3,'rotate-first-read':4,'dispatch-first-read':5}
+    checked=[]
+    original_recheck=launch._recheck_manual_inputs
+    def recheck(*values,**kwargs):
+        checked.append(len(checked)+1)
+        if fault in stages and len(checked)==stages[fault]:
+            target=next(path for path,_,_ in args.startup_verified_files
+                if path.name=='reconciliation-pass-1.json')
+            target.write_bytes(target.read_bytes()+b'\n')
+        return original_recheck(*values,**kwargs)
+    monkeypatch.setattr(launch,'_recheck_manual_inputs',recheck)
+    if fault == 'producer-index':
+        assert os.environ.get('RR27_PINS_FIXTURE_COPY') == '1'
+        pins = live.strict_json(paths[-1].read_bytes())
+        pins['files'][0]['path'] = 'src/not-a-recognized-producer.rs'
+        paths[-1].write_bytes(live.canonical(pins)+b'\n')
+    try:
+        if fault in ('verify-invalid-bound','seed-invalid-bound'):
+            with pytest.raises(ValueError,match='NATIVE_REFUSED:'): launch._main(args)
+            assert len(bridge.receipts)==(1 if fault=='verify-invalid-bound' else 2)
+            assert calls==([] if fault=='verify-invalid-bound' else ['rotate','arm','seed'])
+            assert collection.record==record if fault=='verify-invalid-bound' else collection.record['run_id']=='rr27-l1-next'
+        elif fault in stages:
+            with pytest.raises(launch.Refused,match='RESTART_APPROVAL_DRIFT'): launch._main(args)
+            assert len(checked)==stages[fault] and len(bridge.receipts)==2
+            assert calls==(['rotate'] if fault=='dispatch-first-read' else [])
+            assert collection.record==(None if fault=='dispatch-first-read' else record)
+            assert (guard.ACTIVATION_PATH.read_bytes()==old_bytes)==(fault=='activate-first-read')
+        elif fault is not None:
+            with pytest.raises(launch.Refused) as refused: launch._main(args)
+            assert calls==[] and bridge.receipts==[] and collection.record==record
+            if fault == 'producer-index': assert len(producer_calls) == 1
+            print('RR27_MAIN_REFUSED',fault,str(refused.value),'producer_calls',len(producer_calls))
+        else:
+            result=launch._main(args)
+            assert result['facts']['launcher_exit']==0
+            assert calls==['rotate','arm','seed']
+            assert len(bridge.receipts)==3
+            assert collection.record is not None
+            assert len(reads)>=4 and collection.record['run_id']=='rr27-l1-next'
+            recovery=bridge.receipts[0]['restart_preparation']['recovery_result']
+            assert recovery['input_sha256']==equity._sha(args.startup_recovery_input)
+            proofs=[receipt['restart_preparation'] for receipt in bridge.receipts[:2]]+[bridge.receipts[2]['reusable_slot']['seed_preparation']]
+            assert all(proof['recovery_result']['business_facts_sha256']==recovery['business_facts_sha256'] for proof in proofs)
+            for receipt in bridge.receipts:
+                slot=receipt['reusable_slot']
+                assert slot['signatures']==slot['posts']==slot['reserves']==0
+                assert slot['stats']['rpc']>0 and slot['stats']['rest']>0
+                assert slot['stats']['history_orders']==len(bridge.metadata['orders']) and slot['stats']['cache_hits']==0
+            final=control.read_public_config(Path(args.config))
+            directory=Path(args.config).parent
+            orders,_=launch._current_history_record(final,live.strict_json((root/'rr27-l1-next/started.json').read_bytes()),
+                live.strict_json((directory/'attempt-reserved.json').read_bytes()),
+                (directory/'attempt-reserved.json').read_bytes(),directory)
+            assert orders==bridge.metadata['orders']
+        assert {path:path.read_bytes() for path in originals}==originals
+    finally: bridge.close()
+
+
 class NativeBridge:
     """One cold original test consumer per attempt, with measured cash transport."""
     def __init__(self, delta=0, case='current-reusable'):
@@ -54,7 +238,7 @@ class NativeBridge:
         from test_btc5m_startup_equity import n25_mutate_native_input
         fault = self.fault[1] if getattr(self, 'fault', None) and self.fault[0] == operation else ''
         frame = frame.decode() if isinstance(frame, bytes) else frame
-        if fault:
+        if fault and not fault.startswith('r27-'):
             config, frame = n25_mutate_native_input(config, frame, fault)
         self.process.stdin.write(json.dumps({'operation':operation, 'config':str(config), 'output':str(output),
             'frame':frame, 'cash_delta_atoms':self.delta, 'fault':fault}) + '\n')
@@ -406,7 +590,35 @@ def test_rr26_replay_and_expiry(native_main, monkeypatch, edge):
     'no-eof', 'extra-byte', 'signal', 'cleanup', 'unknown-exit', 'argv', 'printer', 'receipt-identity',
     'elf', 'mode', 'source', 'producer', 'release', 'event', 'unknown-send', 'risk', 'old-causal-family', 'extra-log'])
 def test_rr26_causal_evidence_required(rr26_environment, monkeypatch, case):
-    rr26_causal_copy_refused(rr26_environment, monkeypatch, case)
+    if case != 'release':
+        rr26_causal_copy_refused(rr26_environment, monkeypatch, case)
+        return
+    # The old helper targets the old alias; damage the actually selected release,
+    # retaining its original capture, positive qualification and rejection assertions.
+    env = rr26_environment
+    directory = env.root / 'launch-attempts/rr26-next-b'
+    predecessor = live.strict_json((directory / 'barrier-before-rotation.json').read_bytes())
+    activation = (directory / 'superseded-activation.json').read_bytes()
+    original = recovery.qualify_reusable_pre_send
+    captured = []
+    def observe(evidence, artifacts, **kwargs):
+        result = original(evidence, artifacts, **kwargs)
+        captured.append(copy.deepcopy((evidence, artifacts, kwargs)))
+        return result
+    with monkeypatch.context() as context:
+        context.setattr(recovery, 'qualify_reusable_pre_send', observe)
+        qualified = launch._qualify_predecessor(predecessor, env.account, activation, dt.datetime.now(dt.timezone.utc))
+    assert qualified['qualification']['kind'] == 'PRE_NATIVE_CONTROL_CHANNEL_EXIT' and len(captured) == 1
+    evidence, artifacts, kwargs = captured[0]
+    originals = dict(evidence)
+    assert original(evidence, artifacts, **kwargs)['kind'] == 'PRE_NATIVE_CONTROL_CHANNEL_EXIT'
+    digest = artifacts['binary'][1]
+    selected, _ = recovery._release_selector(digest)
+    assert selected != recovery.REUSABLE_RELEASE
+    evidence[selected] += b' '
+    with pytest.raises(recovery.Rejected, match='HISTORY_REQUIRES_TAKEOVER'):
+        original(evidence, artifacts, **kwargs)
+    assert all((ROOT / path).read_bytes() == raw for path, raw in originals.items())
 
 
 @pytest.mark.parametrize('stage', ['observe', 'verify', 'seed'])

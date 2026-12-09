@@ -26,9 +26,9 @@ from jeepney.io.blocking import DBusConnection, prep_socket
 
 BOT = Path(__file__).resolve().parents[2]
 REPORT_ROOT = BOT.parents[4] / "data/reports"
-RECONCILE_BINARY = (REPORT_ROOT / "2026-12-08-btc5m-reusable-restart/evidence"
-                    / "artifacts/restart-v1/btc5m_reconcile")
-RECONCILE_SHA256 = "9e7f0bcb10ceb7327bbc1063928081ab830e5bae31448522b656f0a831dd6350"
+RECONCILE_BINARY = (REPORT_ROOT / "2026-12-09-btc5m-r27-offline-candidate/evidence"
+                    / "artifacts/recovery-v2/btc5m_reconcile")
+RECONCILE_SHA256 = "4127ea825760ec6e0a84519557f0ea0f925a55e9eee6e25efcde7d97813a47ce"
 SIGNER = "0x5129330159f4E6a99eF873f86901E3cafa7f9A7D"
 TRADING_ADDRESS = "0xfc9eb66e6F22f96608058C0A711Ed048eED8c2E2"
 SERVICE = "org.freedesktop.Secret.Service"

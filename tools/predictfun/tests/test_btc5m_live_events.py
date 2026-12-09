@@ -200,7 +200,7 @@ class EventTests(unittest.TestCase):
         # Native tests: cancelled pending POST and bounded cleanup, respectively.
         cls.revaluations = native_revaluations()
         cls.edge_preview = native_stream(
-            "live004_regression::conservative_edge_preview_skips_before_reserve_sign_and_keeps_next_core_candidate")
+            "bot::runtime::live_control::candidate_tests::live004_regression::conservative_edge_preview_skips_before_reserve_sign_and_keeps_next_core_candidate")
         cls.pending = native_stream(745, 755)
         cls.cleanup = native_stream(813, 827)
         cls.decoded = [live.validate_live_event(frame) for frame in cls.cleanup]
@@ -213,13 +213,13 @@ class EventTests(unittest.TestCase):
         # one-atom-short claim must not close the cash, and the exact claim must
         # clear the wait the reader can observe.
         cls.short_claim = native_stream(
-            "claim_wait::the_real_producer_refuses_a_claim_one_atom_short")
+            "bot::runtime::live_control::candidate_tests::claim_wait::the_real_producer_refuses_a_claim_one_atom_short")
         cls.exact_claim = native_stream(
-            "claim_wait::the_real_producer_pays_the_claim_and_the_reader_can_follow_it")
+            "bot::runtime::live_control::candidate_tests::claim_wait::the_real_producer_pays_the_claim_and_the_reader_can_follow_it")
         # R13d: the paid claim revokes its own stop, and the window's next
         # order must still be readable afterwards.
         cls.resumed = native_stream(
-            "claim_wait::the_real_producer_trades_again_after_the_exact_claim_and_the_reader_follows_it")
+            "bot::runtime::live_control::candidate_tests::claim_wait::the_real_producer_trades_again_after_the_exact_claim_and_the_reader_follows_it")
         cls.drive_output = subprocess.run(
             ["cargo", "test", "--locked", "--offline", "--lib",
              "bot::runtime::live_control::candidate_tests::contextual_account_failures_stop_safely_without_disclosing_raw_errors",

@@ -60,3 +60,57 @@ async fn a_post_failure_is_unknown_not_a_retryable_local_candidate_refusal() {
         == crate::service::venue::Submission::Unknown));
     assert!(state.live.reservations.values().any(|value| !value.is_zero()));
 }
+
+struct R27OfficialMarket(crate::service::venue::TradableMarket);
+
+#[async_trait::async_trait]
+impl crate::service::venue::MarketData for R27OfficialMarket {
+    async fn markets(&self, _: &crate::service::venue::MarketQuery)
+        -> anyhow::Result<Vec<crate::service::venue::TradableMarket>> { panic!("unexpected scan") }
+    async fn market(&self, id: u64) -> anyhow::Result<crate::service::venue::TradableMarket> {
+        assert_eq!(id, self.0.id);
+        Ok(self.0.clone())
+    }
+    async fn with_schedule(&self, _: &crate::service::venue::TradableMarket)
+        -> anyhow::Result<crate::service::venue::TradableMarket> { panic!("unexpected schedule") }
+    async fn books(&self, _: &[u64])
+        -> anyhow::Result<std::collections::HashMap<u64, crate::models::BookSnapshot>> {
+        panic!("shutdown must not invent a book")
+    }
+}
+
+/// A full original producer with the parent's durable ACK, not ack_next.
+#[tokio::test]
+#[ignore = "requires the offline Python supervisor on stdin"]
+async fn rr27_timeout_original_supervisor_probe() {
+    rr27_original_supervisor_probe("timeout").await;
+}
+
+#[tokio::test]
+#[ignore = "requires the offline Python supervisor on stdin"]
+async fn rr27_jurisdiction403_original_supervisor_probe() {
+    rr27_original_supervisor_probe("jurisdiction403").await;
+}
+
+async fn rr27_original_supervisor_probe(mode: &'static str) {
+    let (broker, _, market, book, candidate, transport, _) =
+        candidate_tests::sending_fixture_with_trace(mode).await;
+    let control_channel = broker.state.lock().live.controlled.as_ref().unwrap().channel.clone();
+    channel::watch_control_channel(control_channel, broker.clone());
+    let result = broker.take_live_candidate(LiveCandidateRequest {
+        market: &market, yes_book: &book, candidate: &candidate,
+    }).await;
+    assert!(result.is_err());
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.signs.load(Ordering::SeqCst), 1);
+    {
+        let state = broker.state.lock();
+        assert_eq!(state.live.attempts.len(), 1);
+        assert_eq!(state.live.attempts[&1].lock().submission,
+            crate::service::venue::Submission::Unknown);
+        assert!(!state.live.reservations[&1].is_zero());
+    }
+    broker.finish_controlled(&R27OfficialMarket(market)).await;
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(transport.signs.load(Ordering::SeqCst), 1);
+}

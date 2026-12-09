@@ -16,6 +16,135 @@ ORIGINAL_PUBLIC_IDENTITY = control.public_identity
 from test_btc5m_launch import native_main  # Original fake lock/storage/secret boundary.
 
 
+def test_rr27_l2_real_python_rust_consumers(tmp_path):
+    """D6.3 multiple-U components; source authority/writes/full seed NOT_COVERED."""
+    import hashlib
+    import os
+    import select
+    import subprocess
+    binary = os.environ['R25_NATIVE_TEST_BINARY']
+    selector = 'service::predict_fun::account::runtime_claims::current_takeover::tests::rr27_l2_python_consumers_probe'
+    listed = subprocess.run([binary, selector, '--exact', '--list'], capture_output=True, text=True, timeout=10)
+    assert listed.returncode == 0 and listed.stdout.count(selector + ': test') == 1
+    command = [binary, selector, '--exact', '--nocapture', '--test-threads=1']
+    started = dt.datetime.now(dt.timezone.utc).isoformat()
+    with (tmp_path / 'l2-native.stderr').open('w+') as stderr:
+        child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=stderr, env={**os.environ, 'RR27_L2_DRIVER':'1'})
+        assert child.stdin is not None and child.stdout is not None
+        native_input, native_output = child.stdin, child.stdout
+        transcript = bytearray()
+        pending = bytearray()
+        def receive():
+            while True:
+                if b'\n' not in pending:
+                    assert select.select([native_output], [], [], 30)[0], 'native L2 timeout'
+                    chunk = os.read(native_output.fileno(), 65536)
+                    assert chunk, ('native L2 EOF', child.poll(), transcript.decode())
+                    pending.extend(chunk)
+                    transcript.extend(chunk)
+                    continue
+                line, _, remaining = pending.partition(b'\n')
+                pending[:] = remaining
+                if b'RR27_L2 ' in line:
+                    return json.loads(line.partition(b'RR27_L2 ')[2])
+        try:
+            initial = receive()
+            assert initial['kind'] == 'inputs'
+            data = json.loads(initial['raw'])
+            raw = equity.canonical(data) + b'\n'
+            context = initial['frame']
+            recovery_input = context['recovery_input']
+            assert len(recovery_input['unresolved']) == 2
+            # Strict decode/canonical only: these source slots have no authority.
+            assert recovery_input['source_root'] == 'rr27-l2-test-fixture'
+            rebound = equity.bind_observation(data, context['safety_facts'], context['binding'], raw,
+                dt.datetime.now(dt.timezone.utc), recovery_input=recovery_input)
+            frame = rebound.frame
+            native_input.write(json.dumps({'raw':raw.decode(), 'frame':frame.decode()}).encode() + b'\n')
+            native_input.flush()
+            first = receive()
+            assert first['kind'] == 'observe'
+            preparation = first['preparation']
+            facts = equity.verify_preparation(preparation, 'OBSERVATION', frame=frame)
+            final = equity.materialize_final(data, context['safety_facts'], context['binding'],
+                int(facts['account_facts']['collateral_atoms']), preparation, 'e' * 64,
+                dt.datetime.now(dt.timezone.utc), recovery_input=recovery_input)
+            equity.validate_final(final)
+            approval = final[equity.APPROVAL]
+            assert approval['schema_version'] == 'btc5m-manual-restart/4'
+            assert approval['recovery_input_sha256'] == hashlib.sha256(equity.canonical(recovery_input) + b'\n').hexdigest()
+            native_input.write(json.dumps({'raw':(equity.canonical(final) + b'\n').decode()}).encode() + b'\n')
+            native_input.flush()
+            receipts = [preparation]
+            for slot in ('verify', 'seed-component'):
+                message = receive()
+                assert message['kind'] == slot
+                receipt = message['preparation']
+                assert equity.verify_preparation(receipt, 'FINAL', approval=approval) == facts
+                assert receipt['recovery_result']['business_facts_sha256'] == approval['recovery_facts_sha256']
+                assert receipt['recovery_result']['observation_evidence_sha256'] != preparation['recovery_result']['observation_evidence_sha256']
+                receipts.append(receipt)
+            drift = receive()
+            assert drift['kind'] == 'same-q-drift'
+            assert drift['current_takeover_facts_sha256'] == preparation['current_takeover_facts_sha256']
+            assert drift['changed_business_sha256'] != approval['recovery_facts_sha256']
+            assert drift['error'] == 'RESTART_APPROVAL_DRIFT'
+            assert drift['receipt'] is False and drift['cache'] == drift['orders'] == 0 and drift['baseline'] is False
+            done = receive()
+            assert done['kind'] == 'done' and done['unresolved'] == 2 and done['slots'] == 3
+            assert done['declared'] == len(context['safety_facts']['declared_orders'])
+            assert done['baseline'] == done['source_authority'] == 'NOT_COVERED'
+            native_input.close()
+            transcript.extend(native_output.read())
+            assert child.wait(timeout=10) == 0 and b'1 passed; 0 failed' in transcript
+            for index, receipt in enumerate(receipts):
+                phase = 'OBSERVATION' if index == 0 else 'FINAL'
+                def check(receipt):
+                    if index == 0:
+                        return equity.verify_preparation(receipt, phase, frame=frame)
+                    return equity.verify_preparation(receipt, phase, approval=approval)
+                for key in ('input_sha256', 'business_facts_sha256', 'current_takeover_facts_sha256', 'observation_evidence_sha256'):
+                    broken = copy.deepcopy(receipt)
+                    broken['recovery_result'][key] = 'f' * 64
+                    with pytest.raises(ValueError):
+                        check(broken)
+                broken = copy.deepcopy(receipt)
+                broken['current_takeover_facts']['account_facts']['collateral_atoms'] = '1'
+                with pytest.raises(ValueError):
+                    check(broken)
+            for key in ('recovery_input_sha256', 'recovery_facts_sha256'):
+                broken = copy.deepcopy(final)
+                del broken[equity.APPROVAL][key]
+                with pytest.raises(ValueError):
+                    equity.validate_final(broken)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=10)
+            stderr.seek(0)
+            print(json.dumps({'native_argv':command, 'cwd':str(Path.cwd()), 'started_at':started,
+                'ended_at':dt.datetime.now(dt.timezone.utc).isoformat(), 'native_exit':child.returncode,
+                'coverage':'L2 COMPONENT ONLY; provenance/CAS/dispatch/full seed NOT_COVERED'}))
+            print(transcript.decode())
+            print(stderr.read())
+
+
+def test_rr27_current_candidate_public_identity(native_main):
+    """Use real public source bytes and Git refs inside the canonical sandbox."""
+    import os
+    import subprocess
+    for path in (control.BOT.parents[4], control.BOT):
+        result = subprocess.run(['/usr/bin/git', '-C', str(path), 'rev-parse', 'HEAD'],
+            env={'PATH':'/usr/bin:/bin'}, capture_output=True, timeout=5)
+        assert result.returncode == 0, (str(path), result.stderr)
+    for name in control.LIVE_PATHS:
+        assert (control.BOT / name).is_file(), name
+    assert control.LIVE_BINARY.is_file() and os.access(control.LIVE_BINARY, os.X_OK)
+    identity = ORIGINAL_PUBLIC_IDENTITY({}, live=True)
+    assert set(control.LIVE_PATHS) <= set(identity['files'])
+
+
 @pytest.mark.parametrize("route", ["helper", "direct", "current", "current-runtime", "current-mixed"])
 @pytest.mark.parametrize("failure", [None, "read1", "materialize", "read2", "facts2", "source",
     "safety2", "source2", "outer_source2", "identity1", "identity2"])
@@ -348,8 +477,16 @@ def test_r25_original_launcher_native_read_read_seed(native_main, monkeypatch, f
                 "machine_unknown": ("ReadUnavailable at eth_getBlockByNumber: UNKNOWN_BLOCK",) * 3,
                 "pagination": ("READ_UNAVAILABLE:PAGINATION_LOOP", "READ_UNAVAILABLE:PAGINATION_LOOP", "PAGINATION_LOOP"),
                 "latch": ("RESTART_OCCUPANCY_UNKNOWN",) * 3,
-                "terminal_owner": ("AccountMismatch at reconcile_order: ORDER_IDENTITY_MISMATCH",) * 3,
-                "inflight": ("RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED", "RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED", "HISTORY_NOT_CLOSED"),
+                # Observation/verification retain the native anyhow context;
+                # the Broker seed projects the underlying refusal only.
+                "terminal_owner": (
+                    "AccountMismatch at reconcile_order: ORDER_IDENTITY_MISMATCH: AccountMismatch at reconcile_order: ORDER_IDENTITY_MISMATCH",
+                    "AccountMismatch at reconcile_order: ORDER_IDENTITY_MISMATCH: AccountMismatch at reconcile_order: ORDER_IDENTITY_MISMATCH",
+                    "AccountMismatch at reconcile_order: ORDER_IDENTITY_MISMATCH"),
+                "inflight": (
+                    "RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED: RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED",
+                    "RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED: RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED",
+                    "HISTORY_NOT_CLOSED"),
                 "redeemable": ("RESTART_OCCUPANCY_UNKNOWN",) * 3,
                 "source_shape": ("RESTART_APPROVAL_DRIFT",) * 3,
                 "subject": ("RESTART_APPROVAL_DRIFT",) * 3,
@@ -963,9 +1100,9 @@ def test_r25_actual_public_identity_and_ordinary_binaries():
     assert control.local_signer.RECONCILE_BINARY == reconcile
     assert control.local_signer.RECONCILE_SHA256 == hashlib.sha256(reconcile.read_bytes()).hexdigest()
     identity = control.public_identity({}, live=True)
-    # RR26 final-candidate assertions; historical ST25 evidence keeps its old HEADs.
-    assert identity["main_head"] == "8d43df86426412f5c255e7f5efc2e5c40f2855a6"
-    assert identity["bot_head"] == "618b99d74540dc2f4f219eb58137d055c4f8d701"
+    # R27 offline candidate; historical ST25/RR26 evidence retains its old HEADs.
+    assert identity["main_head"] == "0be0ff62b303b5b7884e0d10139cc0d1fb379b3d"
+    assert identity["bot_head"] == "1dc3383c48d718dceb300f433abd8fea7c321970"
     for leaf in ["tools/predictfun/btc5m_control.py", "tools/predictfun/btc5m_launch.py",
                  "tools/predictfun/tests/test_btc5m_launch.py",
                  "tools/predictfun/tests/test_btc5m_parameterization.py",
@@ -1097,4 +1234,159 @@ def rr26_calendar_auto(env, monkeypatch, variant):
             assert guard.ACTIVATION_PATH.read_bytes() == old_activation and not env.calls
     finally:
         env.before_main = lambda args: None
+
+
+def r27_archived_source():
+    """Read public originals only; this helper establishes no Current qualification."""
+    import btc5m_live_events as live
+    root = Path(__file__).resolve().parents[3].parents[4]
+    evidence = root / 'data/reports/2026-12-08-btc5m-controlled-paper/evidence'
+    directory = evidence / 'btc5m-live-20261208-232827'
+    paths = [directory / name for name in ('started.json', 'public-config.json', 'events.jsonl')]
+    paths.append(evidence / '232827-root-cause-reviewed-source-pins.json')
+    raw = [path.read_bytes() for path in paths]
+    return paths, raw, live.strict_json(raw[0]), live.strict_json(raw[1]), [live.strict_json(line) for line in raw[2].splitlines()], live.strict_json(raw[3])
+
+
+@pytest.mark.parametrize('fault', [None, 'extra-declaration', 'missing-incident', 'old-candidate-lf', 'normal-ended'])
+def test_rr27_classifier_component_original_archive(tmp_path, monkeypatch, fault):
+    """Component only: seven immutable archives and explicit synthetic operator inputs."""
+    import hashlib
+    import btc5m_launch as launch
+    import btc5m_live_events as live
+    import btc5m_live_guard as guard
+    paths, _, started, config, events, pins = r27_archived_source()
+    archive = paths[0].parent
+    reports = tmp_path / 'data/reports'
+    directory = reports / '2026-12-08-btc5m-controlled-paper/evidence' / started['run_id']
+    directory.mkdir(parents=True)
+    for name in ('started.json', 'public-config.json', 'live-context.json', 'ended.json', 'events.jsonl', 'stop-output.json'):
+        (directory / name).write_bytes((archive / name).read_bytes())
+    (directory.parent / paths[-1].name).write_bytes(paths[-1].read_bytes())
+    context = live.strict_json((directory / 'live-context.json').read_bytes())
+    now = dt.datetime.now(dt.timezone.utc)
+    safety = {
+        'schema_version':'btc5m-restart-safety-facts/3', 'takeover_ref':'rr27-component-safety',
+        'account_identity':context['account_identity'], 'deployment_id':'r27-fixture-dep',
+        'asset':{'chain_id':56, 'collateral_symbol':'USDT', 'collateral_decimals':18},
+        'declared_orders':equity.recovery_declaration(config, events),
+        'not_before':(now - dt.timedelta(minutes=1)).isoformat(),
+        'expires_at':(now + dt.timedelta(minutes=5)).isoformat(),
+        'known_entrances_not_concurrent':True, 'occupancy_known_clear':True,
+        'funds_ownership_confirmed':True, 'old_loss_latched':False, 'other_hard_stop':False,
+        'operator_confirmation':{'subject':'rr27-fixture-operator', 'confirmed_at':now.isoformat(timespec='milliseconds').replace('+00:00','Z'), 'scope':equity.CONFIRMATION_SCOPE},
+    }
+    for key in ('run_id', 'risk_window_id', 'authorization_ref', 'candidate_digest'):
+        safety['old_' + key] = context[key]
+    activation = {
+        'schema_version':'btc5m-live-activation/1', 'takeover_ref':'rr27-l1-predecessor',
+        **{key:context[key] for key in ('authorization_ref', 'risk_window_id', 'operations_mode', 'account_identity', 'deadline_at', 'candidate_digest', 'gas_policy')},
+        'not_before':context['started_at'],
+        'storage_binding':{'deployment_id':'r27-fixture-dep', 'database':'tradingagents', 'collection':'07_trading_btc5m_live_guard', 'credential_env':guard.CREDENTIAL_ENV,
+            'endpoint_id':{'scheme':'mongodb', 'hosts':['127.0.0.1:27017'], 'replica_set':None, 'tls':False}},
+    }
+    guard.validate_activation(activation, context, live.timestamp(started['started_at']))
+    old_bytes = live.canonical(activation) + b'\n'
+    source_root = reports / 'component/evidence/rr27-component-safety'
+    source_root.mkdir(parents=True)
+    (source_root / 'old-activation.json').write_bytes(old_bytes)
+    safety['old_activation_sha256'] = hashlib.sha256(old_bytes).hexdigest()
+    safety['source_evidence_sha256'] = [{'path':'old-activation.json', 'sha256':safety['old_activation_sha256']}]
+    equity.validate_safety(safety, now)
+    existing = {'_id':guard.scope_id(context['account_identity']), 'schema_version':guard.GUARD_SCHEMA,
+        'scope':{**context['account_identity'], 'host':'rr27-fixture'}, 'state':'ARMED', 'armed_at':started['started_at'],
+        **{key:started[key] for key in ('run_id', 'risk_window_id', 'authorization_ref')}, 'candidate_digest':context['candidate_digest']}
+    candidate = {'main_head':'a'*40, 'bot_head':'b'*40, 'binary_sha256':'c'*64, 'files':{'src/main.rs':'d'*64}}
+    binding = {'run_id':'rr27-component-next', 'risk_window_id':'rr27-component-window', 'authorization_ref':'rr27-component-auth', 'attempt_id':'rr27-component-next', 'candidate_identity':{'binary_sha256':candidate['binary_sha256']}}
+    request = {'binding':binding, 'candidate_identity':candidate, 'source_root':source_root}
+    monkeypatch.setattr(launch, 'ROOT', tmp_path)
+    originals = {path:path.read_bytes() for path in directory.iterdir()}
+    if fault == 'extra-declaration':
+        safety['declared_orders'].append('0x' + 'f'*64)
+    elif fault == 'missing-incident':
+        safety['declared_orders'].pop()
+    elif fault == 'old-candidate-lf':
+        existing['candidate_digest'] = safety['old_candidate_digest'] = equity._sha({'candidate_identity':started['candidate_identity'], 'public_config_identity':started['public_config_identity']})
+    elif fault == 'normal-ended':
+        ended = live.strict_json((directory / 'ended.json').read_bytes())
+        ended['exit_facts']['stop_reason'] = 'PROCESS_FAILED'
+        (directory / 'ended.json').write_bytes(live.canonical(ended) + b'\n')
+        snapshots, recovery_input = launch._read_predecessor_protection(existing, old_bytes, safety, now, recovery=request)
+        assert recovery_input is None and len(snapshots) == 5
+        return
+    if fault is not None:
+        with pytest.raises(launch.Refused):
+            launch._read_predecessor_protection(existing, old_bytes, safety, now, recovery=request)
+        return
+    snapshots, recovery_input = launch._read_predecessor_protection(existing, old_bytes, safety, now, recovery=request)
+    assert recovery_input['accepted_seq'] == len(events) == 87
+    assert len(recovery_input['unresolved']) == 1
+    assert recovery_input['unresolved'][0]['signed_hash'] == safety['declared_orders'][-1]
+    assert recovery_input['candidate_identity'] == candidate != started['candidate_identity']
+    assert len(recovery_input['sources']) == 8 and len(snapshots) == 8
+    assert {path:path.read_bytes() for path in directory.iterdir()} == originals
+    frame = equity.bind_observation(intent(), safety, binding, equity.canonical(intent()) + b'\n', now,
+                                   recovery_input=recovery_input)
+    decoded = live.strict_json(frame.frame)
+    assert decoded['kind'] == 'btc5m-startup-observation/3' and decoded['recovery_input'] == recovery_input
+
+
+def test_rr27_old_identity_and_complete_declaration_pure():
+    import btc5m_live_events as live
+    paths, raw, started, config, events, pins = r27_archived_source()
+    assert live.candidate_digest(started) == 'c3d5f7c8263c93c96e56dba7806954280baf772dab2acebb38531de99c9f1d48'
+    assert equity._sha({'candidate_identity':started['candidate_identity'], 'public_config_identity':started['public_config_identity']}) != live.candidate_digest(started)
+    recorded = equity.recognize_old_producer(started, pins)
+    assert set(recorded) == set(equity.OLD_PRODUCER_FILES) | set(equity.OLD_WRAPPER_FILES) | equity.OLD_TEST_INDEX
+    independent = copy.deepcopy(pins)
+    for row in independent['files']:
+        row['run_pinned'] = row['sha_match'] = False
+    independent['old_validator_run_pinned'] = False
+    assert equity.recognize_old_producer(started, independent) == recorded
+    declared = equity.recovery_declaration(config, events)
+    history = config[equity.APPROVAL]['declared_orders']
+    assert declared[:len(history)] == history
+    assert len(declared) == len(set(hash_.lower() for hash_ in declared))
+    assert declared[-1] == '0x45c5c72b98369eed7e392d60a99ff5685b04eab5d13c825038cb187d3bf20ddf'
+    assert all(path.read_bytes() == original for path, original in zip(paths, raw))
+
+
+@pytest.mark.parametrize('fault', ['main', 'bot', 'binary', 'semantic', 'wrapper', 'test-index', 'missing-pin', 'duplicate-pin', 'unknown-pin'])
+def test_rr27_old_producer_pure_rejects_unrecognized(fault):
+    _, _, started, _, _, pins = r27_archived_source()
+    identity = started['candidate_identity']
+    if fault in ('main', 'bot'):
+        identity[fault + '_head'] = '0' * 40
+    elif fault == 'binary':
+        identity['binary_sha256'] = '0' * 64
+    elif fault in ('semantic', 'wrapper', 'test-index'):
+        choices = {'semantic':equity.OLD_PRODUCER_FILES, 'wrapper':equity.OLD_WRAPPER_FILES, 'test-index':dict.fromkeys(sorted(equity.OLD_TEST_INDEX))}
+        identity['files'].pop(next(iter(choices[fault])))
+    elif fault == 'missing-pin':
+        pins['files'].pop()
+    elif fault == 'duplicate-pin':
+        pins['files'].append(copy.deepcopy(pins['files'][0]))
+    else:
+        pins['files'][0]['path'] = 'unknown/source.rs'
+    with pytest.raises(ValueError, match='UNRECOGNIZED_OLD_PRODUCER'):
+        equity.recognize_old_producer(started, pins)
+
+
+@pytest.mark.parametrize('fault', ['duplicate-history', 'invalid-history', 'hash-two-attempts', 'hash-case-alias'])
+def test_rr27_complete_declaration_pure_rejects_ambiguous_hash(fault):
+    _, _, _, config, events, _ = r27_archived_source()
+    history = config[equity.APPROVAL]['declared_orders']
+    if fault == 'duplicate-history':
+        history.append(history[0])
+    elif fault == 'invalid-history':
+        history[0] = 'not-a-hash'
+    else:
+        repeated = copy.deepcopy(next(event for event in events if event['event_kind'] == 'order' and event['payload']['signed_hash']))
+        if fault == 'hash-two-attempts':
+            repeated['payload']['attempt_id'] = str(int(repeated['payload']['attempt_id']) + 1)
+        else:
+            repeated['payload']['signed_hash'] = '0x' + repeated['payload']['signed_hash'][2:].upper()
+        events.append(repeated)
+    with pytest.raises(ValueError, match='DECLARED_ORDERS_MISMATCH'):
+        equity.recovery_declaration(config, events)
 

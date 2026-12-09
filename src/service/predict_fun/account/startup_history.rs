@@ -2,7 +2,16 @@
 use super::*;
 use crate::models::Side;
 use crate::service::predict_fun::{decimal_to_wei_exact, ApiMatch, ApiOrderData};
-use crate::service::venue::{AttemptRecord, OrderIdentity, Submission};
+use crate::service::venue::{AttemptRecord, ExecutionSnapshot, OrderIdentity, Submission};
+use super::manual_restart_1d6a::current_takeover::{RecoveryConstraints, check_recovery_bound, check_recovery_execution};
+
+/// Slot-local verified records, never a serializable permit or cross-slot cache.
+pub(in crate::service::predict_fun::account) struct RecoveryOrder {
+    pub(in crate::service::predict_fun::account) old: serde_json::Value,
+    pub(in crate::service::predict_fun::account) bound: serde_json::Value,
+    pub(in crate::service::predict_fun::account) snapshot: ExecutionSnapshot,
+    pub(in crate::service::predict_fun::account) economic_legs: serde_json::Value,
+}
 
 /// Instance-local only. Nothing here is serialized or transferred to another trader.
 #[derive(Default)]
@@ -13,7 +22,7 @@ pub(in crate::service::predict_fun) struct StartupHistory {
     conflict: bool,
 }
 #[derive(Clone, PartialEq, Eq)]
-struct HistoryScope {
+pub(in crate::service::predict_fun::account) struct HistoryScope {
     run: String,
     window: String,
     account: AccountIdentity,
@@ -85,6 +94,7 @@ struct EconomicLeg {
 pub(super) struct HistoryRead {
     pub(super) totals: HashMap<String, U256>,
     legs: HashMap<String, Vec<EconomicLeg>>,
+    pub(in crate::service::predict_fun::account) recovery_orders: Vec<RecoveryOrder>,
 }
 #[derive(Clone)]
 struct ClearedToken {
@@ -330,6 +340,24 @@ impl PredictFunTrader {
         });
         Ok(())
     }
+    pub(super) fn recovery_history_scope(&self) -> Option<HistoryScope> {
+        let state = self.startup_history.read();
+        state.scope.clone().filter(|scope| state.committed.is_none()
+            && *scope == self.history_scope(&scope.run, &scope.window))
+    }
+
+    /// Clear only this uncommitted cold scope; never restore an earlier proof.
+    pub(super) fn discard_recovery_history(&self, scope: &HistoryScope) -> bool {
+        let mut state = self.startup_history.write();
+        if state.scope.as_ref() != Some(scope) || state.committed.is_some()
+            || *scope != self.history_scope(&scope.run, &scope.window) {
+            return false;
+        }
+        state.pending = None;
+        self.history_proven.write().clear();
+        true
+    }
+
     pub(super) fn discard_pending_history(&self) {
         self.startup_history.write().pending = None;
     }
@@ -584,6 +612,25 @@ impl PredictFunTrader {
 
     /// Read the complete account history; only Final, accounted orders may be remembered.
     pub(super) async fn reconcile_account_history(&self) -> anyhow::Result<HistoryRead> {
+        let mut guard = super::runtime_claims::current_takeover::RecoveryGuard::for_context(self);
+        let request = super::runtime_claims::current_takeover::verified_recovery_request(self)?;
+        let history = self.reconcile_recovery_constraints(request.as_ref().and_then(|request|
+            request.recovery().map(|binding| &binding.constraints))).await?;
+        guard.disarm();
+        Ok(history)
+    }
+
+    pub(in crate::service::predict_fun::account) async fn reconcile_recovery_constraints(
+        &self, recovery: Option<&RecoveryConstraints>,
+    ) -> anyhow::Result<HistoryRead> {
+        let mut guard = super::runtime_claims::current_takeover::RecoveryGuard::new(self, recovery.is_some());
+        if let Some(recovery) = recovery {
+            if super::runtime_claims::current_takeover::context_request(self)
+                .and_then(|request| request.recovery().map(|binding| binding.constraints.clone()))
+                .is_some_and(|bound| &bound != recovery) {
+                return Err(super::manual_restart_1d6a::Refusal::ApprovalDrift.into());
+            }
+        }
         self.check_history_scope()?;
         let project = self.startup_history.read().scope.is_some();
         let mut legs: HashMap<String, Vec<EconomicLeg>> = HashMap::new();
@@ -594,6 +641,9 @@ impl PredictFunTrader {
             .as_ref()
             .map(|context| context.reconciled_orders.clone())
             .unwrap_or_default();
+        if let Some(recovery) = recovery { recovery.check_declaration(&declared)?; }
+        let mut recovery_orders = Vec::new();
+        let mut recovery_proven = Vec::new();
         let mut hashes = std::collections::HashSet::new();
         let mut cursor: Option<String> = None;
         let mut cursors = std::collections::HashSet::new();
@@ -686,7 +736,7 @@ impl PredictFunTrader {
         self.check_history_legs(&legs)?;
         let mut totals: HashMap<String, (U256, U256)> = HashMap::new();
         for hash in hashes {
-            if self.bound_orders.read().contains_key(&hash) {
+            if recovery.is_none() && self.bound_orders.read().contains_key(&hash) {
                 continue;
             }
             if !declared
@@ -695,7 +745,7 @@ impl PredictFunTrader {
             {
                 anyhow::bail!("RECONCILIATION_REQUIRED:UNEXPLAINED_HISTORY");
             }
-            if let Some(proven) = self.history_proven.read().get(&hash).cloned() {
+            if let Some(proven) = self.history_proven.read().get(&hash).filter(|_| recovery.is_none()).cloned() {
                 add_history_total(
                     &mut totals,
                     &proven.token,
@@ -811,6 +861,17 @@ impl PredictFunTrader {
                     .expiration
                     .ok_or_else(|| anyhow::anyhow!("FACT_INCOMPLETE:EXPIRATION"))?,
             };
+            if let Some(row) = recovery.and_then(|recovery| recovery.row(&hash)) {
+                check_recovery_bound(row, &bound)?;
+            }
+            let bound_facts = serde_json::json!({"maker_amount_atoms": bound.maker_amount.to_string(),
+                "taker_amount_atoms": bound.taker_amount.to_string(), "requested_atoms": bound.requested.to_string(),
+                "expiration": bound.expiration,
+                "market_binding":{"market_id":bound.market.id,
+                    "condition_id":bound.market.condition_id.map(|value|format!("{value:#x}")),
+                    "yes_token":bound.market.outcomes.first().map(|outcome| &outcome.on_chain_id),
+                    "no_token":bound.market.outcomes.get(1).map(|outcome| &outcome.on_chain_id),
+                    "neg_risk":bound.market.is_neg_risk,"yield_bearing":bound.market.is_yield_bearing}});
             let snapshot = self
                 .read_order_execution_observed(&hash, &bound, &mut notes)
                 .await
@@ -818,9 +879,9 @@ impl PredictFunTrader {
                     notes.error(&error, false);
                     crate::service::predict_fun::request::account_read_error(error, "HISTORY_ORDER")
                 })?;
-            Ok((snapshot, side))
+            Ok((snapshot, side, bound_facts))
             }.await;
-            let (snapshot, side) = match read {
+            let (snapshot, side, bound_facts) = match read {
                 Ok(value) => value,
                 Err(error) => {
                     if notes.reasons.is_empty() { notes.error(&error, true); }
@@ -831,6 +892,25 @@ impl PredictFunTrader {
                 return Err(attach(anyhow::anyhow!("RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED"),
                     DiagnosticV1::new(&hash, Some(&snapshot), &notes)));
             }
+            if let Some(row) = recovery.and_then(|recovery| recovery.row(&hash)) {
+                check_recovery_execution(row, &snapshot)?;
+            }
+            if let Some(old) = recovery.and_then(|recovery| recovery.row(&hash)) {
+                let economic_legs: Vec<_> = legs.get(&hash).into_iter().flatten().map(|leg| serde_json::json!({
+                    "market_binding":{"market_id":leg.market.id,
+                        "condition_id":leg.market.condition.map(|value| format!("{value:#x}")),
+                        "yes_token":leg.market.pair.first(),"no_token":leg.market.pair.get(1),
+                        "neg_risk":leg.market.neg,"yield_bearing":leg.market.yield_bearing},
+                    "hash":leg.hash,"signer":leg.signer,"token":leg.token,"quote":leg.quote,
+                    "amount":leg.amount.to_string(),"price":leg.price.to_string(),
+                    "fee":leg.fee.as_ref().map(|(kind, amount)|serde_json::json!({"type":kind,"amount":amount.to_string()})),
+                    "transaction":leg.transaction,"executed":leg.executed,"maker":leg.maker,
+                })).collect();
+                recovery_orders.push(RecoveryOrder {
+                    old: old.clone(), bound: bound_facts, snapshot: snapshot.clone(),
+                    economic_legs: serde_json::json!(economic_legs),
+                });
+            }
             let (bought, sold) = totals
                 .entry(snapshot.identity.token_id.clone())
                 .or_default();
@@ -839,14 +919,11 @@ impl PredictFunTrader {
             *total = total
                 .checked_add(net_inventory)
                 .ok_or_else(|| anyhow::anyhow!("HISTORICAL_INVENTORY_OVERFLOW"))?;
-            self.history_proven.write().insert(
-                hash,
-                ProvenHistoryOrder {
-                    token: snapshot.identity.token_id.clone(),
-                    side,
-                    net_inventory,
-                },
-            );
+            let proven = ProvenHistoryOrder {
+                token: snapshot.identity.token_id.clone(), side, net_inventory,
+            };
+            if recovery.is_some() { recovery_proven.push((hash, proven)); }
+            else { self.history_proven.write().insert(hash, proven); }
         }
         let totals = totals
             .into_iter()
@@ -860,6 +937,16 @@ impl PredictFunTrader {
                 ))
             })
             .collect::<anyhow::Result<_>>()?;
-        Ok(HistoryRead { totals, legs })
+        if let Some(recovery) = recovery {
+            if recovery_proven.len() != declared.len() || recovery_orders.len() != recovery.rows().len()
+                || recovery.rows().iter().any(|row|
+                recovery_orders.iter().filter(|order| order.old == *row).count() != 1) {
+                return Err(super::manual_restart_1d6a::Refusal::ApprovalDrift.into());
+            }
+            recovery_orders.sort_by(|left, right| left.snapshot.identity.signed_hash.cmp(&right.snapshot.identity.signed_hash));
+            self.history_proven.write().extend(recovery_proven);
+        }
+        guard.disarm();
+        Ok(HistoryRead { totals, legs, recovery_orders })
     }
 }

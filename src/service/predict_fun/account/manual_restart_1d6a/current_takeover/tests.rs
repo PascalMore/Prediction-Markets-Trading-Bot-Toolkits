@@ -106,7 +106,117 @@ pub(crate) async fn current_group_fixture() -> (
     (trader, transport, facts.unwrap())
 }
 
-fn inputs() -> (Value, Value, String, Vec<String>) {
+/// TEST_FIXTURE raw zero-fill, existing/closed orders for the entire archived D.
+/// The mismatched credential supplies public read identity only; signing is denied.
+struct R27ArchivedTransport {
+    inner: Arc<dyn SyntheticTransport>, row: Value, orders: Vec<String>,
+    old_signer: String, old_account: String,
+    fault: String,
+    pub(crate) calls: Arc<parking_lot::Mutex<Vec<String>>>,
+}
+impl SyntheticTransport for R27ArchivedTransport {
+    fn auth_token(&self) -> String { "R27_SYNTHETIC_NO_AUTH".into() }
+    fn sign(&self, _: &crate::service::predict_fun::Order) -> anyhow::Result<(B256,String)> {
+        self.calls.lock().push("SIGN_FORBIDDEN".into());
+        anyhow::bail!("R27_TEST_FIXTURE_SIGN_FORBIDDEN")
+    }
+    fn rpc(&self, method: &str, params: &Value) -> Result<Value,VenueError> {
+        self.calls.lock().push(format!("RPC:{method}"));
+        if method == "eth_call" {
+            let data = params[0]["data"].as_str().unwrap();
+            use alloy_sol_types::SolCall;
+            use crate::service::predict_fun::account::ExchangeRead;
+            if data.starts_with(&format!("0x{}",hex::encode(ExchangeRead::registryCall::SELECTOR))) {
+                let token = U256::from_str_radix(&data[data.len()-64..],16).unwrap();
+                let yes: U256 = self.row["token"].as_str().unwrap().parse().unwrap();
+                let other = if token == yes { yes + U256::from(1) } else { yes };
+                return Ok(json!(format!("0x{other:064x}{}",hex::encode(B256::repeat_byte(0xcc)))));
+            }
+        }
+        let value = self.inner.rpc(method,params)?;
+        if let Some(raw) = value.as_str() {
+            let raw = raw.replace(self.old_signer.trim_start_matches("0x"),"5129330159f4e6a99ef873f86901e3cafa7f9a7d")
+                .replace(self.old_account.trim_start_matches("0x"),"fc9eb66e6f22f96608058c0a711ed048eed8c2e2");
+            return Ok(json!(raw));
+        }
+        Ok(value)
+    }
+    fn rest(&self, method:&reqwest::Method,path:&str,bearer:Option<&str>,body:Option<&Value>) -> anyhow::Result<String> {
+        if *method != reqwest::Method::GET { self.calls.lock().push("WRITE_FORBIDDEN".into()); }
+        self.calls.lock().push(path.into());
+        anyhow::ensure!(*method == reqwest::Method::GET,"R27_TEST_FIXTURE_WRITE_FORBIDDEN");
+        if path == "/account" {
+            let mut raw: Value = serde_json::from_str(&self.inner.rest(method,path,bearer,body)?)?;
+            raw["data"]["address"] = json!("0xfc9eb66e6f22f96608058c0a711ed048eed8c2e2");
+            return Ok(raw.to_string());
+        }
+        if path.starts_with("/orders/matches?") { return Ok(json!({"data":[],"cursor":null}).to_string()); }
+        if let Some(hash) = path.strip_prefix("/orders/") {
+            anyhow::ensure!(self.orders.iter().any(|declared| declared==hash),"R27_UNDECLARED_ORDER");
+            let mut raw: Value = serde_json::from_str(&self.inner.rest(method,&format!("/orders/0x{:064x}",10001),bearer,body)?)?;
+            let data = &mut raw["data"];
+            data["marketId"] = json!(recovery_id(&self.row["market_id"]).unwrap());
+            data["amountFilled"] = json!("0");
+            data["amount"] = json!(r27_decimal(self.row["request_gross_atoms"].as_str().unwrap()));
+            let order = &mut data["order"];
+            order["hash"] = json!(hash);
+            order["maker"] = json!("0xfc9eb66e6f22f96608058c0a711ed048eed8c2e2");
+            order["signer"] = json!("0xfc9eb66e6f22f96608058c0a711ed048eed8c2e2");
+            order["side"] = json!(0);
+            order["tokenId"] = self.row["token"].clone();
+            order["makerAmount"] = self.row["max_cash_atoms"].clone();
+            if self.fault == "r27-bound-atom" && hash == self.row["signed_hash"].as_str().unwrap() {
+                let maker: U256 = order["makerAmount"].as_str().unwrap().parse().unwrap();
+                order["makerAmount"] = json!((maker + U256::from(1)).to_string());
+            }
+            order["takerAmount"] = self.row["request_gross_atoms"].clone();
+            order["expiration"] = json!(utc(&self.row["expires_at"]).unwrap().timestamp());
+            return Ok(raw.to_string());
+        }
+        if path == format!("/markets/{}",self.row["market_id"].as_str().unwrap()) {
+            let mut raw: Value = serde_json::from_str(&self.inner.rest(method,"/markets/1000",bearer,body)?)?;
+            let market = &mut raw["data"];
+            market["id"] = json!(recovery_id(&self.row["market_id"]).unwrap());
+            market["conditionId"] = json!(B256::repeat_byte(0xcc));
+            market["outcomes"][0]["onChainId"] = self.row["token"].clone();
+            let token: U256 = self.row["token"].as_str().unwrap().parse().unwrap();
+            market["outcomes"][1]["onChainId"] = json!((token+U256::from(1)).to_string());
+            return Ok(raw.to_string());
+        }
+        self.inner.rest(method,path,bearer,body)
+    }
+}
+fn r27_decimal(atoms: &str) -> String {
+    let padded = format!("{atoms:0>19}");
+    let (whole, fraction) = padded.split_at(padded.len()-18);
+    format!("{whole}.{fraction}")
+}
+impl PredictFunTrader {
+    pub(crate) async fn r27_archived_fixture(fault: &str) -> (Self,Vec<String>,Arc<crate::service::predict_fun::controlled::r16_fixture::Facts>,Arc<parking_lot::Mutex<Vec<String>>>) {
+        let (mut trader,_,facts) = current_group_fixture().await;
+        let (request, base) = crate::service::predict_fun::account::runtime_claims::current_takeover::tests::r27_archived_source_request();
+        std::fs::remove_dir_all(base).unwrap();
+        let orders:Vec<String> = serde_json::from_value(request.safety["declared_orders"].clone()).unwrap();
+        let row = request.recovery().unwrap().input["unresolved"][0].clone();
+        let old = trader.identity();
+        let calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let transport = R27ArchivedTransport { inner:trader.client.synthetic.as_ref().unwrap().clone(),row,orders:orders.clone(),fault:fault.into(),
+            old_signer:old.signer_address.to_ascii_lowercase(),old_account:old.trading_address.to_ascii_lowercase(),calls:calls.clone() };
+        Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(Arc::new(transport));
+        trader.signer = alloy_signer_local::PrivateKeySigner::new_with_credential(trader.signer.credential().clone(),
+            "0x5129330159f4e6a99ef873f86901e3cafa7f9a7d".parse().unwrap(),Some(56));
+        trader.account = Some("0xfc9eb66e6f22f96608058c0a711ed048eed8c2e2".parse().unwrap());
+        // Preserve the base fixture's explicit synthetic budget confirmation
+        // for the rebound public identity; this does not qualify recovery.
+        trader.gate.confirm_budget(&trader.identity());
+        let mut context = trader.run_context.write();
+        context.as_mut().unwrap().reconciled_orders = orders.clone();
+        drop(context);
+        (trader,orders,facts,calls)
+    }
+}
+
+pub(crate) fn inputs() -> (Value, Value, String, Vec<String>) {
     let raw = super::super::tests::r25_raw();
     let mut value: Value = serde_json::from_str(&raw).unwrap();
     let approval = value[APPROVAL_KEY].clone();

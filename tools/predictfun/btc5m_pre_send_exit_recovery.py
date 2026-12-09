@@ -357,7 +357,23 @@ REUSABLE_RELEASE = "data/reports/2026-12-08-btc5m-reusable-restart/evidence/arti
 REUSABLE_RELEASES = {
     "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db":
         "d37bcc7890cf362becd47b45bf11685ce802a3afce96e77a9515b6d0e963ef5d",
+    "c0dcd935faebcbd14c6ac6297a577faef448184eeacd31f26707c687f0156cf0":
+        "2feaf3a010ac7efd324af757e65833cd0d2b3729e2843c2d84e307e14352d05c",
 }
+_REUSABLE_RELEASE_PATHS = {
+    "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db": REUSABLE_RELEASE,
+    "c0dcd935faebcbd14c6ac6297a577faef448184eeacd31f26707c687f0156cf0":
+        "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-v2.json",
+}
+
+
+def _release_selector(binary_sha: str) -> tuple[str, str]:
+    """Select a fixed historical release; no operator path or default release."""
+    _require(REUSABLE_RELEASES.keys() == _REUSABLE_RELEASE_PATHS.keys()
+             and binary_sha in REUSABLE_RELEASES, HISTORY)
+    return _REUSABLE_RELEASE_PATHS[binary_sha], REUSABLE_RELEASES[binary_sha]
+
+
 REUSABLE_CAUSAL_SOURCES = {
     "src/main.rs": "7d9e9b28c687a01357bd735d3a7f9c00d98d88a00582cd2dcb0f593718379088",
     "src/config/controlled_live.rs": "e946ece11ca7687c3e9ba7c66b2a4c362ea20a9b551044d83a3043bfa00eeed6",
@@ -417,9 +433,10 @@ def _reusable_bound(evidence, artifacts, predecessor, activation_bytes, now):
     _require(str(canonical_root) == str(PROD / root))
     identity = started["candidate_identity"]
     binary_sha = identity["binary_sha256"]
-    manifest_raw = evidence[REUSABLE_RELEASE]
+    release_path, release_sha = _release_selector(binary_sha)
+    manifest_raw = evidence[release_path]
     _require(len(manifest_raw) <= 131072
-             and _sha(manifest_raw) == REUSABLE_RELEASES.get(binary_sha), HISTORY)
+             and _sha(manifest_raw) == release_sha, HISTORY)
     manifest = live.strict_json(manifest_raw)["polymarket-toolkits"]
     _require(artifacts["binary"] == (manifest["path"], binary_sha, 0o500)
              and manifest["sha256"] == binary_sha, HISTORY)
@@ -453,9 +470,11 @@ def _reusable_bound(evidence, artifacts, predecessor, activation_bytes, now):
     seed = live.strict_json(seed_raw)
     _require(seed_raw == live.canonical(seed) + b"\n" and seed["run_id"] == run)
     approval = public["manual_restart_1d6a"]
-    _require(approval["schema_version"] == "btc5m-manual-restart/3"
+    import btc5m_startup_equity as equity
+    _require(approval["schema_version"] in equity.FINAL_SCHEMAS[1:]
              and approval["verified_evidence_sha256"] == _sha(seed_raw)
              and approval["declared_orders"] == artifacts["declared_orders"])
+    equity.validate_final(public)  # Strict historical A3/A4, not merely a version check.
     _require(raw("public-config.json", base=attempt, limit=1048576)
              == raw("public-config.json", limit=1048576))
     exit_facts = dict(launcher_exit=1, child_returncode=1, child_signal=None,

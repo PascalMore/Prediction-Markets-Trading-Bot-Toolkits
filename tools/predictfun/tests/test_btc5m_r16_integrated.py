@@ -68,11 +68,423 @@ def _r22_new_risk(event: dict) -> bool:
             or (kind == "decision" and payload["decision"]["phase"] == "FINAL_SEND"))
 
 
+def test_rr27_archived_refusal_extracts_only_accepted_constraints() -> None:
+    import hashlib
+    directory = Path(__file__).resolve().parents[8] / "data/reports/2026-12-08-btc5m-controlled-paper/evidence/btc5m-live-20261208-232827"
+    names = ("started.json", "public-config.json", "live-context.json", "ended.json", "events.jsonl", "stop-output.json")
+    raw = {name:(directory / name).read_bytes() for name in names}
+    hashes = {name:hashlib.sha256(data).hexdigest() for name, data in raw.items()}
+    started, public, context = (live.strict_json(raw[name]) for name in names[:3])
+    live.check_metadata(started, public, context)
+    events = [live.validate_live_event(live.EVENT_PREFIX + line, started["public_config_identity"])
+              for line in raw["events.jsonl"].splitlines(keepends=True)]
+    stop, ended = live.strict_json(raw["stop-output.json"]), live.strict_json(raw["ended.json"])
+    constraints = live.archived_unknown_constraints(events, stop, ended, started["public_config_identity"])
+    assert len(constraints) == 1
+    row = constraints[0]
+    assert (row["candidate_id"], row["attempt_id"], row["prepared_seq"], row["send_permit_seq"]) == ("34", "3", 85, 87)
+    assert row["signed_hash"] == "0x45c5c72b98369eed7e392d60a99ff5685b04eab5d13c825038cb187d3bf20ddf"
+    assert row["request_gross_atoms"] == "1490000000000000000"
+    assert row["max_cash_atoms"] == "998300000000000000"
+    assert row["min_net_shares_atoms"] == "1460200000000000000"
+    assert row["removal_locked_until"] is None and row["known_execution"] == []
+    assert row["accounting"] == events[-1]["accounting"]
+    for name, value in (("bytes", stop["bytes"] + 1), ("truncated", True), ("stream", "stderr"),
+                        ("text", stop["text"] + "\n")):
+        broken = dict(stop, **{name:value})
+        try:
+            live.archived_unknown_constraints(events, broken, ended, started["public_config_identity"])
+        except live.LiveInvalid:
+            pass
+        else:
+            raise AssertionError(f"accepted corrupted archived refusal: {name}")
+    assert {name:hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in names} == hashes
+
+
+class R27UnknownTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        target = Path(os.environ["CARGO_TARGET_DIR"])
+        binaries = [path for path in (target / "debug/deps").glob("polymarket_toolkits-*")
+                    if path.is_file() and os.access(path, os.X_OK) and path.suffix == ""]
+        if len(binaries) != 1:
+            raise AssertionError(f"expected one freshly built test binary: {binaries}")
+        cls.binary = binaries[0]
+        cls.frames = cls._native_frames("timeout")
+        cls.events = [live.validate_live_event(frame) for frame in cls.frames]
+
+    @staticmethod
+    def _native_frames(mode: str) -> list[bytes]:
+        selector = ("bot::runtime::live_control::r16_diagnostics::"
+                    f"rr27_{mode}_original_supervisor_probe")
+        process = subprocess.Popen([str(R27UnknownTests.binary), selector, "--exact", "--ignored", "--nocapture"],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        assert process.stdin is not None and process.stdout is not None and process.stderr is not None
+        frames = []
+        for frame in process.stdout:
+            if not frame.startswith(live.EVENT_PREFIX):
+                continue
+            event = live.validate_live_event(frame)
+            frames.append(frame)
+            if _r22_prepared(event):
+                process.stdin.write(f"A {event['event_seq']} {event['payload']['signed_hash']}\n".encode())
+                process.stdin.flush()
+        process.wait(timeout=30)
+        stderr = process.stderr.read()
+        if process.returncode != 0:
+            raise AssertionError((process.returncode, stderr))
+        events = [live.validate_live_event(frame) for frame in frames]
+        if not events or events[-1]["event_kind"] != "final":
+            raise AssertionError("original producer did not reach FINAL")
+        return frames
+
+    def test_rr27_original_timeout_full_stream_reaches_store_and_reader(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"], prefix="rr27-unknown-") as root:
+            store = live.LiveEventStore(Path(root) / "run", *metadata(self.frames[0]))
+            try:
+                for frame in self.frames:
+                    store.append(frame)
+                final = store.relations.final
+                assert final is not None
+                self.assertFalse(final["payload"]["execution_complete"])
+                self.assertFalse(final["payload"]["cash_complete"])
+                self.assertTrue(final["payload"]["takeover_required"])
+                store.finish(ended_from_native(final))
+                result = live.read_live_run(store.directory)
+                self.assertEqual(result["events"], self.events)
+                self.assertEqual(result["status"], "INCOMPLETE")
+            finally:
+                store.close()
+
+
+    def test_rr27_original_timeout_and_403_through_supervisor(self) -> None:
+        for mode in ("timeout", "jurisdiction403"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(
+                    dir=os.environ["TMPDIR"], prefix="rr27-supervisor-") as root:
+                frozen_metadata = metadata(self.frames[0])
+                (Path(root) / "data/reports/component/evidence").mkdir(parents=True)
+                store = live.LiveEventStore(Path(root) / "data/reports/component/evidence" / frozen_metadata[0]["run_id"], *frozen_metadata)
+                selector = ("bot::runtime::live_control::r16_diagnostics::"
+                            f"rr27_{mode}_original_supervisor_probe")
+                process = subprocess.Popen([str(self.binary), selector, "--exact", "--ignored", "--nocapture"],
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    now = datetime.datetime.now(datetime.timezone.utc)
+                    facts, final = control.supervise(process, store, now, control.boottime(), run_seconds=10)
+                    control.finish_live_evidence(store, facts, final)
+                    result = live.read_live_run(store.directory)
+                    self.assertEqual(facts["child_returncode"], 0, facts)
+                    self.assertNotEqual(facts["stop_reason"], "OUTPUT_INVALID", facts)
+                    self.assertFalse(facts["forced_cleanup"])
+                    assert final is not None
+                    self.assertFalse(final["payload"]["execution_complete"])
+                    self.assertFalse(final["payload"]["cash_complete"])
+                    self.assertTrue(final["payload"]["takeover_required"])
+                    self.assertEqual(result["status"], "INCOMPLETE", result["reasons"])
+                    self.assertEqual(result["ended"]["final_event_seq"], final["event_seq"])
+                    self.assertEqual(len(final["payload"]["unresolved"]), 1)
+                    # The actual repaired producer output is not the archived
+                    # OUTPUT_INVALID input. Exercise the production classifier,
+                    # not just the pure old-refusal helper or ended.reason.
+                    import btc5m_launch as launch
+                    import btc5m_live_guard as guard
+                    from unittest import mock
+                    started, _, context = frozen_metadata
+                    activation = {'schema_version':'btc5m-live-activation/1', 'takeover_ref':'rr27-a-predecessor',
+                        **{key:context[key] for key in ('authorization_ref','risk_window_id','operations_mode','account_identity','deadline_at','candidate_digest','gas_policy')},
+                        'not_before':context['started_at'], 'storage_binding':{'deployment_id':'r27-fixture-dep',
+                            'database':'tradingagents','collection':'07_trading_btc5m_live_guard','credential_env':guard.CREDENTIAL_ENV,
+                            'endpoint_id':{'scheme':'mongodb','hosts':['127.0.0.1:27017'],'replica_set':None,'tls':False}}}
+                    old_bytes = live.canonical(activation) + b'\n'
+                    safety = {'schema_version':'btc5m-restart-safety-facts/3','account_identity':context['account_identity'],
+                        'asset':context['asset_units'], 'deployment_id':'r27-fixture-dep',
+                        **{'old_'+key:started[key] for key in ('run_id','risk_window_id','authorization_ref')},
+                        'old_candidate_digest':context['candidate_digest']}
+                    existing = {key:started[key] for key in ('run_id','risk_window_id','authorization_ref')}
+                    existing['candidate_digest'] = context['candidate_digest']
+                    with mock.patch.object(launch, 'ROOT', Path(root)), mock.patch.object(
+                            live, 'archived_unknown_constraints', wraps=live.archived_unknown_constraints) as classify_old, mock.patch.object(
+                            live, 'validate_live_event', wraps=live.validate_live_event) as validate, mock.patch.object(
+                            guard, 'validate_activation', wraps=guard.validate_activation) as validate_old, mock.patch.object(
+                            os, 'open', wraps=os.open) as open_source:
+                        try:
+                            _, classified = launch._read_predecessor_protection(existing, old_bytes, safety,
+                                max(datetime.datetime.now(datetime.timezone.utc), live.timestamp(final['event_time'])), recovery={})
+                        except launch.Refused as error:
+                            self.assertEqual(error.reason, 'RESTART_OCCUPANCY_UNKNOWN')
+                        else:
+                            self.assertIsNone(classified)
+                        classify_old.assert_not_called()
+                        self.assertEqual(validate.call_count, final['event_seq'])
+                        validate_old.assert_called_once()
+                        self.assertEqual(open_source.call_count, 5)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                    store.close()
+
+    def test_rr27_used_pair_and_intervening_economics_are_not_self_loops(self) -> None:
+        post_index = next(index for index, event in enumerate(self.events)
+                          if event["event_kind"] == "order"
+                          and event["payload"]["reason"] == "FACT_INCOMPLETE")
+        relation = live.LiveRelations(self.events[0]["run_id"], self.events[0]["risk_window_id"])
+        for event in self.events[:post_index]:
+            relation = relation.stage(event)
+        post = self.events[post_index]
+        accepted = relation.stage(post)
+        third = copy.deepcopy(post)
+        third["event_seq"] += 1
+        with self.assertRaises(live.LiveInvalid):
+            accepted.stage(third)
+        for key in ("remaining", "execution", "applied", "watermark"):
+            changed = copy.deepcopy(relation)
+            attempt = changed.attempts[post["payload"]["attempt_id"]]
+            if key == "remaining":
+                attempt[key] -= 1
+            elif key == "execution":
+                attempt[key] = {"closure": "OPEN"}
+            elif key == "applied":
+                attempt[key]["net_cash_atoms"] += 1
+            else:
+                attempt[key]["gross_q"] = 1
+            with self.subTest(key=key), self.assertRaises(live.LiveInvalid):
+                changed.stage(post)
+        # A schema-valid intervening accounting change invalidates the pair,
+        # even after its old value comes back; a neutral fact is allowed.
+        for drift in (False, True):
+            changed = relation
+            fact = copy.deepcopy(next(event for event in self.events if event["event_kind"] == "reconciliation"))
+            fact["accounting"] = copy.deepcopy(post["accounting"])
+            fact["event_seq"] = changed.seq + 1
+            if drift:
+                fact["accounting"]["cost"] = "1"
+            changed = changed.stage(fact)
+            if drift:
+                fact = copy.deepcopy(fact)
+                fact["accounting"] = copy.deepcopy(post["accounting"])
+                fact["event_seq"] += 1
+                changed = changed.stage(fact)
+            later = copy.deepcopy(post)
+            later["event_seq"] = changed.seq + 1
+            if drift:
+                with self.assertRaises(live.LiveInvalid):
+                    changed.stage(later)
+            else:
+                changed.stage(later)
+        for kind in ("stop", "execution", "reservation"):
+            changed = copy.deepcopy(relation)
+            changed.economic_generation += 1
+            with self.subTest(kind=kind), self.assertRaises(live.LiveInvalid):
+                changed.stage(post)
+
+    def test_rr27_pair_negative_controls_leave_store_and_index_unchanged(self) -> None:
+        post_index = next(index for index, event in enumerate(self.events)
+                          if event["event_kind"] == "order"
+                          and event["payload"]["reason"] == "FACT_INCOMPLETE")
+        original = self.events[post_index]
+        mutations = [
+            ("signed_hash", "0x" + "f" * 64), ("candidate_id", "2"), ("attempt_id", "2"),
+            ("venue_order_id", "foreign"), ("request_gross_atoms", "2500000000000000001"),
+            ("max_cash_atoms", "999999999999999999"), ("min_net_shares_atoms", "2449999999999999999"),
+            ("removal_locked_until", original["event_time"]), ("submission", "NOT_SUBMITTED"),
+            ("attempt_phase", "PREPARED"), ("reason", "NONE"),
+        ]
+        cases = []
+        for key, value in mutations:
+            event = copy.deepcopy(original)
+            event["payload"][key] = value
+            cases.append((key, event))
+        for key, value in (("stage", "FACTS"), ("detail", "NONE"),
+                           ("checked_elapsed_ms", 20999), ("tick_started_elapsed_ms", 21000)):
+            event = copy.deepcopy(original)
+            event["payload"]["diagnostic"][key] = value
+            cases.append((key, event))
+        event = copy.deepcopy(original)
+        event["accounting"]["cost"] = "1"
+        cases.append(("accounting", event))
+        event = copy.deepcopy(original)
+        event["event_time"] = "2020-01-01T00:00:00.000Z"
+        cases.append(("time", event))
+        for name, event in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(
+                    dir=os.environ["TMPDIR"], prefix="rr27-refused-") as root:
+                store = live.LiveEventStore(Path(root) / "run", *metadata(self.frames[0]))
+                try:
+                    for frame in self.frames[:post_index]:
+                        store.append(frame)
+                    before = (store.directory / "events.jsonl").read_bytes()
+                    index_before = copy.deepcopy(store.relations.__dict__)
+                    acks = []
+                    with self.assertRaises(live.LiveInvalid):
+                        store.append(live.EVENT_PREFIX + live.canonical(event) + b"\n", acks.append)
+                    self.assertEqual(acks, [])
+                    self.assertEqual(store.relations.__dict__, index_before)
+                    self.assertEqual((store.directory / "events.jsonl").read_bytes(), before)
+                finally:
+                    store.close()
+
+
+    # Store-boundary regressions share the same original native producer fixture.
+
+    def _prefix(self, root: str):
+        index = next(index for index, event in enumerate(self.events)
+                     if event["event_kind"] == "order"
+                     and event["payload"]["reason"] == "FACT_INCOMPLETE")
+        store = live.LiveEventStore(Path(root) / "run", *metadata(self.frames[0]))
+        for frame in self.frames[:index]:
+            store.append(frame)
+        return store, copy.deepcopy(self.events[index])
+
+    def _refused(self, store, event, reason="OUTPUT_INVALID") -> None:
+        before = copy.deepcopy(store.relations.__dict__)
+        raw = (store.directory / "events.jsonl").read_bytes()
+        acks = []
+        with self.assertRaisesRegex(live.LiveInvalid, reason):
+            store.append(live.EVENT_PREFIX + live.canonical(event) + b"\n", acks.append)
+        self.assertEqual(store.relations.__dict__, before)
+        self.assertEqual((store.directory / "events.jsonl").read_bytes(), raw)
+        self.assertEqual(acks, [])
+        self.assertTrue(store.failed)
+
+    def test_rr27_every_envelope_accounting_and_clock_field_is_bound(self) -> None:
+        index = next(index for index, event in enumerate(self.events)
+                     if event["event_kind"] == "order"
+                     and event["payload"]["reason"] == "FACT_INCOMPLETE")
+        original = self.events[index]
+        cases = []
+        for key, value in (("run_id", "foreign"), ("risk_window_id", "foreign"),
+                           ("market_id", "999"), ("token", "999"),
+                           ("event_seq", index), ("event_seq", index + 2)):
+            event = copy.deepcopy(original)
+            event[key] = value
+            cases.append((key, event))
+        for key, value in (("expires_at", "2030-01-01T00:00:00.000Z"), ("diagnostic", None),
+                           ("signed_hash", None), ("attempt_phase", "CLOSED")):
+            event = copy.deepcopy(original)
+            event["payload"][key] = value
+            cases.append((key, event))
+        event = copy.deepcopy(original)
+        event["payload"]["diagnostic"]["checked_at"] = "2020-01-01T00:00:00.000Z"
+        cases.append(("checked_at", event))
+        for key, value in original["accounting"].items():
+            event = copy.deepcopy(original)
+            changed = (not value if type(value) is bool else "1" if value is None else
+                       "COMPLETE" if key == "status" else "FACT_CONFLICT" if key == "reason" else
+                       "MEASURED" if key == "gas_status" else
+                       "2020-01-01T00:00:00.000Z" if key == "mark_time" else str(int(value) + 1))
+            event["accounting"][key] = changed
+            cases.append(("accounting." + key, event))
+        for name, event in cases:
+            with self.subTest(field=name), tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
+                store, _ = self._prefix(root)
+                try:
+                    self._refused(store, event)
+                finally:
+                    store.close()
+
+    def test_rr27_actual_intervening_stop_latch_reserve_execution_and_final(self) -> None:
+        for kind in ("stop", "loss_latch", "reservation", "execution", "final"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
+                store, post = self._prefix(root)
+                try:
+                    if kind in ("stop", "loss_latch"):
+                        intervening = copy.deepcopy(next(event for event in self.events if event["event_kind"] == "stop"))
+                        intervening.update(event_seq=post["event_seq"], accounting=copy.deepcopy(post["accounting"]))
+                        if kind == "loss_latch":
+                            intervening["event_kind"] = "loss_latch"
+                            intervening["payload"] = {"latched":True, "trigger_net_pnl_atoms":None,
+                                                       "reason":"LOSS_LATCH"}
+                            intervening["accounting"]["loss_latched"] = True
+                        live.validate_live_event(intervening)
+                        store.append(live.EVENT_PREFIX + live.canonical(intervening) + b"\n")
+                        post["event_seq"] += 1
+                        self._refused(store, post)
+                    elif kind == "reservation":
+                        duplicate = copy.deepcopy(next(event for event in self.events if event["event_kind"] == "reservation"))
+                        duplicate.update(event_seq=post["event_seq"], accounting=copy.deepcopy(post["accounting"]))
+                        self._refused(store, duplicate)
+                    elif kind == "final":
+                        # Original final retains the unresolved reserve. It is not a zero-PnL claim.
+                        final = copy.deepcopy(self.events[-1])
+                        final["event_seq"] = post["event_seq"]
+                        store.append(live.EVENT_PREFIX + live.canonical(final) + b"\n")
+                        post["event_seq"] += 1
+                        self._refused(store, post)
+                    else:
+                        tail = next(event for event in self.events if event["event_kind"] == "execution")
+                        intervening = copy.deepcopy(tail)
+                        intervening.update(event_seq=post["event_seq"], accounting=copy.deepcopy(post["accounting"]))
+                        store.append(live.EVENT_PREFIX + live.canonical(intervening) + b"\n")
+                        post["event_seq"] += 1
+                        self._refused(store, post)
+                finally:
+                    store.close()
+
+    def test_rr27_unknown_cannot_close_release_or_claim_complete(self) -> None:
+        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
+            store, post = self._prefix(root)
+            store.close()
+        mutations = []
+        closed = copy.deepcopy(post)
+        closed["payload"].update(attempt_phase="CLOSED", submission="NOT_SUBMITTED")
+        mutations.append(("unsent-close", closed))
+        release = copy.deepcopy(next(event for event in self.events if event["event_kind"] == "reservation"))
+        release.update(event_seq=post["event_seq"], accounting=copy.deepcopy(post["accounting"]))
+        release["payload"].update(action="RELEASE", remaining_atoms="0")
+        mutations.append(("unproven-release", release))
+        final = copy.deepcopy(self.events[-1])
+        final["event_seq"] = post["event_seq"]
+        final["payload"].update(audit_complete=True, execution_complete=True, cash_complete=True,
+                                 takeover_required=False)
+        budget = str(live.frozen_window(metadata(self.frames[0])[0]["public_config_identity"])[0])
+        final["accounting"].update(status="COMPLETE", reason="NONE", cash=budget, available=budget,
+                                     nav=budget, cost="0", realized="0", unrealized="0", net_pnl="0", reserved="0")
+        mutations.append(("zero-pnl-final", final))
+        for name, event in mutations:
+            live.validate_live_event(event)
+            with self.subTest(case=name), tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
+                store, _ = self._prefix(root)
+                try:
+                    self._refused(store, event)
+                finally:
+                    store.close()
+
+    def test_rr27_post_pair_io_failure_never_commits_or_retries(self) -> None:
+        from unittest.mock import patch
+        for fault in ("write", "flush", "fsync", "readback"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as root:
+                store, post = self._prefix(root)
+                try:
+                    index = copy.deepcopy(store.relations.__dict__)
+                    acks = []
+                    if fault == "fsync":
+                        failure = patch.object(live.os, "fsync", side_effect=OSError("fixture fsync"))
+                    elif fault == "readback":
+                        failure = patch("btc5m_live_events.open", side_effect=OSError("fixture readback"))
+                    else:
+                        from unittest.mock import Mock
+                        broken = Mock(wraps=store.stream)
+                        getattr(broken, fault).side_effect = OSError("fixture " + fault)
+                        failure = patch.object(store, "stream", broken)
+                    with failure, self.assertRaisesRegex(live.LiveInvalid, "AUDIT_UNAVAILABLE"):
+                        store.append(live.EVENT_PREFIX + live.canonical(post) + b"\n", acks.append)
+                    self.assertTrue(store.failed)
+                    self.assertEqual(store.relations.__dict__, index)
+                    self.assertEqual(acks, [])
+                    # I/O may already have changed the file; no rollback assertion.
+                    with self.assertRaisesRegex(live.LiveInvalid, "AUDIT_UNAVAILABLE"):
+                        store.append(live.EVENT_PREFIX + live.canonical(post) + b"\n", acks.append)
+                    self.assertEqual(store.relations.__dict__, index)
+                finally:
+                    store.close()
+
+
 class R16RelationsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.frames = native_stream(
-            "claim_wait::the_real_producer_trades_again_after_the_exact_claim_and_the_reader_follows_it"
+            "bot::runtime::live_control::candidate_tests::claim_wait::the_real_producer_trades_again_after_the_exact_claim_and_the_reader_follows_it"
         )
         cls.events = [live.validate_live_event(frame) for frame in cls.frames]
 

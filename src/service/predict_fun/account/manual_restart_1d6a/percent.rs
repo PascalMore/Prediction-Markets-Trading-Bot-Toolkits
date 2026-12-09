@@ -45,14 +45,17 @@ pub(super) fn parse_basis(raw: &str, risk: &Map<String, Value>) -> Result<RiskBa
     if phase != PublicRunPhase::StartupEquityFinal {
         return Err(Refusal::ApprovalRequired);
     }
-    let current = risk.get("schema_version").and_then(Value::as_str) == Some("btc5m-manual-restart/3");
+    let recovery = risk.get("schema_version").and_then(Value::as_str) == Some("btc5m-manual-restart/4");
+    let current = recovery || risk.get("schema_version").and_then(Value::as_str) == Some("btc5m-manual-restart/3");
     let proof_keys = if current { ["current_takeover_evidence", "current_takeover_facts_sha256"] }
         else { ["startup_settlement_evidence", "startup_settlement_facts_sha256"] };
-    exact_keys(risk, &[
+    let mut keys = vec![
         "schema_version", "loss_policy", "max_loss_bps", "budget_atoms",
         "operations_mode", "duration_seconds", "started_at", "deadline_at",
         proof_keys[0], proof_keys[1],
-    ])?;
+    ];
+    if recovery { keys.extend(["recovery_input", "recovery_input_sha256", "recovery_facts_sha256"]); }
+    exact_keys(risk, &keys)?;
     // This also checks the original integer tokens and all exact money mirrors.
     // It never calls back into this approval parser.
     let params = crate::config::RunParameters::from_raw(raw).map_err(|_| Refusal::ApprovalDrift)?;
@@ -68,7 +71,14 @@ pub(super) fn parse_basis(raw: &str, risk: &Map<String, Value>) -> Result<RiskBa
         "authorization_ref":outer["authorization_ref"],"attempt_id":outer["attempt_id"],
         "candidate_identity":outer["candidate_identity"]});
     let settlements = if current {
-        Qualification::Current(current_takeover::bind(outer, &binding, Some(&risk[proof_keys[1]]), Utc::now())?)
+        let mut request = current_takeover::bind(outer, &binding, Some(&risk[proof_keys[1]]), Utc::now())?;
+        if recovery {
+            if current_takeover::recovery_sha(&risk["recovery_input"])? != risk["recovery_input_sha256"] {
+                return Err(Refusal::ApprovalDrift);
+            }
+            request = request.bind_recovery(&risk["recovery_input"], Some(&risk["recovery_facts_sha256"]))?;
+        }
+        Qualification::Current(request)
     } else { Qualification::Strict(bind_startup_settlements(outer, &binding, Some(&risk[proof_keys[1]]))?) };
     Ok(RiskBasis::StartupEquity {
         bps: risk["max_loss_bps"].as_u64().ok_or(Refusal::ApprovalDrift)?,

@@ -807,6 +807,10 @@ impl super::account::SyntheticTransport for BookTransport {
                     tx_hash
                 };
                 debug_assert!(tx_hash.starts_with("0x"));
+                if self.1 == "jurisdiction403" {
+                    let _ = self.0.rest(method, path, bearer, Some(body))?;
+                    anyhow::bail!("HTTP 403 jurisdiction restriction (offline transport)");
+                }
             }
             if self.filled() {
                 if self.fill_hidden() {

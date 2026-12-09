@@ -38,14 +38,25 @@ impl RestartObservation {
         RestartReadSettings::from_raw(raw).map_err(|_| Refusal::ApprovalDrift)?;
         let text = std::str::from_utf8(frame).map_err(|_| Refusal::ApprovalDrift)?;
         let value = crate::config::run_parameters::strict_value(text).map_err(|_| Refusal::ApprovalDrift)?;
-        exact(&value, &["kind", "intent_sha256", "safety_facts_sha256", "safety_facts", "binding"])?;
-        let canonical = startup_settlement::canonical_lf(&value)?;
-        let current = value["kind"] == "btc5m-startup-observation/2";
+        let recovery = value["kind"] == "btc5m-startup-observation/3";
+
+        if recovery {
+            exact(&value, &["kind", "intent_sha256", "safety_facts_sha256", "safety_facts", "binding", "recovery_input"])?;
+        } else {
+            exact(&value, &["kind", "intent_sha256", "safety_facts_sha256", "safety_facts", "binding"])?;
+        }
+        let canonical = if recovery { super::current_takeover::recovery_canonical(&value)? }
+            else { startup_settlement::canonical_lf(&value)? };
+        let current = recovery || value["kind"] == "btc5m-startup-observation/2";
+
         if frame != canonical || (!current && value["kind"] != "btc5m-startup-observation/1")
             || value["intent_sha256"] != sha256_hex(raw.as_bytes()) { return Err(Refusal::ApprovalDrift); }
         let safety = &value["safety_facts"];
         if current {
             let request = super::current_takeover::bind(safety, &value["binding"], None, now)?;
+
+            let request = if recovery { request.bind_recovery(&value["recovery_input"], None)? } else { request };
+
             request.check_declaration(declared)?;
             let safety_sha = sha256_hex(&startup_settlement::canonical_lf(safety)?);
             if value["safety_facts_sha256"] != safety_sha { return Err(Refusal::ApprovalDrift); }

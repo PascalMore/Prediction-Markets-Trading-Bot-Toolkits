@@ -52,9 +52,9 @@ EFFECTIVE_START_SKEW_SECONDS = 120
 PAPER72_SECONDS = 259_200
 PAPER72_FINAL_BYTES = 1024 * 1024
 PAPER72_BINARY = BOT.parents[4] / "data/reports/2026-11-19-btc5m-live-parity-and-operations/evidence/candidate-v2/polymarket-toolkits"
-LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-08-btc5m-reusable-restart/evidence"
-               / "artifacts/restart-v1/polymarket-toolkits")
-LIVE_BINARY_SHA256 = "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db"
+LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence"
+               / "artifacts/recovery-v2/polymarket-toolkits")
+LIVE_BINARY_SHA256 = "c0dcd935faebcbd14c6ac6297a577faef448184eeacd31f26707c687f0156cf0"
 LIVE_PATHS = (
     "src/service/predict_fun/account/runtime_claims/startup_settlement/batch_redemption.rs",
     "tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
@@ -2078,7 +2078,7 @@ def validate_live_start(
         effective_start = deadline - datetime.timedelta(seconds=frozen["duration"])
     approval = data.get("manual_restart_1d6a", {})
     current = (equity.classify_public_run(data) == "FINAL"
-               and approval.get("schema_version") == "btc5m-manual-restart/3")
+               and approval.get("schema_version") in ("btc5m-manual-restart/3", "btc5m-manual-restart/4"))
     if not current:
         if frozen is not None and abs((entry_utc - effective_start).total_seconds()) > EFFECTIVE_START_SKEW_SECONDS:
             raise Refused("CONTROLLED_MODE", "args", "DEADLINE")
@@ -2092,7 +2092,7 @@ def validate_live_start(
             live._scalar(value, "hash")
         except live.LiveInvalid:
             raise Refused("CONTROLLED_MODE", "args", "BAD_ARGUMENTS") from None
-    if approval.get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3"):
+    if approval.get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3", "btc5m-manual-restart/4"):
         try:
             corrected_boot = equity.bind_controller(data, run=args.run_id, window=args.risk_window_id,
                 authorization=args.authorization_ref, mode=args.operations_mode, deadline=deadline,
