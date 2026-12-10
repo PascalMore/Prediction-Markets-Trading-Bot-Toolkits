@@ -1,4 +1,6 @@
 //! CAP25 raw synthetic transport: no qualification/accounting implementation.
+#[path = "capacity_tests/rr27_cash_pending.rs"]
+mod rr27_cash_pending;
 use super::*;
 use crate::service::venue::OrderVenue;
 use crate::service::predict_fun::account::RunContext;

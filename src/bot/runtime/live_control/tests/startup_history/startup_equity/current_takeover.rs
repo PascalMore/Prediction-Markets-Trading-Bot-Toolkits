@@ -202,7 +202,14 @@ async fn n25_entry_native_probe() {
         if recovery {
             assert!(slot_stats["rpc"].as_u64().unwrap() > 0 && slot_stats["rest"].as_u64().unwrap() > 0);
             let proof = if operation == "seed" { &value["reusable_slot"]["seed_preparation"] } else { &preparation };
-            assert!(proof["recovery_result"]["business_facts_sha256"].as_str().is_some());
+            let recovery_requested = if operation == "observe" {
+                serde_json::from_str::<Value>(request["frame"].as_str().unwrap()).unwrap()["recovery_input"].is_object()
+            } else { wire["manual_restart_1d6a"]["recovery_input"].is_object() };
+            if recovery_requested {
+                assert!(proof["recovery_result"]["business_facts_sha256"].as_str().is_some());
+            } else {
+                assert!(proof["current_takeover_facts_sha256"].as_str().is_some());
+            }
         }
         if operation != "seed" { value["restart_preparation"] = preparation; }
         value["test_receipt"] = json!({"operation":operation,"opening_claim_cash":if operation == "seed" {Some("0")} else {None}});

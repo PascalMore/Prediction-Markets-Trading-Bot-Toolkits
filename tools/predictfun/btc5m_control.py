@@ -53,8 +53,8 @@ PAPER72_SECONDS = 259_200
 PAPER72_FINAL_BYTES = 1024 * 1024
 PAPER72_BINARY = BOT.parents[4] / "data/reports/2026-11-19-btc5m-live-parity-and-operations/evidence/candidate-v2/polymarket-toolkits"
 LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence"
-               / "artifacts/recovery-v2/polymarket-toolkits")
-LIVE_BINARY_SHA256 = "c0dcd935faebcbd14c6ac6297a577faef448184eeacd31f26707c687f0156cf0"
+               / "artifacts/recovery-v3/polymarket-toolkits")
+LIVE_BINARY_SHA256 = "76b1e986ba0f6ef1dfa858ba9472d5c34387b942bc4eea161a1642c9aa10a8d9"
 LIVE_PATHS = (
     "src/service/predict_fun/account/runtime_claims/startup_settlement/batch_redemption.rs",
     "tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
@@ -103,6 +103,8 @@ LIVE_PATHS = (
     "src/bot/runtime/live_control/tests/r16_cash_drive.rs",
     "src/bot/runtime/live_control/tests/r16_diagnostics.rs",
     "src/service/predict_fun/account/runtime_claims.rs",
+    "src/service/predict_fun/account/runtime_claims/current_takeover.rs",
+    "src/service/predict_fun/account/runtime_claims/current_takeover/tests.rs",
     "src/service/predict_fun/account/manual_restart_1d6a.rs",
     "tools/predictfun/tests/test_btc5m_reusable_restart.py",
     "src/service/predict_fun/account/manual_restart_1d6a/current_takeover.rs",

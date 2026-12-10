@@ -1,4 +1,128 @@
 //! Malicious map injection is deliberately below full history member proof.
+
+struct StageHook {
+    action: Box<dyn FnOnce(&PredictFunTrader) + Send>,
+    release: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+tokio::task_local! { static STAGE_HOOK: RefCell<Option<StageHook>>; }
+
+/// Consume the task-local action before awaiting; no lock or borrow spans the wait.
+pub(in crate::service::predict_fun::account) async fn before_history_stage(trader: &PredictFunTrader) {
+    let hook = STAGE_HOOK.try_with(|slot| slot.borrow_mut().take()).ok().flatten();
+    if let Some(hook) = hook {
+        (hook.action)(trader);
+        if let Some(release) = hook.release { let _ = release.await; }
+    }
+}
+
+fn r27_assert_real_stage_boundary(trader: &PredictFunTrader) {
+    assert!(RECEIPT.with(|slot| slot.borrow().is_some()), "real Current receipt before stage");
+    assert!(!trader.history_proven.read().is_empty(), "real history proof before stage");
+    assert!(trader.run_context.read().as_ref().unwrap().reconciled_orders.iter()
+        .all(|hash| trader.generations.read().get(hash).is_some_and(|value| *value > 0)));
+}
+
+#[tokio::test]
+async fn rr27_full_runtime_receipt_then_real_stage_conflict() {
+    let (trader, transport) = r27_runtime_fixture(true).await;
+    let (warm, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+    let _snapshot = warm.unwrap().snapshot;
+    assert!(receipt.is_some() && cold_required(&trader).unwrap());
+    let before = transport.calls.lock().len();
+    let (peer, _, _) = capacity_context(2, 1, "mixed").await.unwrap();
+    assert_ne!(peer.identity(), trader.identity(), "independent synthetic identity");
+    let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let called = reached.clone();
+    let hook = StageHook { release: None, action: Box::new(move |owner| {
+        r27_assert_real_stage_boundary(owner);
+        // Move the opaque owner twice. No assertion, await or early return between swaps.
+        {
+            let mut owner_state = owner.startup_history.write();
+            let mut peer_state = peer.startup_history.write();
+            std::mem::swap(&mut *owner_state, &mut *peer_state);
+        }
+        let mismatch = peer.check_history_scope();
+        {
+            let mut owner_state = owner.startup_history.write();
+            let mut peer_state = peer.startup_history.write();
+            std::mem::swap(&mut *owner_state, &mut *peer_state);
+        }
+        assert!(mismatch.unwrap_err().to_string().contains("STARTUP_SCOPE"));
+        called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }) };
+    let (result, receipt) = STAGE_HOOK.scope(RefCell::new(Some(hook)),
+        capture(true, trader.read_runtime_account_observation(None), json!({}))).await;
+    assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("STARTUP_HISTORY_CONFLICT"), "original stage: {error}");
+    assert!(transport.calls.lock().len() > before);
+    assert!(receipt.is_none() && trader.history_proven.read().is_empty());
+    assert!(trader.bound_orders.read().is_empty());
+    assert!(trader.check_history_scope().unwrap_err().to_string().contains("STARTUP_HISTORY_CONFLICT"),
+        "conflict is not erased by recovery cleanup");
+    // Conflict itself rejects commit: pending cleanup is proved by the independent cancel test.
+    assert!(cold_required(&trader).is_err(), "conflict still hard-stops baseline access");
+    println!("RR27_FULL_RUNTIME_STAGE original_stage_conflict=true receipt=0 proof=0 orders=0 conflict_preserved=true");
+}
+
+#[tokio::test]
+async fn rr27_full_runtime_receipt_cancel_and_single_use_release() {
+    for release_read in [false, true] {
+        let (trader, transport) = r27_runtime_fixture(true).await;
+        let request = context_request(&trader).unwrap();
+        let (warm, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+        let snapshot = warm.unwrap().snapshot;
+        assert!(receipt.is_some() && cold_required(&trader).unwrap());
+        let before = transport.calls.lock().len();
+        let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let called = reached.clone();
+        let (release, receiver) = tokio::sync::oneshot::channel();
+        let hook = StageHook { release: Some(receiver), action: Box::new(move |owner| {
+            r27_assert_real_stage_boundary(owner);
+            called.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }) };
+        let (result, receipt) = STAGE_HOOK.scope(RefCell::new(Some(hook)), capture(true, async {
+            let mut read = Box::pin(trader.read_runtime_account_observation(None));
+            for _ in 0..10000 {
+                assert!(futures_util::poll!(read.as_mut()).is_pending(), "must reach original stage hook");
+                if reached.load(std::sync::atomic::Ordering::SeqCst) == 1 { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(transport.calls.lock().len() > before);
+            r27_assert_real_stage_boundary(&trader);
+            assert!(STAGE_HOOK.with(|slot| slot.borrow().is_none()), "hook consumed before await");
+            if !release_read {
+                drop(read); // Receipt task-local remains live while the original guard drops.
+                assert!(RECEIPT.with(|slot| slot.borrow().is_none()));
+                assert!(trader.history_proven.read().is_empty());
+                let error = trader.commit_history(request.run(), request.window(), &snapshot).unwrap_err();
+                assert!(error.to_string().contains("STARTUP_AUDIT"), "old real pending cleared: {error}");
+                assert!(cold_required(&trader).unwrap());
+                return None;
+            }
+            release.send(()).unwrap();
+            let observation = read.await.unwrap();
+            assert!(RECEIPT.with(|slot| slot.borrow().is_some()));
+            // A further complete read in the same scope must not consume or await this hook again.
+            let next = trader.read_runtime_account_observation(None).await.unwrap();
+            assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(observation.snapshot.complete && next.snapshot.complete);
+            trader.commit_history(request.run(), request.window(), &next.snapshot).unwrap();
+            assert!(!cold_required(&trader).unwrap());
+            Some(next.snapshot)
+        }, json!({}))).await;
+        assert_eq!(result.is_some(), release_read);
+        assert_eq!(receipt.is_some(), release_read);
+        if release_read {
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt["schema_version"], "btc5m-unknown-recovery-preparation/1");
+            assert!(receipt["recovery_result"].is_object());
+        }
+        assert!(trader.bound_orders.read().is_empty());
+        println!("RR27_FULL_RUNTIME_STAGE release={release_read} reached=1 single_use=true no_runtime_orders=true");
+    }
+}
 use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::RecoveryConstraints;
 use crate::service::predict_fun::{ApiOrderData, decimal_to_wei_exact};
 use super::*;
@@ -859,6 +983,189 @@ async fn rr27_recovery_late_failures_and_cancellation_clear_only_owned_scope() {
         if fault == "committed" { assert!(!cold_required(&trader).unwrap()); }
         else if fault != "other-scope" { assert!(cold_required(&trader).unwrap()); }
         println!("RR27_LATE_ATOMIC {fault} protected={protected}");
+    }
+}
+
+/// Count only raw external responses; qualification and state remain production code.
+struct R27RuntimeTransport {
+    inner: std::sync::Arc<dyn crate::service::predict_fun::account::SyntheticTransport>,
+    calls: parking_lot::Mutex<Vec<String>>,
+}
+impl crate::service::predict_fun::account::SyntheticTransport for R27RuntimeTransport {
+    fn auth_token(&self) -> String { self.inner.auth_token() }
+    fn rpc(&self, method: &str, params: &Value) -> Result<Value, crate::service::venue::VenueError> {
+        self.calls.lock().push(method.to_owned());
+        self.inner.rpc(method, params)
+    }
+    fn rest(&self, method: &reqwest::Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
+        assert_eq!(*method, reqwest::Method::GET, "no runtime write");
+        self.calls.lock().push(path.to_owned());
+        self.inner.rest(method, path, bearer, body)
+    }
+}
+fn r27_runtime_transport(mut trader: PredictFunTrader) -> (PredictFunTrader, std::sync::Arc<R27RuntimeTransport>) {
+    let transport = std::sync::Arc::new(R27RuntimeTransport {
+        inner: trader.client.synthetic.as_ref().unwrap().clone(), calls: Default::default(),
+    });
+    std::sync::Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(transport.clone());
+    (trader, transport)
+}
+
+/// Full runtime fixture: archive bytes and raw DTO/RPC, never a qualified HistoryRead.
+/// The canonical reports directory is a private scratch overlay in the offline runner.
+async fn r27_runtime_fixture(recovery: bool) -> (PredictFunTrader, std::sync::Arc<R27RuntimeTransport>) {
+    if !recovery {
+        let (trader, context, _) = capacity_context(2, 1, "mixed").await.unwrap();
+        *trader.run_context.write() = Some(context);
+        let request = context_request(&trader).unwrap();
+        assert!(request.recovery().is_none());
+        trader.begin_history(request.run(), request.window()).unwrap();
+        return r27_runtime_transport(trader);
+    }
+    assert_eq!(std::env::var("RR26_CANONICAL_OVERLAY").as_deref(), Ok("1"));
+    use crate::service::predict_fun::account::manual_restart_1d6a::{
+        RestartObservation, sha256_hex, current_takeover::tests::inputs,
+    };
+    let (trader, hashes, _, _) = PredictFunTrader::r27_archived_fixture("").await;
+    let (request, base) = r27_archived_source_request();
+    let input = &request.recovery().unwrap().input;
+    let relative = format!("{}/old-activation.json", input["source_root"].as_str().unwrap());
+    let reports = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors().nth(5).unwrap().join("data/reports");
+    let destination = reports.join(&relative);
+    let bytes = std::fs::read(base.join(&relative)).unwrap();
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    if destination.exists() { assert_eq!(std::fs::read(&destination).unwrap(), bytes); }
+    else {
+        use std::io::Write;
+        std::fs::OpenOptions::new().write(true).create_new(true).open(&destination)
+            .unwrap().write_all(&bytes).unwrap();
+    }
+    std::fs::remove_dir_all(base).unwrap();
+    let (_, _, raw, _) = inputs();
+    let frame = json!({"kind":"btc5m-startup-observation/3", "intent_sha256":sha256_hex(raw.as_bytes()),
+        "safety_facts_sha256":recovery_sha(request.safety()).unwrap(), "safety_facts":request.safety(),
+        "binding":input["binding"], "recovery_input":input});
+    let observation = RestartObservation::from_frame(&raw, &startup_settlement::canonical_lf(&frame).unwrap(),
+        &hashes, std::path::Path::new("synthetic/account-read-config.json"),
+        std::path::Path::new("synthetic/reconciliation-pass-1.json"), Utc::now()).unwrap();
+    {
+        let mut context = trader.run_context.write();
+        let context = context.as_mut().unwrap();
+        context.restart_approval = None;
+        context.restart_observation = Some(observation);
+    }
+    trader.begin_history(request.run(), request.window()).unwrap();
+    // This is the real source gate, not a replacement for it or its later reads.
+    assert!(verified_recovery_request(&trader).unwrap().is_some());
+    r27_runtime_transport(trader)
+}
+
+/// Poll the complete runtime until its actual transport RTT awaits after history.
+/// The runner fixes a nonzero synthetic RTT; no pending future is inserted here.
+async fn r27_runtime_cancel_at_raw_wait(trader: &PredictFunTrader, transport: &R27RuntimeTransport, switch_scope: bool) {
+    assert_eq!(std::env::var("YQUANT_SYNTH_RTT_MS").as_deref(), Ok("1"));
+    let before = transport.calls.lock().len();
+    let (cancelled, receipt) = capture(true, async {
+        let mut read = Box::pin(trader.read_runtime_account_observation(None));
+        let mut reached = false;
+        for _ in 0..10000 {
+            let polled = futures_util::poll!(read.as_mut());
+            assert!(polled.is_pending(), "runtime must suspend at a real raw read before success");
+            if transport.calls.lock().len() > before && !trader.history_proven.read().is_empty() {
+                reached = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert!(reached, "raw responses and a real history proof precede cancellation");
+        assert!(RECEIPT.with(|slot| slot.borrow().is_none()), "no Current success yet");
+        {
+            let calls = transport.calls.lock();
+            println!("RR27_RUNTIME_WAIT new_raw_responses={} last_raw={:?} proven={}",
+                calls.len() - before, calls.last(), trader.history_proven.read().len());
+        }
+        if switch_scope {
+            trader.run_context.write().as_mut().unwrap().restart_observation = None;
+            trader.run_context.write().as_mut().unwrap().restart_approval = None;
+            trader.begin_history("rr27-other-run", "rr27-other-window").unwrap();
+            let history = trader.reconcile_account_history().await.unwrap();
+            assert!(!trader.history_proven.read().is_empty());
+            assert!(history.recovery_orders.is_empty(), "other scope is a normal history read");
+        }
+        drop(read); // Drop the complete production future at its actual raw RTT await.
+        true
+    }, json!({})).await;
+    assert!(cancelled && receipt.is_none());
+    assert!(trader.bound_orders.read().is_empty(), "no runtime order");
+}
+
+#[tokio::test]
+async fn rr27_full_runtime_recovery_success_and_raw_wait_cancellation() {
+    let (trader, transport) = r27_runtime_fixture(true).await;
+    let request = context_request(&trader).unwrap();
+    let (result, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+    let snapshot = result.unwrap().snapshot;
+    assert!(snapshot.complete && snapshot.positions_explained);
+    let receipt = receipt.expect("real Current through the complete runtime");
+    assert_eq!(receipt["schema_version"], "btc5m-unknown-recovery-preparation/1");
+    assert!(receipt["recovery_result"].is_object());
+    assert!(cold_required(&trader).unwrap(), "stage is not a committed baseline");
+    // The prior successful full read really staged this pending snapshot.
+    // Cancel a second full read; only the production guard may clear it.
+    r27_runtime_cancel_at_raw_wait(&trader, &transport, false).await;
+    assert!(trader.history_proven.read().is_empty() && cold_required(&trader).unwrap());
+    let error = trader.commit_history(request.run(), request.window(), &snapshot).unwrap_err();
+    assert!(error.to_string().contains("STARTUP_AUDIT"), "real pending cleared: {error}");
+    println!("RR27_FULL_RUNTIME recovery=true warm_pending_cancelled=true pending=0 cache=0");
+    let (trader, transport) = r27_runtime_fixture(true).await;
+    assert!(trader.history_proven.read().is_empty(), "fresh uncommitted cold scope");
+    r27_runtime_cancel_at_raw_wait(&trader, &transport, false).await;
+    assert!(trader.history_proven.read().is_empty());
+    assert!(cold_required(&trader).unwrap());
+    let error = trader.commit_history(request.run(), request.window(), &snapshot).unwrap_err();
+    assert!(error.to_string().contains("STARTUP_AUDIT"), "pending cleared: {error}");
+    assert!(trader.run_context.read().as_ref().unwrap().reconciled_orders.iter()
+        .all(|hash| trader.generations.read().get(hash).is_some_and(|value| *value > 0)),
+        "cancelled cold read used actual history generations");
+    println!("RR27_FULL_RUNTIME recovery=true success_receipt=true cancelled=true cache=0 pending=0 committed=false orders=0");
+}
+
+#[tokio::test]
+async fn rr27_full_runtime_none_cancellation_preserves_normal_pending() {
+    let (trader, transport) = r27_runtime_fixture(false).await;
+    let request = context_request(&trader).unwrap();
+    let (result, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+    let snapshot = result.unwrap().snapshot;
+    assert!(receipt.is_some());
+    let proven = trader.history_proven.read().len();
+    assert!(proven > 0 && cold_required(&trader).unwrap());
+    r27_runtime_cancel_at_raw_wait(&trader, &transport, false).await;
+    assert_eq!(trader.history_proven.read().len(), proven);
+    // A real commit of the original runtime snapshot proves its pending survived.
+    trader.commit_history(request.run(), request.window(), &snapshot).unwrap();
+    assert!(!cold_required(&trader).unwrap());
+    println!("RR27_FULL_RUNTIME recovery=None cancelled=true normal_cache_preserved=true pending_preserved=true");
+}
+
+#[tokio::test]
+async fn rr27_full_runtime_cancellation_preserves_committed_and_other_scope() {
+    for other_scope in [false, true] {
+        let (trader, transport) = r27_runtime_fixture(true).await;
+        let request = context_request(&trader).unwrap();
+        let (result, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+        let snapshot = result.unwrap().snapshot;
+        assert!(receipt.is_some());
+        if !other_scope { trader.commit_history(request.run(), request.window(), &snapshot).unwrap(); }
+        r27_runtime_cancel_at_raw_wait(&trader, &transport, other_scope).await;
+        assert!(!trader.history_proven.read().is_empty(), "protected cache survives");
+        if other_scope {
+            assert!(trader.startup_proof_required("rr27-other-run", "rr27-other-window").unwrap());
+        } else {
+            assert!(!cold_required(&trader).unwrap());
+            trader.commit_history(request.run(), request.window(), &snapshot).unwrap();
+        }
+        println!("RR27_FULL_RUNTIME cancelled=true other_scope={other_scope} protected_cache=true committed_preserved={}", !other_scope);
     }
 }
 

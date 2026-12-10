@@ -347,7 +347,18 @@ sys.exit(int(sys.argv[2]))
         client.get_database.return_value = database
         driver = stack.enter_context(patch("pymongo.MongoClient", return_value=client))
         order = []
-        evidence = self.root / "evidence"
+        # Keep the real canonical path validator under an isolated project root.
+        original_bot = control.BOT
+        fixture_bot = self.root / original_bot.relative_to(original_bot.parents[4])
+        fixture_bot.mkdir(parents=True)
+        for name in ("src", "tools", "docs", "Cargo.toml", "Cargo.lock"):
+            (fixture_bot / name).symlink_to(original_bot / name, target_is_directory=(original_bot / name).is_dir())
+        for original, target in ((original_bot.parents[4], self.root), (original_bot, fixture_bot)):
+            if (original / ".git").exists():
+                (target / ".git").symlink_to(original / ".git", target_is_directory=(original / ".git").is_dir())
+        stack.enter_context(patch.object(control, "BOT", fixture_bot))
+        day = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date().isoformat()
+        evidence = self.root / f"data/reports/{day}-btc5m-controlled-paper/evidence"
         def secret():
             self.assertEqual([call[0] for call in collection.calls], ["insert", "read"])
             directory = evidence / native_started["run_id"]
@@ -483,6 +494,108 @@ sys.exit(int(sys.argv[2]))
             self.assertEqual(files[path], hashlib.sha256((control.BOT / path).read_bytes()).hexdigest(),
                              path)
         return r21
+
+    def _rr27_expected_identity(self):
+        """Read the runner's independently frozen public-source/ordinary-input ledger."""
+        from pytest import MonkeyPatch
+        from test_btc5m_reusable_restart import bind_current_ordinary_candidate
+        candidate = MonkeyPatch()
+        self.addCleanup(candidate.undo)
+        bind_current_ordinary_candidate(candidate)
+        ledger = json.loads((Path(os.environ["TMPDIR"]).parent /
+                             "rr27-identity-ledger.json").read_bytes())
+        expected = ledger["identity"]
+        self.assertEqual(expected["main_head"], "6fda516e2b8fa5d0e3b4574276d4c7efc646346a")
+        self.assertEqual(expected["bot_head"], "b3d4c66c9ba9d16451ec84a85278f96f5e634bee")
+        self.assertEqual(expected["binary_sha256"],
+                         "6b6c307a62625a2c6ec8967481fff9c05ae427d52c6d5ed13020e7b5397d19ee")
+        self.assertEqual(str(control.LIVE_BINARY), ledger["live_binary"])
+        self.assertEqual(hashlib.sha256(control.LIVE_BINARY.read_bytes()).hexdigest(),
+                         expected["binary_sha256"])
+        for name, digest in expected["files"].items():
+            self.assertEqual(hashlib.sha256((control.BOT / name).read_bytes()).hexdigest(), digest, name)
+        for name, digest in ledger["ordinary_inputs"].items():
+            self.assertEqual(hashlib.sha256((control.BOT / name).read_bytes()).hexdigest(), digest, name)
+        return expected
+
+    def test_current_candidate_identity_reaches_signed_dispatch(self):
+        """Current identity reaches the real controller; only external transports differ."""
+        expected = self._rr27_expected_identity()
+        original_stream = self.native_stream
+        self.native_stream = lambda _first, _last: original_stream(301, 303)
+        instant = datetime.datetime.now(datetime.timezone.utc)
+        class FixedTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return instant.astimezone(tz) if tz else instant.replace(tzinfo=None)
+        with patch.object(control.datetime, "datetime", FixedTime), \
+                patch.object(control, "boottime", return_value=100):
+            args, root, child, loader, collection, _path, _driver, _database, builder = self.launch_fixture(
+                real_identity=True)
+            facts = control.run(args, environment={}, evidence_root=root, popen=child)
+        self.assertEqual(facts["launcher_exit"], 0, facts)
+        self.assertEqual(facts["child_returncode"], 0)
+        child.assert_called_once()
+        loader.assert_called_once()
+        builder.assert_called_once()
+        command = child.call_args.args[0]
+        self.assertEqual(command[0], str(control.LIVE_BINARY))
+        directory = root / args[args.index("--run-id") + 1]
+        self.assertEqual(command.count("--controlled-live-manifest"), 1)
+        self.assertEqual(command[command.index("--controlled-live-manifest") + 1],
+                         str(directory / "live-context.json"))
+        self.assertEqual(command[command.index("--controlled-mode") + 1], "signed-future-live")
+        self.assertEqual(command[-2:], ["run", "btc-arb"])
+        self.assertEqual(child.call_args.kwargs["cwd"], control.BOT)
+        self.assertIs(child.call_args.kwargs["shell"], False)
+        started = json.loads((directory / "started.json").read_bytes())
+        public = json.loads((directory / "public-config.json").read_bytes())
+        context = json.loads((directory / "live-context.json").read_bytes())
+        self.assertEqual(started["candidate_identity"], expected)
+        self.assertEqual(started["public_config_identity"]["sha256"],
+                         hashlib.sha256(self.live.canonical(public)).hexdigest())
+        self.assertEqual(context["candidate_digest"], self.live.candidate_digest(started))
+        self.assertEqual([call[0] for call in collection.calls], ["insert", "read"])
+        calls_before = copy.deepcopy(collection.calls)
+        with self.assertRaises(control.Refused) as refused:
+            control.run(args, environment={}, evidence_root=root, popen=child)
+        self.assertEqual(refused.exception.reason, "DUPLICATE_RUN")
+        self.assertEqual(collection.calls, calls_before)
+        self.assertEqual(len(collection.documents), 1)
+        self.assertEqual((child.call_count, loader.call_count, builder.call_count), (1, 1, 1))
+
+    def test_current_public_identity_covers_upstream_and_loaded_files(self):
+        """Current bytes and loaded modules agree with the independent pre-run ledger."""
+        import btc5m_live_guard as guard
+        expected = self._rr27_expected_identity()
+        identity = control.public_identity({}, live=True)
+        self.assertEqual(identity, expected)
+        for module in (control, local_signer, self.live, guard):
+            assert module.__file__ is not None
+            path = Path(module.__file__).resolve()
+            name = str(path.relative_to(control.BOT.resolve()))
+            self.assertIn(name, expected["files"])
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), expected["files"][name])
+        started, public, context = self.metadata(self.native_stream(1648, 1649)[0])
+        started["candidate_identity"] = identity
+        context["candidate_digest"] = self.live.candidate_digest(started)
+        self.live.check_metadata(started, public, context)
+        for field in ("main_head", "bot_head", "binary_sha256"):
+            with self.subTest(field=field):
+                broken = copy.deepcopy(started)
+                broken["candidate_identity"][field] = "0" * len(identity[field])
+                with self.assertRaises(self.live.LiveInvalid):
+                    self.live.check_metadata(broken, public, context)
+        for name in expected["files"]:
+            for missing in (True, False):
+                with self.subTest(source=name, missing=missing):
+                    broken = copy.deepcopy(started)
+                    if missing:
+                        del broken["candidate_identity"]["files"][name]
+                    else:
+                        broken["candidate_identity"]["files"][name] = "0" * 64
+                    with self.assertRaises(self.live.LiveInvalid):
+                        self.live.check_metadata(broken, public, context)
 
     def test_deployed_identity_reaches_original_signed_dispatch_and_fixed_manifest(self):
         """Actual identity and controller; only storage/secret/child transports are fake."""

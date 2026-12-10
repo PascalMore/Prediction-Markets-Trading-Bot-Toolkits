@@ -965,6 +965,8 @@ impl PredictFunTrader {
                 return Err(lag.into());
             }
             if closed.is_none() {
+                #[cfg(test)]
+                current_takeover::tests::before_history_stage(self).await;
                 self.stage_history(&observation.snapshot, &history, explanation.official)?;
             } else if let Ok(probing) = CASH_READ.try_with(|slot| slot.borrow().request.is_some()) {
                 if probing {

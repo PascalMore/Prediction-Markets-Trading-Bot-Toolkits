@@ -326,21 +326,9 @@ pub(super) fn prepare_reconciliation(
     event_reason: &str,
 ) -> Result<Option<PreparedLiveEvent>, String> {
     let Some(run) = state.live.controlled.as_ref() else { return Ok(None); };
-    let mut positions = Vec::new();
-    let mut foreign = snapshot.identity != run.identity || !snapshot.positions_explained;
-    for (token, shares) in &snapshot.positions {
-        let records: Vec<_> = state.live.attempts.iter().filter_map(|(id, handle)| {
-            let record = handle.lock();
-            (record.identity.token_id == *token).then_some((*id, record.identity.market_id))
-        }).collect();
-        if let Some((_, market)) = records.first() {
-            let cost = records.iter().try_fold(U256::ZERO, |total, (id, _)|
-                total.checked_add(state.live.net_cash.get(id).copied().unwrap_or(U256::ZERO)));
-            positions.push(LivePosition { market_id: market.to_string(), token: token.clone(),
-                net_shares_atoms: shares.to_string(), cost_atoms: cost.map(|cost| cost.to_string()) });
-        } else { foreign = true; }
-    }
-    positions.sort_by(|left, right| (&left.market_id, &left.token).cmp(&(&right.market_id, &right.token)));
+    let projection = window_positions(state, Some(snapshot));
+    let positions = projection.account;
+    let mut foreign = projection.foreign;
     let mut open_hashes = Vec::new();
     for order in &snapshot.open_orders {
         let hash = state.live.attempts.values().find_map(|handle| {
@@ -386,6 +374,88 @@ fn settled_holding(
         })
 }
 
+/// The account and local views share token grouping, costs and settlement rules.
+/// Only the account view needs an exact authoritative quantity to retire shares.
+struct WindowPositions {
+    account: Vec<LivePosition>,
+    ledger: Vec<LivePosition>,
+    foreign: bool,
+}
+
+fn window_positions(
+    state: &crate::bot::runtime::State,
+    snapshot: Option<&crate::service::venue::AccountSnapshot>,
+) -> WindowPositions {
+    use std::collections::BTreeMap;
+    let run = state.live.controlled.as_ref().expect("controlled projection");
+    let mut groups = BTreeMap::<String, Vec<_>>::new();
+    for (id, handle) in &state.live.attempts {
+        let record = handle.lock();
+        groups.entry(record.identity.token_id.clone()).or_default()
+            .push((*id, record.identity.market_id, record.phase, record.identity.account == run.identity));
+    }
+    let mut projection = WindowPositions { account: Vec::new(), ledger: Vec::new(),
+        foreign: snapshot.is_some_and(|read| read.identity != run.identity
+            || !read.positions_explained) };
+    for (token, records) in &groups {
+        let market = records[0].1;
+        let same_market = records.iter().all(|(_, other, _, owned)| *other == market && *owned);
+        let inventory = records.iter().try_fold(U256::ZERO, |total, (id, _, _, _)|
+            total.checked_add(state.live.net_inventory.get(id).copied().unwrap_or(U256::ZERO)));
+        let cost = records.iter().try_fold(U256::ZERO, |total, (id, _, _, _)|
+            total.checked_add(state.live.net_cash.get(id).copied().unwrap_or(U256::ZERO)));
+        let settled = same_market && records.iter().all(|(id, _, phase, _)| {
+            let reserved = state.live.reservations.get(id).copied().unwrap_or(U256::ZERO)
+                .max(state.live.observed_risk_floor.get(id).copied().unwrap_or(U256::ZERO)
+                    .saturating_sub(state.live.net_cash.get(id).copied().unwrap_or(U256::ZERO)));
+            let quantity = state.live.net_inventory.get(id).copied().unwrap_or(U256::ZERO);
+            *phase == AttemptPhase::Closed && reserved.is_zero() && state.live.net_inventory.contains_key(id)
+                && (quantity.is_zero() || settled_holding(quantity,
+                    state.live.claims.get(id).copied(), run.attempt_outcomes.get(id)))
+        });
+        let position = |shares: U256| LivePosition { market_id: market.to_string(),
+            token: token.clone(), net_shares_atoms: shares.to_string(),
+            cost_atoms: cost.map(|value| value.to_string()) };
+        if !same_market { projection.foreign = true; }
+        let authoritative: Vec<_> = snapshot.into_iter().flat_map(|read| &read.positions)
+            .filter(|(owned, _)| owned == token).collect();
+        for (_, shares) in &authoritative {
+            let retired = settled && authoritative.len() == 1
+                && snapshot.is_some_and(|read| read.complete
+                    && read.positions_explained && read.identity == run.identity)
+                && inventory == Some(*shares);
+            if !retired { projection.account.push(position(*shares)); }
+        }
+        // An absent account position never erases unclaimed local risk. Keep
+        // the original exact claimed-win explanation, now for the whole token.
+        let claimed = same_market && snapshot.is_some_and(|read| read.identity == run.identity
+            && read.claimed_win.iter().any(|win| win.token == *token
+                && Some(win.inventory_atoms) == inventory));
+        if !settled && !claimed {
+            if let Some(shares) = inventory.filter(|shares| !shares.is_zero()) {
+                projection.ledger.push(position(shares));
+            } else if inventory.is_none() {
+                // Overflow is not an empty holding: keep each original risk
+                // record so the strict consumer rejects the unaggregated view.
+                for (id, market, _, _) in records {
+                    projection.ledger.push(LivePosition { market_id: market.to_string(), token: token.clone(),
+                        net_shares_atoms: state.live.net_inventory[id].to_string(),
+                        cost_atoms: state.live.net_cash.get(id).map(|cash| cash.to_string()) });
+                }
+            }
+        }
+    }
+    if snapshot.is_some_and(|read| read.positions.iter()
+        .any(|(token, _)| !groups.contains_key(token))) {
+        projection.foreign = true;
+    }
+    for positions in [&mut projection.account, &mut projection.ledger] {
+        positions.sort_by(|left, right| (&left.market_id, &left.token)
+            .cmp(&(&right.market_id, &right.token)));
+    }
+    projection
+}
+
 /// Prepare the payout record of a claim that became ledger cash.
 ///
 /// The claim's cash is the venue's own read-back of the exact atoms it paid,
@@ -421,7 +491,8 @@ pub(super) fn prepare_final(
     if run.emitter.is_finished() { return Ok(Vec::new()); }
     let now = run.phase1.clock.now().map_err(|_| "DATA_UNAVAILABLE")?;
     let mut unresolved = Vec::new();
-    let mut positions = Vec::new();
+    let positions = window_positions(state,
+        run.account_read.as_ref().map(|read| &read.snapshot)).ledger;
     let mut cash_complete = true;
     let risk = super::live_accounting::risk_exposure(&state.live);
     let mut ids: Vec<_> = state.live.attempts.keys().copied().collect();
@@ -443,27 +514,7 @@ pub(super) fn prepare_final(
             let credit = state.live.claims.get(&id).copied();
             let outcome = run.attempt_outcomes.get(&id);
             let settled = settled_holding(inventory, credit, outcome);
-            if !settled {
-                cash_complete = false;
-                // An unsettled holding is open risk and stays in the terminal
-                // set unless the venue's own account read explains it as a
-                // claimed win: the same token with the same inventory. That
-                // claim is the only venue fact that removes a holding while
-                // leaving a residual (a claim that did not pay exactly), and
-                // the reader can reconcile the remainder only when the
-                // position is gone. Every other unsettled holding is retained.
-                let claimed = run.account_read.as_ref().is_some_and(|read| read
-                    .snapshot
-                    .claimed_win
-                    .iter()
-                    .any(|win| win.token == record.identity.token_id
-                        && win.inventory_atoms == inventory));
-                if !claimed {
-                    positions.push(LivePosition { market_id: record.identity.market_id.to_string(),
-                        token: record.identity.token_id.clone(), net_shares_atoms: inventory.to_string(),
-                        cost_atoms: state.live.net_cash.get(&id).map(|cash| cash.to_string()) });
-                }
-            }
+            if !settled { cash_complete = false; }
         }
     }
     // An empty local ledger is not evidence of an empty authoritative account:
@@ -693,6 +744,97 @@ impl PreparedLiveEvent {
             return Err(reason::OUTPUT_INVALID.into());
         }
         Ok(self.seq)
+    }
+}
+
+#[cfg(test)]
+mod rr27_projection_tests {
+    use super::*;
+    use crate::bot::runtime::{Broker, live_control::{ControlledLiveState, LiveOutcome}};
+    use crate::service::venue::{AccountIdentity, AccountMode, AccountSnapshot, AttemptRecord,
+        OrderIdentity};
+
+    #[test]
+    fn rr27_window_projection_preserves_unexplained_risk_and_raw_zero_audit() {
+        let broker = Broker::new(crate::config::StrategyLimits::default(), false, None, None).unwrap();
+        let identity = AccountIdentity { venue: crate::models::VenueId::PredictFun, chain_id: 56,
+            mode: AccountMode::PredictAccount, trading_address: format!("0x{}", "1".repeat(40)),
+            signer_address: format!("0x{}", "2".repeat(40)) };
+        let now = Utc::now();
+        let options = crate::config::controlled_live::ControlledLiveOptions {
+            account_identity: None, contract: crate::config::controlled_live::LIVE_CONTRACT.into(),
+            operations_mode: crate::config::controlled_live::OperationsMode::Supervised,
+            risk_window_id: "projection-window".into(), authorization_ref: "offline".into(),
+            deadline_at: now + chrono::Duration::hours(1), budget_secs: 3600,
+            params: crate::config::RunParameters::legacy(), restart_approval: None,
+            gas_policy: crate::config::controlled_live::GasPolicy { payer_address: identity.signer_address.clone(),
+                minimum_balance_atoms: U256::from(1), maximum_consumption_atoms: U256::from(100) },
+        };
+        let mut state = broker.state.lock();
+        state.live.controlled = Some(ControlledLiveState::new("projection".into(),
+            crate::bot::runtime::phase1_control::Phase1Run::new(
+                Arc::new(crate::service::observation::FixtureClock::new(now)),
+                crate::bot::arbitrage::phase1::StrategyContract::Phase1NetShares, 0.03, 30.0),
+            options, identity.clone()));
+        for id in [1u64, 2] {
+            crate::bot::runtime::live::reserve_attempt(&mut state.live, AttemptRecord {
+                identity: OrderIdentity { account: identity.clone(), local_attempt_id: id, market_id: 1,
+                    token_id: "11".into(), side: crate::models::Side::Buy,
+                    signed_hash: Some(format!("0x{id:064x}")), venue_order_id: None },
+                request_gross_atoms: U256::from(5), r0: U256::ZERO, reserved_sell: U256::ZERO,
+                phase: AttemptPhase::Closed, submission: Submission::Accepted, last_reason: None,
+            });
+            state.live.net_inventory.insert(id, U256::from(5));
+            state.live.net_cash.insert(id, U256::from(id));
+            state.live.controlled.as_mut().unwrap().attempt_outcomes.insert(id, LiveOutcome {
+                payout_yes: Some(0.0), result_prices: (100.0, 99.0),
+                position_net_atoms: U256::from(5), claim_value_atoms: Some(U256::ZERO), cash_confirmed: true });
+        }
+        let mut snapshot = AccountSnapshot { identity, collateral_atoms: Some(U256::from(98)),
+            gas_atoms: Some(U256::from(100)), positions: vec![("11".into(), U256::from(10))],
+            positions_explained: true, settled_zero: vec![], claimed_win: vec![], open_orders: vec![], complete: true };
+        let view = window_positions(&state, Some(&snapshot));
+        assert!(view.account.is_empty() && view.ledger.is_empty() && !view.foreign);
+        assert_eq!(state.live.net_inventory[&1], U256::from(5));
+        assert_eq!(state.live.controlled.as_ref().unwrap().attempt_outcomes[&1].position_net_atoms, U256::from(5));
+        snapshot.positions[0].1 += U256::from(1);
+        assert_eq!(window_positions(&state, Some(&snapshot)).account[0].net_shares_atoms, "11");
+        snapshot.positions[0].1 = U256::from(10);
+        snapshot.positions.push(("foreign".into(), U256::from(7)));
+        assert!(window_positions(&state, Some(&snapshot)).foreign);
+        snapshot.positions.pop();
+        let duplicate = snapshot.positions[0].clone();
+        snapshot.positions.push(duplicate);
+        assert_eq!(window_positions(&state, Some(&snapshot)).account.len(), 2);
+        snapshot.positions.pop();
+        snapshot.complete = false;
+        assert_eq!(window_positions(&state, Some(&snapshot)).account.len(), 1);
+        snapshot.complete = true;
+        snapshot.positions_explained = false;
+        assert!(window_positions(&state, Some(&snapshot)).foreign);
+        assert_eq!(window_positions(&state, Some(&snapshot)).account.len(), 1);
+        snapshot.positions_explained = true;
+        state.live.reservations.insert(2, U256::from(1));
+        assert_eq!(window_positions(&state, Some(&snapshot)).account.len(), 1);
+        state.live.reservations.insert(2, U256::ZERO);
+        state.live.attempts[&2].lock().phase = AttemptPhase::Submitted;
+        assert_eq!(window_positions(&state, Some(&snapshot)).ledger.len(), 1);
+        state.live.attempts[&2].lock().phase = AttemptPhase::Closed;
+        for id in [1u64, 2] {
+            state.live.controlled.as_mut().unwrap().attempt_outcomes.get_mut(&id).unwrap()
+                .claim_value_atoms = Some(U256::from(5));
+            state.live.claims.insert(id, (U256::from(5), U256::from(5)));
+        }
+        assert!(window_positions(&state, Some(&snapshot)).account.is_empty());
+        state.live.claims.insert(2, (U256::from(5), U256::from(4)));
+        assert_eq!(window_positions(&state, Some(&snapshot)).ledger.len(), 1);
+        state.live.controlled.as_mut().unwrap().attempt_outcomes.remove(&2);
+        let view = window_positions(&state, Some(&snapshot));
+        assert_eq!(view.account.len(), 1);
+        assert_eq!(view.ledger[0].net_shares_atoms, "10");
+        assert_eq!(view.ledger[0].cost_atoms.as_deref(), Some("3"));
+        snapshot.positions.clear();
+        assert_eq!(window_positions(&state, Some(&snapshot)).ledger.len(), 1);
     }
 }
 

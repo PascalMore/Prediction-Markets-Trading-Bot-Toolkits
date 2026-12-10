@@ -15,6 +15,44 @@ import btc5m_launch as launch
 NOW = dt.datetime(2026, 11, 22, 12, 0, tzinfo=dt.timezone.utc)
 
 
+def test_m123_rotation_client_options_without_loader(monkeypatch):
+    """Actual rotation-client helper without loader/config/network side effects."""
+    import pymongo
+    from pymongo.write_concern import WriteConcern
+    import btc5m_live_guard as guard
+    uri = 'mongodb://synthetic.invalid:27017/tradingagents?tls=false'
+    constructors, databases = [], []
+    database = object()
+    class Client:
+        def get_database(self, name, **options):
+            databases.append((name, options))
+            return database
+    client = Client()
+    def connect(value, **options):
+        constructors.append((value, options))
+        return client
+    before = {name for name in sys.modules if name.startswith('loaders')}
+    monkeypatch.setattr(pymongo, 'MongoClient', connect)
+    result = launch._rotation_client(uri)
+    assert result == (client, uri, database, guard, pymongo, WriteConcern)
+    assert len(constructors) == 1
+    value, options = constructors[0]
+    assert value == uri
+    assert options['retryWrites'] is False and options['connect'] is False
+    for name in ('serverSelectionTimeoutMS', 'connectTimeoutMS', 'socketTimeoutMS'):
+        assert 0 < options[name] <= 5000
+    assert len(databases) == 1 and databases[0][0] == 'tradingagents'
+    assert databases[0][1]['read_concern'].document == {'level':'majority'}
+    assert {name for name in sys.modules if name.startswith('loaders')} == before
+    error = RuntimeError('synthetic client construction refused')
+    def refuse(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(pymongo, 'MongoClient', refuse)
+    with pytest.raises(RuntimeError) as refused:
+        launch._rotation_client(uri)
+    assert refused.value is error
+
+
 def configured():
     data = json.loads((Path(__file__).resolve().parents[1] / 'btc5m-controlled-paper.json').read_text())
     data['bot'].update(enable_trading=True, mock_trading=False)
@@ -709,6 +747,9 @@ def test_rr26_calendar_original_entry(native_main, monkeypatch, variant):
     env = native_main
     initial = dt.datetime.combine(dt.datetime.now(dt.timezone.utc).date(),
                                   dt.time(15, 59, 59), tzinfo=dt.timezone.utc)
+    # The controlled calendar may precede wall time; keep the old guard earlier.
+    env.collection.record['armed_at'] = (initial - dt.timedelta(minutes=1)).isoformat(timespec='milliseconds')
+    env.old['armed_at'] = env.collection.record['armed_at']
     clock = {'at': initial}
     class Clock(dt.datetime):
         @classmethod
@@ -733,6 +774,9 @@ def test_rr26_calendar_original_entry(native_main, monkeypatch, variant):
     shift(record)
     env.record.write_text(json.dumps(record))
     argv = list(env.argv)
+    calendar_day = initial.astimezone(dt.timezone(dt.timedelta(hours=8))).date().isoformat()
+    argv[argv.index('--evidence-root') + 1] = str(
+        launch.ROOT / f'data/reports/{calendar_day}-btc5m-controlled-paper/evidence')
     if variant in ('default', 'entry-cross'):
         index = argv.index('--evidence-root')
         del argv[index:index + 2]
@@ -1628,6 +1672,168 @@ def test_m123_malformed_old_guard_never_writes(native_main, field):
     assert launch.main(env.argv) == 1
     assert env.activation.read_bytes() == before
     assert env.calls == []
+
+
+@pytest.mark.parametrize('status,reason,execution,expected', [
+    ('INCOMPLETE', 'FACT_INCOMPLETE', False, 'CASH_PENDING'),
+    ('COMPLETE', 'NONE', True, 'CASH_PENDING'),
+    ('COMPLETE', 'NONE', False, 'REFUSE'),
+    ('COMPLETE', 'FACT_INCOMPLETE', True, 'REFUSE'),
+    ('INCOMPLETE', 'NONE', True, 'REFUSE'),
+    ('CONFLICT', 'FACT_CONFLICT', True, 'REFUSE'),
+    ('UNKNOWN', 'NONE', True, 'REFUSE'),
+])
+def test_rr27_cash_pending_valuation_domain(status, reason, execution, expected):
+    """Preserve the old legal incomplete branch, not a fabricated full-run result."""
+    ended = {'incomplete_reason': 'FACT_INCOMPLETE', 'incomplete_detail': None}
+    final = {'audit_complete': True, 'unresolved': [], 'takeover_required': True,
+             'execution_complete': execution, 'cash_complete': False,
+             'stop_reason': 'CASH_PENDING', 'stop_detail': None, 'positions': []}
+    accounting = {'loss_latched': False, 'reserved': '0', 'pending_claim_value': '1',
+                  'status': status, 'reason': reason}
+    exits = {'launcher_exit': 0, 'child_returncode': 0, 'child_signal': None, 'forced_cleanup': False}
+    assert launch._stopped_window_kind(ended, final, accounting, exits) == expected
+    if expected == 'CASH_PENDING':
+        for owner, field, value in (
+                (accounting, 'loss_latched', True), (accounting, 'reserved', '1'),
+                (accounting, 'pending_claim_value', '0'), (final, 'audit_complete', False),
+                (final, 'unresolved', [{}]), (final, 'takeover_required', False),
+                (final, 'cash_complete', True), (final, 'stop_reason', 'FACT_INCOMPLETE'),
+                (final, 'stop_detail', 'INVENTORY_MISMATCH'),
+                (ended, 'incomplete_reason', 'OUTPUT_INVALID'),
+                (ended, 'incomplete_detail', 'INVENTORY_MISMATCH'),
+                (exits, 'launcher_exit', 1), (exits, 'child_returncode', 1),
+                (exits, 'child_signal', 9), (exits, 'forced_cleanup', True)):
+            original = owner[field]
+            owner[field] = value
+            assert launch._stopped_window_kind(ended, final, accounting, exits) == 'REFUSE', field
+            owner[field] = original
+
+
+@pytest.mark.parametrize('fault', [None, 'mixed_reason', 'forced_cleanup', 'missing_accounting'])
+def test_rr27_public_cash_pending_current_entry(monkeypatch, fault):
+    import test_btc5m_reusable_restart as reusable
+    import btc5m_live_events as live_events
+    env=reusable.bootstrap_public_history(monkeypatch)
+    previous=env.collection.record
+    safety=reusable.n25_safety(reusable.dt.datetime.now(reusable.dt.timezone.utc))
+    safety.update({'old_'+key:previous[key] for key in ('run_id','risk_window_id','authorization_ref','candidate_digest')})
+    safety.update(old_activation_sha256=reusable.hashlib.sha256(reusable.guard.ACTIVATION_PATH.read_bytes()).hexdigest(),
+        account_identity=env.account,declared_orders=env.args.declared_order,takeover_ref='rr27-public-cash-target')
+    source=env.root/safety['takeover_ref']
+    reusable.put(source/'operator.json',{'TEST_FIXTURE':'current public successor operator'})
+    safety['source_evidence_sha256']=[{'path':'operator.json','sha256':reusable.hashlib.sha256((source/'operator.json').read_bytes()).hexdigest()}]
+    reusable.put(source/'attempt-reserved.json',safety)
+    config=env.root/'rr27-public-cash-intent.json'
+    reusable.put(config,env.template)
+    argv=['--config',str(config),'--operations-mode','supervised','--run-id','rr27-public-cash',
+        '--risk-window-id','rr27-public-cash-window','--authorization-ref','rr27-public-cash-auth',
+        '--deployment-id',safety['deployment_id'],'--takeover-ref',safety['takeover_ref'],
+        '--old-run',previous['run_id'],'--old-risk-window',previous['risk_window_id'],
+        '--old-authorization-ref',previous['authorization_ref'],'--old-digest',previous['candidate_digest'],
+        '--auto-prepare','--evidence-root',str(env.root)]
+    for order in env.args.declared_order:argv+=['--declared-order',order]
+    bridge=reusable.NativeBridge(case='rr27-public',selector=reusable.RR27_PUBLIC_PREFIX+'rr27_public_account_pair_probe')
+    env.readers[0]=bridge
+    env.fixture_case[0]='cash-target'
+    try:
+        result=launch._main(launch.build_parser().parse_args(argv))
+        bridge.finish()
+    finally:bridge.close()
+    assert result['facts']['launcher_exit']==0,json.dumps(result,default=str)
+    assert len(env.children)==2 and all(child.returncode==0 for child in env.children)
+    directory=env.root/'rr27-public-cash'
+    run=live_events.read_live_run(directory)
+    assert run['status']=='INCOMPLETE' and run['reasons']==['FACT_INCOMPLETE'],run
+    ended=run['ended']
+    assert ended['incomplete_reason']=='FACT_INCOMPLETE'
+    accounting=ended['final_accounting']
+    final=run['events'][-1]['payload']
+    assert accounting['status']=='COMPLETE' and accounting['reason']=='NONE'
+    assert int(accounting['pending_claim_value'])>0
+    assert accounting['reserved']=='0'
+    assert final['unresolved']==[]
+    assert accounting['loss_latched'] is False
+    ledger=live_events.strict_json((directory/'rr27-independent-ledger.json').read_bytes())
+    declared=ledger['seed_orders']+ledger['live_hashes']
+    assert len(declared)==len(set(declared))==4
+    assert len(ledger['signed'])==len(ledger['posted'])==2
+    assert launch.history_for_window(env.collection.record,env.account)==declared
+    assert final['stop_reason']=='CASH_PENDING' and final['stop_detail'] is None
+    assert final['audit_complete'] and final['takeover_required'] and not final['cash_complete']
+    assert ended['incomplete_detail'] is None
+    assert ended['exit_facts']['launcher_exit']==ended['exit_facts']['child_returncode']==0
+    assert ended['exit_facts']['child_signal'] is None and not ended['exit_facts']['forced_cleanup']
+    if fault is not None:
+        changed=copy.deepcopy(ended)
+        if fault=='mixed_reason':changed['incomplete_reason']='OUTPUT_INVALID'
+        elif fault=='forced_cleanup':changed['exit_facts']['forced_cleanup']=True
+        else:changed.pop('final_accounting')
+        (directory/'ended.json').write_bytes(live_events.canonical(changed)+b'\n')
+        with pytest.raises((launch.Refused,live_events.LiveInvalid)):
+            launch.history_for_window(env.collection.record,env.account)
+
+
+@pytest.mark.parametrize('mutation', ['missing-seed', 'extra-seed', 'duplicate-seed',
+    'account', 'candidate', 'window', 'run', 'source-sha'])
+def test_rr27_public_cash_history_rejects_identity_and_set_drift(monkeypatch, mutation):
+    """Mutate only after the full original run and independent D ledger pass."""
+    import test_btc5m_reusable_restart as reusable
+    import btc5m_live_events as live_events
+    test_rr27_public_cash_pending_current_entry(monkeypatch, None)
+    day = reusable.dt.datetime.now(reusable.dt.timezone(reusable.dt.timedelta(hours=8))).date()
+    root = reusable.ROOT / f'data/reports/{day}-btc5m-controlled-paper/evidence'
+    directory = root / 'rr27-public-cash'
+    started = live_events.strict_json((directory / 'started.json').read_bytes())
+    account = copy.deepcopy(started['account_identity'])
+    old = {key: started[key] for key in ('run_id', 'risk_window_id', 'authorization_ref')}
+    old['candidate_digest'] = live_events.candidate_digest(started)
+    if mutation in ('missing-seed', 'extra-seed', 'duplicate-seed', 'source-sha'):
+        path = (root / 'launch-attempts/rr27-public-cash/attempt-reserved.json'
+                if mutation == 'source-sha' else directory / 'public-config.json')
+        seed = live_events.strict_json(path.read_bytes())
+        if mutation == 'source-sha':
+            seed['restart_preparation']['source_evidence_sha256'][0]['sha256'] = '0' * 64
+        else:
+            orders = seed[launch.RESTART_KEY]['declared_orders']
+            if mutation == 'missing-seed': orders.pop()
+            elif mutation == 'extra-seed': orders.append('0x' + 'f' * 64)
+            else: orders.append(orders[0])
+        path.write_bytes(live_events.canonical(seed) + b'\n')
+    elif mutation == 'account': account['trading_address'] = '0x' + 'f' * 40
+    elif mutation == 'candidate': old['candidate_digest'] = '0' * 64
+    elif mutation == 'window': old['risk_window_id'] = 'different-window'
+    else: old['run_id'] = 'different-run'
+    with pytest.raises((launch.Refused, live_events.LiveInvalid)):
+        launch.history_for_window(old, account)
+
+
+@pytest.mark.parametrize('fault', ['owner', 'page', 'receipt', 'gas'])
+def test_rr27_public_raw_read_refuses_before_origin(monkeypatch, fault):
+    """Only raw synthetic replies change; do not replace a successful projection."""
+    import test_btc5m_reusable_restart as reusable
+    monkeypatch.setenv('RR27_PUBLIC_RAW_FAULT', fault)
+    native_refusals = []
+    original = reusable.NativeBridge.response
+    def response(bridge):
+        try:
+            return original(bridge)
+        except AssertionError:
+            native_refusals.append((bridge.process.wait(timeout=10), ''.join(bridge.lines)))
+            raise
+    monkeypatch.setattr(reusable.NativeBridge, 'response', response)
+    with pytest.raises(AssertionError):
+        test_rr27_public_cash_pending_current_entry(monkeypatch, None)
+    assert len(native_refusals) == 1 and native_refusals[0][0] == 101
+    assert 'called `Result::unwrap()` on an `Err` value:' in native_refusals[0][1]
+    assert 'rr27_cash_pending.rs:30:47' in native_refusals[0][1]
+    if fault == 'gas':
+        assert 'RESTART_OCCUPANCY_UNKNOWN' in native_refusals[0][1]
+    day = reusable.dt.datetime.now(reusable.dt.timezone(reusable.dt.timedelta(hours=8))).date()
+    root = reusable.ROOT / f'data/reports/{day}-btc5m-controlled-paper/evidence'
+    assert not (root / 'rr27-public-origin').exists()
+    assert not (root / 'rr27-public-cash').exists()
+    reusable.put(root / 'rr27-raw-refusal.json', {'fault': fault, 'native_refusals': native_refusals})
 
 
 def test_m123_rotation_client_explicitly_disables_driver_retries(tmp_path, monkeypatch):

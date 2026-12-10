@@ -328,6 +328,15 @@ def _old_reads(first: dict, second: dict, summary: dict, proof: dict, orders: li
              and proof["fresh_read_sha256"] == [hashes[f"{A}/reconciliation-pass-{i}.json"]
                                                 for i in (1, 2)], HISTORY)
     expected = history(proof["expected_history"])
+    return _check_account_read_pair(first, second, orders=orders, account=account,
+        expected_history=expected, cash_anchor_atoms=C0, earliest=earliest,
+        reserve=reserve, max_age=max_age)
+
+
+def _check_account_read_pair(first: dict, second: dict, *, orders: list[str], account: dict,
+                             expected_history: dict, cash_anchor_atoms: int,
+                             earliest: dt.datetime, reserve: dt.datetime, max_age: int) -> dict:
+    """Check the original two-read safety segment against caller-frozen facts."""
     try:
         for value in (first, second):
             _, earliest = sample(value, earliest=earliest, now=reserve, max_age=max_age)
@@ -341,15 +350,15 @@ def _old_reads(first: dict, second: dict, summary: dict, proof: dict, orders: li
                      and _equal(value["reconciliation"], dict(complete=True,
                           positions_match_history=True, declared_orders=orders))
                      and facts["pagination_complete"] is True and facts["positions_explained"] is True
-                     and _atoms(facts["gas_atoms"]) >= MIN_GAS and history(facts) == expected
-                     and _atoms(facts["collateral_atoms"]) == C0 + sum(
+                     and _atoms(facts["gas_atoms"]) >= MIN_GAS and history(facts) == expected_history
+                     and _atoms(facts["collateral_atoms"]) == cash_anchor_atoms + sum(
                          _atoms(row["claim_atoms"]) for row in facts["claimed_win"]), HISTORY)
     except (Rejected, live.LiveInvalid):
         raise Rejected(HISTORY) from None
     left, right = (value["account"] for value in (first, second))
     _require(_equal({k: v for k, v in left.items() if k not in HISTORY_KEYS},
                     {k: v for k, v in right.items() if k not in HISTORY_KEYS}), HISTORY)
-    return expected
+    return expected_history
 
 
 REUSABLE_RELEASE = "data/reports/2026-12-08-btc5m-reusable-restart/evidence/artifacts.json"
@@ -359,11 +368,19 @@ REUSABLE_RELEASES = {
         "d37bcc7890cf362becd47b45bf11685ce802a3afce96e77a9515b6d0e963ef5d",
     "c0dcd935faebcbd14c6ac6297a577faef448184eeacd31f26707c687f0156cf0":
         "2feaf3a010ac7efd324af757e65833cd0d2b3729e2843c2d84e307e14352d05c",
+    "76b1e986ba0f6ef1dfa858ba9472d5c34387b942bc4eea161a1642c9aa10a8d9":
+        "4b5a7d2d9836451da352b4731f42eb5e4385cee426e2d8ffdfe0cd4a2e0a4c4e",
+    "6b6c307a62625a2c6ec8967481fff9c05ae427d52c6d5ed13020e7b5397d19ee":
+        "c1156951e5974e0f4167fb85912204f620e6806b27d1c802b0882d1bf90a60a4",
 }
 _REUSABLE_RELEASE_PATHS = {
     "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db": REUSABLE_RELEASE,
     "c0dcd935faebcbd14c6ac6297a577faef448184eeacd31f26707c687f0156cf0":
         "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-v2.json",
+    "76b1e986ba0f6ef1dfa858ba9472d5c34387b942bc4eea161a1642c9aa10a8d9":
+        "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-v3.json",
+    "6b6c307a62625a2c6ec8967481fff9c05ae427d52c6d5ed13020e7b5397d19ee":
+        "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-m2-v1.json",
 }
 
 

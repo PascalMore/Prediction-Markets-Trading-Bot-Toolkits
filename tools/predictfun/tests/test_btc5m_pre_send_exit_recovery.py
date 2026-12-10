@@ -58,6 +58,91 @@ def load(path):
     return live.strict_json(path.read_bytes())
 
 
+def public_account_read_pair_case():
+    """Independent component ledger, not a frozen/native recovery qualification."""
+    import btc5m_pre_send_exit_recovery as recovery
+    now = dt.datetime(2026, 12, 10, 8, 0, tzinfo=dt.timezone.utc)
+    account = dict(venue='PREDICT_FUN', chain_id=56,
+        trading_address=live.TRADING_ADDRESS, signer_address=live.SIGNER_ADDRESS,
+        account_mode='predict-account')
+    orders = ['0x' + f'{index:064x}' for index in (101, 102, 103)]
+    ledger = dict(claimed_win=[dict(token_id='1', inventory_atoms='7', claim_atoms='7'),
+                               dict(token_id='2', inventory_atoms='11', claim_atoms='11')],
+                  settled_zero=[dict(token_id='3', inventory_atoms='13', claim_atoms='0')])
+    anchor = 98 * 10**18
+    values = []
+    for slot in (1, 2):
+        instant = (now - dt.timedelta(seconds=3-slot)).isoformat()
+        point = dict(number=slot, hash='0x' + f'{slot:064x}', time_utc=instant)
+        values.append(dict(schema_version='btc5m-reconciliation-read.v2', venue='predict_fun',
+            read_only=True, account_identity={k:v for k,v in account.items() if k != 'venue'},
+            observation=dict(chain_id=56, anchor_semantics='NATIVE_FIXED_BLOCK_WITHIN_OBSERVED_RANGE',
+                started_at=(now-dt.timedelta(seconds=3-slot,milliseconds=1)).isoformat(),
+                finished_at=instant, block_before=point.copy(), block_after=point.copy()),
+            reconciliation=dict(complete=True, positions_match_history=True, declared_orders=orders.copy()),
+            account=dict(pagination_complete=True, positions_explained=True, positions=[], open_orders=[],
+                gas_atoms='3000000000000000', collateral_atoms=str(anchor+18), **copy.deepcopy(ledger))))
+    return values, dict(orders=orders, account=account, expected_history=recovery.history(ledger),
+        cash_anchor_atoms=anchor, earliest=now-dt.timedelta(seconds=4), reserve=now, max_age=30)
+
+
+@pytest.mark.parametrize('boundary', [1, 2])
+@pytest.mark.parametrize('fault', [None, 'reordered', 'schema', 'observation', 'chain', 'account',
+    'declarations', 'incomplete', 'history-open', 'pagination', 'unexplained', 'not-read-only',
+    'positions', 'positions-missing', 'positions-null', 'open_orders', 'open_orders-missing',
+    'open_orders-null', 'gas', 'cash-plus', 'cash-minus', 'removed', 'duplicate', 'unseen',
+    'inventory', 'equal-sum', 'missing-history', 'null-history', 'stale', 'future',
+    'gas-drift', 'duplicate-read'])
+def test_public_account_read_pair_contract(boundary, fault):
+    """Exercise the actual common loop; expected facts predate both input envelopes."""
+    import btc5m_pre_send_exit_recovery as recovery
+    values, arguments = public_account_read_pair_case()
+    value = values[boundary-1]
+    facts = value['account']
+    if fault == 'reordered':
+        facts['claimed_win'].reverse()
+        facts['settled_zero'].reverse()
+    elif fault == 'schema': value['schema_version'] = 'wrong'
+    elif fault == 'observation': value['observation'] = {}
+    elif fault == 'chain': value['account_identity']['chain_id'] = 1
+    elif fault == 'account': value['account_identity']['trading_address'] = '0x'+'1'*40
+    elif fault == 'declarations': value['reconciliation']['declared_orders'].reverse()
+    elif fault == 'incomplete': value['reconciliation']['complete'] = False
+    elif fault == 'history-open': value['reconciliation']['positions_match_history'] = False
+    elif fault == 'pagination': facts['pagination_complete'] = False
+    elif fault == 'unexplained': facts['positions_explained'] = False
+    elif fault == 'not-read-only': value['read_only'] = False
+    elif fault in ('positions', 'open_orders'): facts[fault] = [{}]
+    elif fault in ('positions-missing', 'open_orders-missing'): facts.pop(fault.removesuffix('-missing'))
+    elif fault in ('positions-null', 'open_orders-null'): facts[fault.removesuffix('-null')] = None
+    elif fault == 'gas': facts['gas_atoms'] = '1999999999999999'
+    elif fault in ('cash-plus', 'cash-minus'):
+        facts['collateral_atoms'] = str(int(facts['collateral_atoms'])+(1 if fault=='cash-plus' else -1))
+    elif fault == 'removed': facts['settled_zero'].pop()
+    elif fault == 'duplicate': facts['settled_zero'].append(copy.deepcopy(facts['settled_zero'][0]))
+    elif fault == 'unseen': facts['settled_zero'].append(dict(token_id='99',inventory_atoms='1',claim_atoms='0'))
+    elif fault == 'inventory': facts['claimed_win'][0]['inventory_atoms'] = '1'
+    elif fault == 'equal-sum':
+        facts['claimed_win'][0]['claim_atoms'] = '8'
+        facts['claimed_win'][1]['claim_atoms'] = '10'
+    elif fault == 'missing-history': facts.pop('claimed_win')
+    elif fault == 'null-history': facts['settled_zero'] = None
+    elif fault in ('stale', 'future'):
+        instant = arguments['reserve']+dt.timedelta(seconds=-31 if fault=='stale' else 1)
+        value['observation']['started_at'] = instant.isoformat()
+        value['observation']['finished_at'] = instant.isoformat()
+        for key in ('block_before','block_after'): value['observation'][key]['time_utc'] = instant.isoformat()
+    elif fault == 'gas-drift': facts['gas_atoms'] = '3000000000000001'
+    elif fault == 'duplicate-read':
+        # Replay the first envelope into the second cold slot, regardless of boundary label.
+        values[1] = copy.deepcopy(values[0])
+    if fault in (None, 'reordered'):
+        assert recovery._check_account_read_pair(*values, **arguments) == arguments['expected_history']
+    else:
+        with pytest.raises(recovery.Rejected, match='^HISTORY_REQUIRES_TAKEOVER$'):
+            recovery._check_account_read_pair(*values, **arguments)
+
+
 @pytest.fixture
 def frozen(native_main, tmp_path, monkeypatch):
     env = native_main
@@ -707,6 +792,38 @@ def test_rr26_ordinary_release_manifest_candidate(tmp_path):
     print('RR26_RELEASE_MANIFEST=' + str(destination))
     print('RR26_RELEASE_MANIFEST_SHA256=' + hashlib.sha256(manifest).hexdigest())
     print('RR26_ORDINARY_SHA256=' + json.dumps({name: value['sha256'] for name, value in result.items()}, sort_keys=True))
+
+
+def test_rr27_ordinary_extra_contract(tmp_path):
+    """Exercise create-new/read limits on copies of the fixed ordinary release."""
+    project=Path(os.environ['BTC5M_TEST_PROJECT_ROOT'])
+    from btc5m_pre_send_exit_recovery import _release_selector
+    live_sha = hashlib.sha256(Path(os.environ['R25_LIVE_BINARY']).read_bytes()).hexdigest()
+    manifest_path, manifest_sha = _release_selector(live_sha)
+    manifest_path = project / manifest_path
+    raw_manifest=manifest_path.read_bytes()
+    assert hashlib.sha256(raw_manifest).hexdigest() == manifest_sha
+    payload=live.strict_json(raw_manifest)
+    manifest=tmp_path/'manifest.json'
+    live._create_file(manifest,raw_manifest)
+    assert live._read_file(manifest,len(raw_manifest))==raw_manifest
+    assert live.strict_json(manifest.read_bytes())==payload
+    assert hashlib.sha256(manifest.read_bytes()).hexdigest()==hashlib.sha256(raw_manifest).hexdigest()
+    with pytest.raises(FileExistsError):live._create_file(manifest,b'changed')
+    assert manifest.read_bytes()==raw_manifest
+    with pytest.raises(live.LiveInvalid):live._read_file(manifest,1)
+    reader=Path(os.environ['R25_RECONCILE_BINARY'])
+    source=reader.read_bytes()
+    assert source[:4]==b'\x7fELF'
+    assert payload['btc5m_reconcile']['sha256']==hashlib.sha256(source).hexdigest()
+    copy_path=tmp_path/'reader'
+    live._create_file(copy_path,source)
+    copy_path.chmod(0o755)
+    # The bounded audit reader permits executable ordinary files; the release
+    # qualifier's separate immutable-0500 rule is covered independently.
+    assert copy_path.stat().st_mode & 0o777 == 0o755
+    assert live._read_file(copy_path,len(source))==source
+    with pytest.raises(live.LiveInvalid):live._read_file(copy_path,1)
 
 
 def rr26_causal_copy_refused(env, monkeypatch, case):

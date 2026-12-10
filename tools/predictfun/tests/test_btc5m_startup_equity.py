@@ -1101,8 +1101,8 @@ def test_r25_actual_public_identity_and_ordinary_binaries():
     assert control.local_signer.RECONCILE_SHA256 == hashlib.sha256(reconcile.read_bytes()).hexdigest()
     identity = control.public_identity({}, live=True)
     # R27 offline candidate; historical ST25/RR26 evidence retains its old HEADs.
-    assert identity["main_head"] == "0be0ff62b303b5b7884e0d10139cc0d1fb379b3d"
-    assert identity["bot_head"] == "1dc3383c48d718dceb300f433abd8fea7c321970"
+    assert identity["main_head"] == "6fda516e2b8fa5d0e3b4574276d4c7efc646346a"
+    assert identity["bot_head"] == "b3d4c66c9ba9d16451ec84a85278f96f5e634bee"
     for leaf in ["tools/predictfun/btc5m_control.py", "tools/predictfun/btc5m_launch.py",
                  "tools/predictfun/tests/test_btc5m_launch.py",
                  "tools/predictfun/tests/test_btc5m_parameterization.py",

@@ -530,6 +530,16 @@ def _barrier_collection():
            + "/tradingagents?authSource=admin&tls=false")
     # Rotation is a single, potentially ambiguous write, not the shared loader's
     # retryable data-ingestion client. Keep that loader's other consumers unchanged.
+    return _rotation_client(uri)
+
+
+def _rotation_client(uri: str):
+    """Construct the one non-retrying rotation client, without loading configuration."""
+    import btc5m_live_guard as guard
+    import pymongo
+    from pymongo.read_concern import ReadConcern
+    from pymongo.write_concern import WriteConcern
+
     client = pymongo.MongoClient(uri, retryWrites=False, connect=False,
                                 serverSelectionTimeoutMS=5000, connectTimeoutMS=5000,
                                 socketTimeoutMS=5000)
@@ -601,8 +611,10 @@ def _stopped_window_kind(ended: dict, final: dict, accounting: dict,
             and final["takeover_required"] and not final["cash_complete"]
             and ended["incomplete_reason"] == "FACT_INCOMPLETE"
             and ended["incomplete_detail"] is None
-            and accounting["status"] == "INCOMPLETE"
-            and accounting["reason"] == "FACT_INCOMPLETE"
+            and ((accounting["status"] == "INCOMPLETE"
+                  and accounting["reason"] == "FACT_INCOMPLETE")
+                 or (accounting["status"] == "COMPLETE" and accounting["reason"] == "NONE"
+                     and final["execution_complete"]))
             and _atoms(accounting["pending_claim_value"]) > 0):
         return "CASH_PENDING"
     if (settled and final["stop_reason"] == "RECONCILIATION_REQUIRED"

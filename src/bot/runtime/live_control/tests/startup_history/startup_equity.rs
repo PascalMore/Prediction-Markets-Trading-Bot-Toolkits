@@ -9,6 +9,8 @@ use std::path::Path;
 
 #[path = "startup_equity/current_takeover.rs"]
 mod current_takeover;
+#[path = "startup_equity/rr27_cash_pending.rs"]
+mod rr27_cash_pending;
 
 #[tokio::test]
 #[ignore = "explicitly invoked by the isolated R25 Python original-entry test"]
