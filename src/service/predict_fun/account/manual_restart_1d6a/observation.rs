@@ -183,7 +183,7 @@ impl RestartApproval {
         let snapshot = snapshot?;
         let budget = trader.run_context.read().as_ref().and_then(|context| context.budget_atoms).ok_or(Refusal::ApprovalDrift)?;
         self.bind(&Opening { identity: &snapshot.identity, budget,
-            collateral: snapshot.collateral_atoms.ok_or(Refusal::OpeningCash)?, now: Utc::now() })?;
+            collateral: snapshot.collateral_atoms.ok_or(Refusal::OpeningCash)?, now: super::restart_utc_now() })?;
         let facts = facts.ok_or(Refusal::ApprovalDrift)?;
         Ok(RestartReconcileRead { snapshot, preparation: facts })
     }

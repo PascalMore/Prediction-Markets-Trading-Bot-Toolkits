@@ -429,7 +429,7 @@ impl Broker {
         };
         if state.halted || !controlled.may_add_risk() { return Some(Blocked::Halted); }
         let Ok(now) = controlled.phase1.clock.now() else { return Some(Blocked::DataIncomplete); };
-        if !controlled.options.in_window(now.utc) { return Some(Blocked::Deadline); }
+        if !controlled.entry_clock_in_window(now) { return Some(Blocked::Deadline); }
         let Some(read) = controlled.account_read.as_ref() else { return Some(Blocked::DataIncomplete); };
         if !read.matches(&state.live, now) || read.snapshot.identity != controlled.identity {
             return Some(Blocked::DataIncomplete);

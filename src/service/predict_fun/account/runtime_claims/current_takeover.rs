@@ -185,7 +185,7 @@ async fn qualify_business(
     collateral: U256, gas: U256, recovery: Option<RecoverySlot<'_>>,
 ) -> anyhow::Result<()> {
     let mut guard = RecoveryGuard::new(chain.trader, recovery.is_some() || request.recovery().is_some());
-    request.check_identity(&chain.trader.identity(), Utc::now())?;
+    request.check_identity(&chain.trader.identity(), super::super::manual_restart_1d6a::restart_utc_now())?;
     if !positions.is_empty() || !orders.is_empty() || gas.is_zero() || history.len() > request.declared_order_count() {
         return Err(Refusal::UnknownOccupancy.into());
     }
@@ -229,7 +229,8 @@ async fn qualify_business(
     } else {
         context.restart_approval.as_ref().ok_or(Refusal::ApprovalRequired)?.bind(
             &super::super::manual_restart_1d6a::Opening { identity:&chain.trader.identity(),
-                budget:context.budget_atoms.ok_or(Refusal::ApprovalDrift)?, collateral, now:Utc::now() })?;
+                budget:context.budget_atoms.ok_or(Refusal::ApprovalDrift)?, collateral,
+                now:super::super::manual_restart_1d6a::restart_utc_now() })?;
     }
     let facts = request.facts(json!({"collateral_atoms":collateral.to_string(),"gas_atoms":gas.to_string(),
         "positions":[],"positions_explained":true,"settled_zero":zeros,"retired_history_claims":retired,"open_orders":[]}))?;

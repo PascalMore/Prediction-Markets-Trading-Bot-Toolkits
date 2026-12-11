@@ -113,13 +113,10 @@ pub fn may_continue(wait: &CashWait, now: CheckTime, deadline_at: DateTime<Utc>,
 
 /// Latch exhaustion before any recovery, using the original run clock.
 pub(crate) fn observe_budget(run: &mut super::ControlledLiveState) {
-    let now = match run.phase1.clock.now() {
-        Ok(now) => now,
-        Err(_) => { run.stop("DATA_UNAVAILABLE", true, chrono::Utc::now()); return; }
+    let now = match run.observe_deadline(false) {
+        Some(now) => now,
+        None => { run.stop("DATA_UNAVAILABLE", true, chrono::Utc::now()); return; }
     };
-    if now.utc >= run.options.deadline_at || now.elapsed_ms >= run.run_deadline_elapsed_ms {
-        run.stop("DEADLINE", true, now.utc);
-    }
     if let Some(wait) = run.cash_wait.as_mut() {
         if !wait.may_continue(now, run.options.deadline_at, run.run_deadline_elapsed_ms) {
             wait.exhaust();

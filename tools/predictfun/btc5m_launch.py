@@ -961,7 +961,7 @@ def _current_history_record(public: dict, started: dict, seed: dict, seed_raw: b
         sources = {name: live._read_file(directory / name, limit) for name, limit in (
             ("account-read-config.json", 131072), ("reconciliation-pass-1.json", 1048576),
             ("launch-dispatch.json", 65536), ("barrier-before-rotation.json", 65536),
-            ("superseded-activation.json", 65536))}
+            ("superseded-activation.json", 65536), ("barrier-rotation.json", 65536))}
         intent = live.strict_json(sources["account-read-config.json"])
         first = live.strict_json(sources["reconciliation-pass-1.json"])
         prepared = first["restart_preparation"]
@@ -992,6 +992,18 @@ def _current_history_record(public: dict, started: dict, seed: dict, seed_raw: b
         if (any(record.get(key) != value for key, value in expected.items())
                 or prepared["current_takeover_facts_sha256"] != approval["current_takeover_facts_sha256"]):
             raise Refused("HISTORY_IDENTITY")
+        rotation = live.strict_json(sources["barrier-rotation.json"])
+        if (type(rotation) is not dict or set(rotation) != {
+                "previous_run_id", "new_run_id", "deleted_count", "readback_absent"}
+                or type(rotation["previous_run_id"]) is not str
+                or rotation["previous_run_id"] != approval["old_run_id"]
+                or rotation["previous_run_id"] != old_guard["run_id"]
+                or type(rotation["new_run_id"]) is not str
+                or rotation["new_run_id"] != approval["run_id"]
+                or type(rotation["deleted_count"]) is not int or rotation["deleted_count"] != 1
+                or type(rotation["readback_absent"]) is not bool
+                or rotation["readback_absent"] is not True):
+            raise Refused("HISTORY_IDENTITY")
         dispatch = live.strict_json(sources["launch-dispatch.json"])
         orders = approval["declared_orders"]
         argv = dispatch["controller_argv"]
@@ -1003,8 +1015,44 @@ def _current_history_record(public: dict, started: dict, seed: dict, seed_raw: b
                     ("--authorization-ref", "authorization_ref"), ("--deadline-at", "deadline_at")))):
             raise Refused("HISTORY_IDENTITY")
         return list(orders), sources
-    except (ValueError, LookupError, TypeError, live.LiveInvalid):
+    except (OSError, ValueError, LookupError, TypeError, live.LiveInvalid):
         raise Refused("HISTORY_IDENTITY") from None
+
+
+def _read_direct_source(path: Path, limit: int) -> tuple[bytes, tuple]:
+    """Read one owned, single-link direct source through the same stable fd."""
+    import stat
+    if any(part.is_symlink() for part in (path, *path.parents)):
+        raise Refused("HISTORY_IDENTITY")
+    attributes = ("st_uid", "st_dev", "st_ino", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        identity = tuple(getattr(before, key) for key in attributes)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_nlink != 1 or before.st_size > limit):
+            raise Refused("HISTORY_IDENTITY")
+        raw = stream.read(limit + 1)
+        if (len(raw) > limit or any(tuple(getattr(info, key) for key in attributes) != identity
+                for info in (os.fstat(stream.fileno()), path.lstat()))):
+            raise Refused("HISTORY_IDENTITY")
+    return raw, identity
+
+
+def _freeze_direct_sources(qualification: dict) -> tuple:
+    """Bind the already-qualified finite source bytes and file identities."""
+    sources, total, frozen = qualification["source_sha256"], 0, []
+    if not 0 < len(sources) <= 16:
+        raise Refused("HISTORY_IDENTITY")
+    for name, digest in sorted(sources.items()):
+        path = Path(name)
+        if path.is_absolute() or ".." in path.parts:
+            raise Refused("HISTORY_IDENTITY")
+        raw, identity = _read_direct_source(ROOT / path, min(1048576, 4194304 - total))
+        total += len(raw)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise Refused("HISTORY_IDENTITY")
+        frozen.append((name, raw, identity))
+    return tuple(frozen)
 
 
 def _reusable_exit_window(previous: Path, metadata: dict[str, bytes], existing: dict,
@@ -1023,16 +1071,17 @@ def _reusable_exit_window(previous: Path, metadata: dict[str, bytes], existing: 
         seed_raw = live._read_file(matches[0], 65536)
         started, public = (live.strict_json(metadata[name]) for name in ("started.json", "public-config.json"))
         orders, sources = _current_history_record(public, started, live.strict_json(seed_raw), seed_raw, directory)
-        controller_args = control.build_parser().parse_args(live.strict_json(sources["launch-dispatch.json"])["controller_argv"])
         expected = controller_arguments(argparse.Namespace(rpc_url="[REDACTED]", declared_order=orders),
                                         directory / "public-config.json", started, started["account_identity"])
         if expected != live.strict_json(sources["launch-dispatch.json"])["controller_argv"]:
             raise Refused("HISTORY_IDENTITY")
+        controller_args = control.build_parser().parse_args(expected)
         argv = control.live_child_arguments(controller_args, previous.parent, started["started_at"], started["deadline_at"])
         files = {**{previous / name: raw for name, raw in metadata.items()}, matches[0]: seed_raw,
                  **{directory / name: raw for name, raw in sources.items()}}
         for name in ("events.jsonl", "run-log.txt", "child-exit-evidence.json"):
-            files[previous / name] = live._read_file(previous / name, 65536)
+            files[previous / name] = (_read_direct_source(previous / name, 65536)[0]
+                if name == "run-log.txt" else live._read_file(previous / name, 65536))
         files[directory / "public-config.json"] = live._read_file(directory / "public-config.json", 1048576)
         digest = started["candidate_identity"]["binary_sha256"]
         release_path, release_sha = reusable._release_selector(digest)
@@ -1054,6 +1103,11 @@ def _reusable_exit_window(previous: Path, metadata: dict[str, bytes], existing: 
             raw = live._read_file(control.BOT / path, 4194304 - total)
             total += len(raw)
             measured[name] = hashlib.sha256(raw).hexdigest()
+        if digest == reusable._V6_PAIR:
+            if (reusable._v6_pair_inputs()["polymarket-toolkits"] != measured
+                    or measured != inputs
+                    or reusable._release_selector(digest) != (release_path, release_sha)):
+                raise Refused("HISTORY_IDENTITY")
         binary = live._read_file(historical_binary, 268435456)
         info = historical_binary.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -1751,6 +1805,12 @@ def _recheck_manual_inputs(args, frozen: dict, read_guard, expected_guard: dict 
     if _read_predecessor_protection(frozen["guard"], frozen["activation"], frozen["safety"], now,
             recovery=frozen.get("recovery_request")) != frozen["protection"]:
         raise Refused("RESTART_APPROVAL_DRIFT")
+    if "direct" in frozen:
+        direct = _qualify_predecessor(frozen["guard"], frozen["safety"]["account_identity"],
+                                     frozen["activation"], now)
+        if (direct != frozen["direct"]
+                or _freeze_direct_sources(direct["qualification"]) != frozen["direct_sources"]):
+            raise Refused("RESTART_APPROVAL_DRIFT")
     for path, limit, original in getattr(args, "startup_verified_files", ()):
         if live._read_file(path, limit) != original:
             raise Refused("RESTART_APPROVAL_DRIFT")
@@ -1781,10 +1841,13 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
     first = control.local_signer.reconcile_account(first_config, args.rpc_url, args.declared_order,
         first_path, environment=environment, observation_intent=request)
     first_value = _restart_fresh(first, first_path, first_config, args.declared_order, first_start, request)
+    first_bytes = live._read_file(first_path, 1048576)
     if hasattr(args, "recheck_manual"):
         args.recheck_manual()
     elif equity.canonical(_read_startup_safety(args.startup_source_root, args, args.startup_old_guard,
             args.startup_old_bytes, safety["account_identity"], dt.datetime.now(dt.timezone.utc))) != equity.canonical(safety):
+        raise Refused("RESTART_APPROVAL_DRIFT")
+    if live._read_file(first_path, 1048576) != first_bytes:
         raise Refused("RESTART_APPROVAL_DRIFT")
     if frozen_identity != args.startup_candidate_identity:
         raise Refused("RESTART_APPROVAL_DRIFT")
@@ -1793,7 +1856,7 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
         "maximum_controller_invocations":1,"automatic_retry":False,
         "restart_preparation":{"intent_sha256":prepared["intent_sha256"],"context_sha256":prepared["context_sha256"],
             "safety_facts_sha256":prepared["safety_facts_sha256"],"source_evidence_sha256":safety["source_evidence_sha256"],
-            "first_read_sha256":hashlib.sha256(live._read_file(first_path, 1048576)).hexdigest(),
+            "first_read_sha256":hashlib.sha256(first_bytes).hexdigest(),
             **({"current_takeover_facts_sha256":prepared["current_takeover_facts_sha256"]} if "current_takeover_facts_sha256" in prepared else
                {"settlement_set_sha256":prepared["settlement_set_sha256"],"settlement_facts_sha256":prepared["settlement_facts_sha256"]}),
             "candidate_identity":binding["candidate_identity"],"old_guard_sha256":hashlib.sha256(_canonical(args.startup_old_guard)).hexdigest(),
@@ -1824,8 +1887,7 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
     control.live_child_arguments(controller_args, final_root, approval["started_at"], approval["deadline_at"])
     if any(path.is_symlink() for path in (directory, *directory.parents)):
         raise Refused("LIVE_CONTEXT_PATH")
-    first_bytes = live._read_file(first_path, 1048576)
-    if hashlib.sha256(first_bytes).hexdigest() != record["restart_preparation"]["first_read_sha256"]:
+    if live._read_file(first_path, 1048576) != first_bytes:
         raise Refused("RESTART_APPROVAL_DRIFT")
     descriptor = guard._directory(directory.parent)
     os.close(descriptor)
@@ -2147,10 +2209,23 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
             if source_phase == "INTENT":
                 args.deployment_id = args.deployment_id or binding["deployment_id"]
                 args.startup_safety = _read_startup_safety(root, args, existing, old_bytes, account, now)
+                direct = _qualify_predecessor(existing, account, old_bytes, now)
+                predecessor = {"old_" + key: existing[key] for key in
+                    ("run_id", "risk_window_id", "authorization_ref", "candidate_digest")}
+                predecessor["old_activation_sha256"] = hashlib.sha256(old_bytes).hexdigest()
+                if (direct["qualification"]["predecessor"] != predecessor
+                        or any(args.startup_safety[key] != value for key, value in predecessor.items())):
+                    raise Refused("HISTORY_IDENTITY")
+                if (direct["orders"] != args.startup_safety["declared_orders"]
+                        or args.declared_order is not None and args.declared_order != direct["orders"]):
+                    raise Refused("DECLARED_ORDERS_MISMATCH")
+                args.predecessor_qualification = direct["qualification"]
                 if args.startup_safety["schema_version"] == "btc5m-restart-safety-facts/3":
                     import copy
                     frozen_manual = copy.deepcopy({"safety":args.startup_safety, "guard":existing,
                         "activation":old_bytes, "candidate":args.startup_candidate_identity})
+                    frozen_manual["direct"] = copy.deepcopy(direct)
+                    frozen_manual["direct_sources"] = _freeze_direct_sources(direct["qualification"])
                     frozen_manual["recovery_request"] = {"binding":{"run_id":args.run_id,
                         "risk_window_id":args.risk_window_id, "authorization_ref":args.authorization_ref,
                         "attempt_id":args.run_id, "candidate_identity":{"binary_sha256":args.startup_candidate_identity["binary_sha256"]}},

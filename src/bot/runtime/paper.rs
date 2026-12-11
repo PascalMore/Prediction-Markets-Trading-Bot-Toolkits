@@ -676,7 +676,8 @@ impl super::Broker {
                 ControlledStop::ControlChannel => "CONTROL_CHANNEL",
                 ControlledStop::SettlementConflict => "FACT_CONFLICT",
             };
-            run.stop(code, true, Utc::now());
+            if reason == ControlledStop::Deadline { run.stop_at_deadline(); }
+            else { run.stop(code, true, Utc::now()); }
         }
         drop(state);
         self.control_changed.notify_one();

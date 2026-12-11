@@ -80,7 +80,7 @@ impl Qualification {
     pub(in crate::service::predict_fun::account) fn check_identity(&self, identity: &AccountIdentity) -> Result<(), Refusal> {
         match self {
             Self::Strict(request) => request.check_identity(identity),
-            Self::Current(request) => request.check_identity(identity, Utc::now()),
+            Self::Current(request) => request.check_identity(identity, super::restart_utc_now()),
         }
     }
 }

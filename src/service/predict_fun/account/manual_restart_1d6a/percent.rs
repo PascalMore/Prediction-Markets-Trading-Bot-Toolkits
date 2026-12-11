@@ -71,7 +71,7 @@ pub(super) fn parse_basis(raw: &str, risk: &Map<String, Value>) -> Result<RiskBa
         "authorization_ref":outer["authorization_ref"],"attempt_id":outer["attempt_id"],
         "candidate_identity":outer["candidate_identity"]});
     let settlements = if current {
-        let mut request = current_takeover::bind(outer, &binding, Some(&risk[proof_keys[1]]), Utc::now())?;
+        let mut request = current_takeover::bind(outer, &binding, Some(&risk[proof_keys[1]]), super::restart_utc_now())?;
         if recovery {
             if current_takeover::recovery_sha(&risk["recovery_input"])? != risk["recovery_input_sha256"] {
                 return Err(Refusal::ApprovalDrift);

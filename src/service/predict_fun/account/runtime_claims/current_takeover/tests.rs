@@ -817,7 +817,7 @@ async fn rr27_l2_python_consumers_probe() {
     assert!(cold_required(&trader).unwrap() && trader.bound_orders.read().is_empty());
     let (mut drift, _, _) = r27_l2_group_fixture().await;
     let raw_transport = std::sync::Arc::new(R27RawFailure {
-        inner:drift.client.synthetic.as_ref().unwrap().clone(), target:String::new(),
+        inner:transport.inner.clone(), target:String::new(),
         fault:"stable-drift", calls:Default::default(),
     });
     std::sync::Arc::get_mut(&mut drift.client).unwrap().synthetic = Some(raw_transport);

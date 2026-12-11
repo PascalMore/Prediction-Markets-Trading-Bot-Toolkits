@@ -547,7 +547,7 @@ impl PredictFunTrader {
         let Some(context) = context.as_ref() else { return false };
         manual_restart_1d6a::opening_cash_matches(
             context.restart_approval.as_ref(), context.budget_atoms, &self.identity(),
-            claims, collateral_atoms, chrono::Utc::now())
+            claims, collateral_atoms, super::manual_restart_1d6a::restart_utc_now())
     }
 
     pub(super) async fn official_settlement(

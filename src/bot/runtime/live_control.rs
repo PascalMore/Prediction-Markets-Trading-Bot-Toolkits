@@ -190,6 +190,9 @@ pub struct ControlledLiveState {
     pub(super) settlement_recheck: Option<SettlementRecheck>,
     /// The original deadline on the run clock; it never restarts with a wait.
     pub run_deadline_elapsed_ms: u64,
+    /// Original valid clock origin; absent/overflowed origins cannot certify expiry.
+    deadline_origin: Option<crate::service::observation::CheckTime>,
+    planned_expiry_scope: bool,
     /// When this tick's first account read was issued.
     ///
     /// It is the tick's own origin for the send path's measurement: the
@@ -257,6 +260,14 @@ pub struct RunControl {
     pub stop: Option<LiveStop>,
     /// The run's own output failure flag.
     pub output_failed: Arc<AtomicBool>,
+    planned_expiry: PlannedExpiry,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PlannedExpiry {
+    Unseen,
+    Observed(crate::service::observation::CheckTime),
+    Vetoed,
 }
 
 impl RunControl {
@@ -266,6 +277,7 @@ impl RunControl {
             state: LiveRunState::Ready,
             stop: None,
             output_failed,
+            planned_expiry: PlannedExpiry::Unseen,
         }
     }
 
@@ -289,6 +301,9 @@ impl RunControl {
     /// The stop is sticky: once the run has stopped, it never becomes ready
     /// again, whatever the market does.
     pub fn stop(&mut self, reason: &str, takeover_required: bool, at: DateTime<Utc>) {
+        // Ordinary calls never grant planned expiry; later faults veto even when
+        // the original first-stop reason is deliberately retained.
+        self.planned_expiry = PlannedExpiry::Vetoed;
         let replace_wait = self.state == LiveRunState::WaitCash
             && reason != crate::bot::runtime::live_events::reason::CASH_PENDING;
         if self.state == LiveRunState::Ready || replace_wait {
@@ -448,6 +463,9 @@ impl ControlledLiveState {
     pub(super) fn note_failure(
         &mut self, kind: FailureKind, reason: &str, now: DateTime<Utc>,
     ) -> bool {
+        let mut control = self.control.lock();
+        if control.stop.is_some() { control.planned_expiry = PlannedExpiry::Vetoed; }
+        drop(control);
         let streak = match kind {
             FailureKind::Read => &mut self.read_failures,
             FailureKind::Settlement => &mut self.settlement_failures,
@@ -552,6 +570,28 @@ enum FrozenInput {
 }
 
 impl LiveCandidateGuard {
+    /// Reuse preparation predicates and run only a synchronous operation while
+    /// State is still locked. No future or await may escape this boundary.
+    fn with_preparation_permit(&self, operation: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        let binding = self.binding.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
+        let mut state = binding.state.lock();
+        refresh_live_risk(&mut state);
+        let run = state.live.controlled.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
+        let now = run.phase1.clock.now()?;
+        let stopped = state.halted || state.entry_stop_reason.is_some() || !run.may_add_risk()
+            || !run.entry_clock_in_window(now);
+        if stopped || !binding.candidate.inputs_unchanged() {
+            drop(state);
+            self.record_check_at(now,
+                crate::service::venue::SendCheckStage::Prepare,
+                if stopped { crate::service::venue::SendCheckDetail::RunStopped }
+                else { crate::service::venue::SendCheckDetail::FrozenInput },
+            );
+            bail!("RUN_STOPPED");
+        }
+        operation()
+    }
+
     /// Build the guard of one attempt.
     pub fn new(
         control: Arc<Mutex<RunControl>>,
@@ -636,7 +676,7 @@ impl LiveCandidateGuard {
             anyhow::anyhow!("READ_UNAVAILABLE")
         })?;
         if state.halted || state.entry_stop_reason.is_some() || !run.may_add_risk()
-            || !run.options.in_window(now.utc) || run.loss_latched
+            || !run.entry_clock_in_window(now) || run.loss_latched
         {
             drop(state);
             self.record_check_at(now, stage, SendCheckDetail::RunStopped);
@@ -845,27 +885,14 @@ impl ControlledSendGuard for LiveCandidateGuard {
         if let Some(now) = self.check_time() { self.record_check_at(now, stage, detail); }
     }
     fn check_preparation(&self) -> Result<()> {
-        let binding = self.binding.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
-        let mut state = binding.state.lock();
-        refresh_live_risk(&mut state);
-        let run = state.live.controlled.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
-        let now = run.phase1.clock.now()?;
-        let stopped = state.halted || state.entry_stop_reason.is_some() || !run.may_add_risk()
-            || !run.options.in_window(now.utc);
-        if stopped || !binding.candidate.inputs_unchanged()
-        {
-            drop(state);
-            self.record_check_at(now,
-                crate::service::venue::SendCheckStage::Prepare,
-                if stopped { crate::service::venue::SendCheckDetail::RunStopped }
-                else { crate::service::venue::SendCheckDetail::FrozenInput },
-            );
-            bail!("RUN_STOPPED");
-        }
-        drop(state);
+        self.with_preparation_permit(&mut || Ok(()))?;
         #[cfg(test)]
         candidate_tests::preparation_checkpoint(self);
         Ok(())
+    }
+
+    fn with_signing_permit(&self, sign: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        self.with_preparation_permit(sign)
     }
 
     /// The receipt-bound account read this attempt prepares from.
@@ -1122,7 +1149,7 @@ impl ControlledSendGuard for LiveCandidateGuard {
                 final_event = Some(self.emitter.prepare(now.utc, Some(bound.market_id.to_string()), None,
                     &accounting, LivePayload::Decision(DecisionPayload { decision: diagnostic }))
                     .map_err(|_| anyhow::anyhow!("OUTPUT_INVALID"))?);
-                if checked.is_none() || !run.options.in_window(now.utc)
+                if checked.is_none() || !run.entry_clock_in_window(now)
                     || !run.may_add_risk() || bound.expiration <= now.utc.timestamp()
                     || !fresh_receipt(run.account_read.as_ref().unwrap().checked, now)
                 {
@@ -1249,14 +1276,18 @@ impl ControlledLiveState {
         let output_failed = Arc::clone(&phase1.output_failed);
         let event_seq = Arc::clone(&phase1.event_seq);
         let emitter = Arc::new(LiveEventEmitter::with_shared_state(
-            super::live_events::LiveRunIdentity { run_id, risk_window_id: options.risk_window_id.clone() },
+            super::live_events::LiveRunIdentity { run_id: run_id.clone(), risk_window_id: options.risk_window_id.clone() },
             Arc::clone(&event_seq), Arc::clone(&output_failed),
         ));
         let control = Arc::new(Mutex::new(RunControl::new(Arc::clone(&output_failed))));
-        let run_deadline_elapsed_ms = phase1.clock.now().ok().and_then(|now| {
+        let deadline_origin = phase1.clock.now().ok();
+        let deadline = deadline_origin.and_then(|now| {
             let remaining = (options.deadline_at - now.utc).num_milliseconds();
-            (remaining >= 0).then(|| now.elapsed_ms.saturating_add(remaining as u64))
-        }).unwrap_or(0);
+            (remaining > 0).then(|| now.elapsed_ms.checked_add(remaining as u64)).flatten()
+        });
+        let run_deadline_elapsed_ms = deadline.unwrap_or(0);
+        let planned_expiry_scope = options.restart_approval.as_ref()
+            .is_some_and(|approval| approval.is_planned_expiry_window(&run_id, &options, &identity));
         Self {
             phase1,
             options,
@@ -1276,6 +1307,8 @@ impl ControlledLiveState {
             order_wait: None,
             settlement_recheck: None,
             run_deadline_elapsed_ms,
+            deadline_origin: deadline.and(deadline_origin),
+            planned_expiry_scope,
             tick_started_elapsed_ms: None,
             opening_claim_cash: U256::ZERO,
             mark_receipts: HashMap::new(),
@@ -1299,6 +1332,45 @@ impl ControlledLiveState {
     /// The operations mode of this run.
     pub fn operations_mode(&self) -> OperationsMode {
         self.options.operations_mode
+    }
+
+    /// Both clocks must authorize entry, using the caller's single clock sample.
+    pub(super) fn entry_clock_in_window(&self, now: crate::service::observation::CheckTime) -> bool {
+        self.options.in_window(now.utc) && (!self.planned_expiry_scope
+            || self.deadline_origin.is_some_and(|origin| now.utc >= origin.utc
+                && now.elapsed_ms >= origin.elapsed_ms
+                && now.elapsed_ms < self.run_deadline_elapsed_ms))
+    }
+
+    /// The only stop entry that can record a witnessed planned deadline.
+    /// Keep the sample under the original control lock; early D never upgrades later.
+    pub(super) fn stop_at_deadline(&mut self) {
+        self.observe_deadline(true);
+    }
+
+    pub(super) fn observe_deadline(&mut self, forced: bool) -> Option<crate::service::observation::CheckTime> {
+        let mut control = self.control.lock();
+        let now = self.phase1.clock.now().ok();
+        if !forced && now.is_some_and(|now| now.utc < self.options.deadline_at
+            && now.elapsed_ms < self.run_deadline_elapsed_ms) { return now; }
+        let witnessed = self.planned_expiry_scope && self.deadline_origin.zip(now)
+            .is_some_and(|(origin, now)| now.utc >= origin.utc && now.elapsed_ms >= origin.elapsed_ms
+                && now.utc >= self.options.deadline_at && now.elapsed_ms >= self.run_deadline_elapsed_ms)
+            && self.cash_wait.is_none() && self.order_wait.is_none()
+            && self.settlement_recheck.is_none() && self.r22_wait.is_none() && !self.degraded;
+        let prior = control.planned_expiry;
+        let first = control.stop.is_none();
+        control.stop("DEADLINE", true, now.map_or_else(Utc::now, |now| now.utc));
+        control.planned_expiry = match (prior, first, witnessed) {
+            (PlannedExpiry::Unseen, true, true) => PlannedExpiry::Observed(now.unwrap()),
+            (PlannedExpiry::Observed(at), false, true) => PlannedExpiry::Observed(at),
+            _ => PlannedExpiry::Vetoed,
+        };
+        now
+    }
+
+    pub(super) fn planned_expiry_at(control: &RunControl) -> Option<crate::service::observation::CheckTime> {
+        match control.planned_expiry { PlannedExpiry::Observed(at) => Some(at), _ => None }
     }
 
     /// Stop adding risk, and say why.
@@ -1502,6 +1574,11 @@ pub(super) fn promote_pending_claim(state: &mut State, id: u64, inventory: U256,
     if current { credit_claim(state, id, inventory, cash) } else { (None, false) }
 }
 
+tokio::task_local! {
+    /// Receipt installed during this finish's own read-only cleanup future.
+    pub(super) static FINISH_ACCOUNT_READ: std::cell::RefCell<Option<LiveAccountRead>>;
+}
+
 /// Bind a complete reconciled account response to the same locked ledger version.
 pub(super) fn record_account_read(
     state: &mut State,
@@ -1517,7 +1594,8 @@ pub(super) fn record_account_read(
         };
         let run = state.live.controlled.as_mut().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
         if snapshot.identity != run.identity { bail!("ACCOUNT_MISMATCH"); }
-        run.account_read = Some(read);
+        run.account_read = Some(read.clone());
+        let _ = FINISH_ACCOUNT_READ.try_with(|slot| *slot.borrow_mut() = Some(read));
     }
     Ok(())
 }

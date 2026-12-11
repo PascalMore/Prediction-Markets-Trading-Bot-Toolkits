@@ -426,7 +426,12 @@ impl OrderVenue for PredictFunTrader {
             guard.check_preparation()?;
             timing::mark("authorize");
 
-            let (digest, signature) = self.sign_order(&order, &market).await?;
+            let mut signed = None;
+            guard.with_signing_permit(&mut || {
+                signed = Some(self.sign_controlled_order(&order, &market)?);
+                Ok(())
+            })?;
+            let (digest, signature) = signed.ok_or_else(|| anyhow!("EXECUTION_NOT_ENABLED"))?;
             let order_hash = format!("0x{}", hex::encode(digest));
             frozen.check_order(&handle, &order, &market, self.trading_address())?;
             timing::mark("sign");
@@ -866,6 +871,82 @@ impl PredictFunTrader {
             side: side.as_u8(),
             signatureType: 0,
         })
+    }
+
+    /// Execute the local signer synchronously, not an outer future's first poll.
+    /// The controlled guard owns State for the whole cryptographic operation.
+    fn sign_controlled_order(&self, order: &Order, market: &ApiMarket) -> Result<(B256, String)> {
+        use alloy_primitives::keccak256;
+        use alloy_signer::SignerSync;
+        use alloy_sol_types::{eip712_domain, Eip712Domain};
+        #[cfg(test)]
+        if let Some(transport) = &self.client.synthetic {
+            return transport.sign(order);
+        }
+        let digest = order_digest(order, self.client.deployment,
+            market.is_neg_risk, market.is_yield_bearing);
+        let signature = match self.account {
+            Some(account) => {
+                // Same Kernel EIP-1271 envelope and personal-sign preimage as
+                // sign_for_account; only the local signer's sync API differs.
+                let domain: Eip712Domain = eip712_domain! {
+                    name: super::KERNEL_DOMAIN_NAME,
+                    version: super::KERNEL_DOMAIN_VERSION,
+                    chain_id: self.client.deployment.chain_id,
+                    verifying_contract: account,
+                };
+                let mut wrapped = Vec::with_capacity(64);
+                wrapped.extend_from_slice(keccak256("Kernel(bytes32 hash)").as_slice());
+                wrapped.extend_from_slice(digest.as_slice());
+                let mut preimage = Vec::with_capacity(66);
+                preimage.extend_from_slice(&[0x19, 0x01]);
+                preimage.extend_from_slice(domain.hash_struct().as_slice());
+                preimage.extend_from_slice(keccak256(&wrapped).as_slice());
+                let wrapped_digest = keccak256(&preimage);
+                let signature = self.signer.sign_message_sync(wrapped_digest.as_slice())
+                    .context("signing Predict Account digest")?;
+                format!("0x01{}{}", hex::encode(super::ECDSA_VALIDATOR),
+                    hex::encode(signature.as_bytes()))
+            }
+            None => {
+                let signature = self.signer.sign_hash_sync(&digest)
+                    .context("signing order digest")?;
+                format!("0x{}", hex::encode(signature.as_bytes()))
+            }
+        };
+        Ok((digest, signature))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn rr27_local_signing_equivalence() {
+        let (mut trader, _) = tests::scenario("", "");
+        let mut market = trader.client.market_for_token("77").unwrap();
+        // Only exercise the real local key. No synthetic signer, auth, RPC or
+        // POST is reachable from either of these signing-only functions.
+        Arc::get_mut(&mut trader.client).unwrap().synthetic = None;
+        for account in [None, Some(alloy_primitives::Address::repeat_byte(0x12))] {
+            trader.account = account;
+            let maker = trader.trading_address();
+            let order = Order {
+                salt: U256::from(1234567), maker, signer: maker,
+                taker: alloy_primitives::Address::ZERO, tokenId: U256::from(77),
+                makerAmount: U256::from(3_700_000_000_000_000_000u128),
+                takerAmount: U256::from(10_000_000_000_000_000_000u128),
+                expiration: U256::from(4102444800u64), nonce: U256::ZERO,
+                feeRateBps: U256::from(200), side: 0, signatureType: 0,
+            };
+            for (neg, yld) in [(false, false), (true, false), (false, true), (true, true)] {
+                market.is_neg_risk = neg;
+                market.is_yield_bearing = yld;
+                let actual = trader.sign_controlled_order(&order, &market).unwrap();
+                let ordinary = trader.sign_order(&order, &market).await.unwrap();
+                assert_eq!(actual, ordinary);
+                println!("RR27_LOCAL_SIGNING={}", serde_json::json!({
+                    "account":if account.is_some() {"PREDICT_ACCOUNT"} else {"EOA"},
+                    "neg_risk":neg,"yield_bearing":yld,"equal_digest_and_signature":true,
+                    "synthetic_signer":false,"posts":0}));
+            }
+        }
     }
 
     async fn sign_order(&self, order: &Order, market: &ApiMarket) -> Result<(B256, String)> {

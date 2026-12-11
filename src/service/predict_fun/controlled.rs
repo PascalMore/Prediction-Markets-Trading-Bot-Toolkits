@@ -1061,6 +1061,9 @@ mod tests {
 
     impl ControlledSendGuard for InspectPrepared {
         fn check_preparation(&self) -> Result<()> { Ok(()) }
+        fn with_signing_permit(&self, sign: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+            sign()
+        }
         fn account_snapshot(&self) -> Result<crate::service::venue::AccountSnapshot> {
             Ok(self.snapshot.clone())
         }

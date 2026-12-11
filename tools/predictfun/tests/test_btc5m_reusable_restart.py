@@ -34,7 +34,7 @@ def put(path, value):
 
 @pytest.mark.parametrize('fault', [None, 'missing-incident', 'extra-declaration', 'ancestor-activation',
     'activate-first-read', 'rotate-first-read', 'dispatch-first-read', 'verify-invalid-bound', 'seed-invalid-bound',
-    'source-byte', 'source-stat', 'producer-index'])
+    'source-byte', 'source-stat', 'producer-index', 'first-read-before-record'])
 def test_rr27_archived_complete_main(monkeypatch, fault):
     """L1: readonly archived bytes; finite TEST_FIXTURE guard/operator and raw machine inputs.
 
@@ -164,6 +164,9 @@ def test_rr27_archived_complete_main(monkeypatch, fault):
     original_recheck=launch._recheck_manual_inputs
     def recheck(*values,**kwargs):
         checked.append(len(checked)+1)
+        if fault == 'first-read-before-record' and len(checked) == 1:
+            target = args.startup_source_root / args.takeover_ref / 'reconciliation-pass-1.json'
+            target.write_bytes(target.read_bytes()+b'\n')
         if fault in stages and len(checked)==stages[fault]:
             target=next(path for path,_,_ in args.startup_verified_files
                 if path.name=='reconciliation-pass-1.json')
@@ -181,6 +184,12 @@ def test_rr27_archived_complete_main(monkeypatch, fault):
             assert len(bridge.receipts)==(1 if fault=='verify-invalid-bound' else 2)
             assert calls==([] if fault=='verify-invalid-bound' else ['rotate','arm','seed'])
             assert collection.record==record if fault=='verify-invalid-bound' else collection.record['run_id']=='rr27-l1-next'
+        elif fault == 'first-read-before-record':
+            with pytest.raises(launch.Refused,match='RESTART_APPROVAL_DRIFT'): launch._main(args)
+            assert len(checked) == len(bridge.receipts) == 1
+            assert calls == [] and collection.record == record
+            assert guard.ACTIVATION_PATH.read_bytes() == old_bytes
+            assert not (root/'launch-attempts'/args.run_id).exists()
         elif fault in stages:
             with pytest.raises(launch.Refused,match='RESTART_APPROVAL_DRIFT'): launch._main(args)
             assert len(checked)==stages[fault] and len(bridge.receipts)==2
@@ -403,12 +412,33 @@ def rr27_handoff_injection(monkeypatch, case, args, collection, record, old_byte
                        activation_readbacks=readback,controller_calls=controller_calls)
 
 
-def rr27_ordinary_e_environment(monkeypatch):
-    """Ordinary no-proc E, same account/deployment for every original successor."""
-    env = test_rr27_archived_complete_main(monkeypatch, 'ordinary-e')
-    assert env is not None
-    env.calls.clear()
-    env.guard_reads.clear()
+def rr27_ordinary_e_environment(monkeypatch, capsys):
+    """Public normal origin -> ordinary no-proc E, retaining original I/O traces."""
+    env, anchor, timeline = rr27_public_ordinary_e(monkeypatch, capsys)
+    timeline[0] = anchor + dt.timedelta(hours=6, seconds=2)
+    timeline[1] = anchor + dt.timedelta(hours=12, seconds=2)
+    env.calls, env.guard_reads, env.bridges = [], [], []
+    env.native_case = 'rr27-public'
+    env.native_selector = RR27_PUBLIC_PREFIX + 'rr27_public_account_pair_probe'
+    original_find = env.collection.find_one
+    original_delete = env.collection.delete_one
+    original_insert = env.collection.insert_one
+    def find(*args, **kwargs):
+        value = original_find(*args, **kwargs)
+        env.guard_reads.append(copy.deepcopy(value))
+        return value
+    def delete(*args, **kwargs):
+        result = original_delete(*args, **kwargs)
+        env.calls.append('rotate')
+        return result
+    def insert(*args, **kwargs):
+        result = original_insert(*args, **kwargs)
+        env.calls.append('arm')
+        return result
+    monkeypatch.setattr(env.collection, 'find_one', find)
+    monkeypatch.setattr(env.collection, 'delete_one', delete)
+    monkeypatch.setattr(env.collection, 'insert_one', insert)
+    monkeypatch.setattr(launch, 'account_identity', lambda: env.account)
     activation = guard.ACTIVATION_PATH.read_bytes()
     safety_factory = n25_safety
     def safety(now):
@@ -420,9 +450,9 @@ def rr27_ordinary_e_environment(monkeypatch):
 
 
 @pytest.mark.parametrize('case', list(RR27_HANDOFF_CASES))
-def test_rr27_current_handoff_stage_effects(monkeypatch, case):
+def test_rr27_current_handoff_stage_effects(monkeypatch, capsys, case):
     """Actual ordinary A4 E -> original Current, preserving every failing write stage."""
-    env = rr27_ordinary_e_environment(monkeypatch)
+    env = rr27_ordinary_e_environment(monkeypatch, capsys)
     activation = guard.ACTIVATION_PATH.read_bytes()
     old = copy.deepcopy(env.collection.record)
     checks = []
@@ -441,9 +471,9 @@ def test_rr27_current_handoff_stage_effects(monkeypatch, case):
         for bridge in env.bridges: bridge.close()
 
 
-def test_rr27_a4_e_normal_direct_successor(monkeypatch):
+def test_rr27_a4_e_normal_direct_successor(monkeypatch, capsys):
     """Real E -> N2 -> direct N3 with new measured K0 and original writer/seed each time."""
-    env = rr27_ordinary_e_environment(monkeypatch)
+    env = rr27_ordinary_e_environment(monkeypatch, capsys)
     predecessor = env.collection.record['run_id']
     ledger = []
     for run in ['rr27-current-n2','rr27-current-n3']:
@@ -501,12 +531,33 @@ def test_rr27_a4_e_normal_direct_successor(monkeypatch):
 
 @pytest.mark.parametrize('stage', ['observe','verify','seed'])
 @pytest.mark.parametrize('fault', ['source_shape','identity','declaration','expired','replay','latch'])
-def test_rr27_current_native_cold_safety(monkeypatch, stage, fault):
+def test_rr27_current_native_cold_safety(monkeypatch, capsys, stage, fault):
     """Changed machine inputs reach the actual Current parser/reader/seed after E."""
-    env = rr27_ordinary_e_environment(monkeypatch)
+    env = rr27_ordinary_e_environment(monkeypatch, capsys)
     old = copy.deepcopy(env.collection.record)
     activation = guard.ACTIVATION_PATH.read_bytes()
     env.fault = (stage,fault)
+    components = []
+    if fault == 'identity':
+        actual_read = NativeBridge.read
+        def checked_read(reader, operation, config, output, frame=None):
+            if operation == stage:
+                for field in ('source_shape', 'declaration'):
+                    component = NativeBridge(case='rr27-public', selector=env.native_selector)
+                    component.fault = (stage, field)
+                    destination = output.with_name('rr27-component-'+stage+'-'+field+'.json')
+                    try:
+                        with pytest.raises(ValueError) as rejected:
+                            actual_read(component, operation, config, destination, frame)
+                        assert str(rejected.value) == 'NATIVE_REFUSED:RESTART_APPROVAL_DRIFT'
+                        assert not destination.exists() and component.receipts == []
+                        component.finish_refusal()
+                        components.append(dict(stage=stage, field=field, error=str(rejected.value),
+                            requests=component.requests, native_output=component.lines))
+                    finally:
+                        component.close()
+            return actual_read(reader, operation, config, output, frame)
+        monkeypatch.setattr(NativeBridge, 'read', checked_read)
     try:
         with pytest.raises(ValueError,match='NATIVE_REFUSED:') as refused:
             run_successor(env,monkeypatch,'rr27-current-cold-refuse',0)
@@ -529,13 +580,33 @@ def test_rr27_current_native_cold_safety(monkeypatch, stage, fault):
         assert not (env.root/'rr27-current-cold-refuse-seed.json').exists()
         assert all(row['reusable_slot'][key] == 0 for row in bridge.receipts
                    for key in ('signatures','posts','reserves'))
+        if fault == 'identity':
+            assert [(row['stage'],row['field']) for row in components] == [
+                (stage,'source_shape'),(stage,'declaration')]
         put(env.root/'rr27-current-cold-refusal.json',dict(stage=stage,fault=fault,reason=str(refused.value),
-            calls=env.calls,native_receipts=bridge.receipts,native_output=bridge.lines))
+            calls=env.calls,native_receipts=bridge.receipts,native_output=bridge.lines,
+            paired_components=components))
     finally:
         for bridge in env.bridges: bridge.close()
 
 
 RR27_PUBLIC_PREFIX = 'bot::runtime::live_control::startup_history::startup_equity::rr27_cash_pending::'
+RR27_TEST_TIMELINE = None
+
+
+def rr27_test_timeline(monkeypatch):
+    """Sample once before inputs exist; advance only by the explicit test schedule."""
+    real_datetime = dt.datetime
+    anchor = real_datetime.now(dt.timezone.utc)
+    anchor = anchor.replace(microsecond=(anchor.microsecond // 1000) * 1000)
+    timeline = [anchor, anchor + dt.timedelta(hours=6)]
+    class TestDateTime(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return timeline[0].astimezone(tz) if tz else timeline[0].replace(tzinfo=None)
+    monkeypatch.setattr(dt, 'datetime', TestDateTime)
+    monkeypatch.setattr(sys.modules[__name__], 'RR27_TEST_TIMELINE', timeline)
+    return anchor, timeline
 
 
 def bind_current_ordinary_candidate(monkeypatch):
@@ -564,6 +635,25 @@ def bind_current_ordinary_candidate(monkeypatch):
         'src/bot/runtime/live_control/tests/startup_history/startup_equity/current_takeover.rs',
         'src/bot/runtime/live_events.rs'))
     monkeypatch.setattr(control, 'LIVE_PATHS', tuple(sorted(set(control.LIVE_PATHS) | inputs)))
+
+
+def test_rr27_actual_public_identity_and_ordinary_binaries(monkeypatch):
+    """Run the original identity consumer against the fixed v6b ordinary pair."""
+    manifest = ROOT / ('data/reports/2026-12-09-btc5m-r27-offline-candidate/'
+                       'evidence/artifacts-recovery-expiry-v6b.json')
+    raw = manifest.read_bytes()
+    assert hashlib.sha256(raw).hexdigest() == (
+        '5583827ac33a490837f4bd4f2f14bceceb2227f1ff703df2c5a608f1b8cdf33f')
+    artifacts = json.loads(raw)
+    for variable, target in (('R25_LIVE_BINARY', 'polymarket-toolkits'),
+                             ('R25_RECONCILE_BINARY', 'btc5m_reconcile')):
+        artifact = artifacts[target]
+        binary = Path(os.environ[variable])
+        assert str(binary) == artifact['path']
+        assert hashlib.sha256(binary.read_bytes()).hexdigest() == artifact['sha256']
+    bind_current_ordinary_candidate(monkeypatch)
+    from test_btc5m_startup_equity import test_r25_actual_public_identity_and_ordinary_binaries
+    test_r25_actual_public_identity_and_ordinary_binaries()
 
 
 def bootstrap_public_history(monkeypatch):
@@ -636,7 +726,7 @@ def bootstrap_public_history(monkeypatch):
     monkeypatch.setenv(guard.CREDENTIAL_ENV,uri)
     monkeypatch.setenv('YQUANT_PREDICT_FUN_TOKEN','synthetic-offline')
     readers=[bridge]
-    fixture_case=['normal-origin']
+    fixture_case=[os.environ.get('RR27_EXPIRY_TEST_CASE','normal-origin')]
     def reconcile(config,rpc_url,declared,output,*,environment,observation_intent=None):
         assert declared==orders
         value=readers[0].read('observe' if observation_intent else 'verify',config,output,observation_intent.frame if observation_intent else None)
@@ -647,6 +737,9 @@ def bootstrap_public_history(monkeypatch):
     def child(command,**kwargs):
         child_env=dict(kwargs.pop('env'))
         child_env.update(BTC5M_RR27_PUBLIC_CHILD_ARGV_JSON=json.dumps(command),BTC5M_RR27_FIXTURE_CASE=fixture_case[0])
+        if RR27_TEST_TIMELINE is not None:
+            child_env['BTC5M_RR27_TEST_UTC'] = dt.datetime.now(dt.timezone.utc).isoformat()
+            child_env['BTC5M_RR27_TEST_FINISH_UTC'] = RR27_TEST_TIMELINE[1].isoformat()
         process=subprocess.Popen([native,RR27_PUBLIC_PREFIX+'rr27_public_cash_pending_history_probe','--exact','--ignored','--nocapture'],env=child_env,**kwargs)
         children.append(process)
         return process
@@ -675,14 +768,14 @@ def bootstrap_public_history(monkeypatch):
     assert len(children)==1 and children[0].returncode==0
     bridge.finish()
     bridge.close()
-    return SimpleNamespace(root=root,account=account,template=data,collection=collection,children=children,args=args,readers=readers,fixture_case=fixture_case)
+    return SimpleNamespace(root=root,account=account,template=data,collection=collection,children=children,args=args,readers=readers,fixture_case=fixture_case,original_controller=real_run)
 
 
 class NativeBridge:
     """One cold original test consumer per attempt, with measured cash transport."""
     def __init__(self, delta=0, case='current-reusable', *, selector=SELECTOR):
         self.case = case
-        self.delta, self.lines, self.receipts = delta, [], []
+        self.delta, self.lines, self.receipts, self.requests = delta, [], [], []
         self.fault: tuple[str, str] | None = None
         self.process = subprocess.Popen([os.environ['R25_NATIVE_TEST_BINARY'], selector, '--exact', '--ignored', '--nocapture'],
             env={**os.environ, 'N25_RUNTIME_CASE':case}, stdin=subprocess.PIPE,
@@ -703,8 +796,13 @@ class NativeBridge:
         frame = frame.decode() if isinstance(frame, bytes) else frame
         if fault and not fault.startswith('r27-'):
             config, frame = n25_mutate_native_input(config, frame, fault)
-        self.process.stdin.write(json.dumps({'operation':operation, 'config':str(config), 'output':str(output),
-            'frame':frame, 'cash_delta_atoms':self.delta, 'fault':fault}) + '\n')
+        request = {'operation':operation, 'config':str(config), 'output':str(output),
+            'frame':frame, 'cash_delta_atoms':self.delta, 'fault':fault}
+        if self.case == 'rr27-public' and RR27_TEST_TIMELINE is not None:
+            request['test_utc'] = dt.datetime.now(dt.timezone.utc).isoformat()
+        self.requests.append(copy.deepcopy(request))
+        assert self.process.stdin is not None
+        self.process.stdin.write(json.dumps(request) + '\n')
         self.process.stdin.flush()
         answer = self.response()
         if 'refused' in answer:
@@ -717,6 +815,13 @@ class NativeBridge:
             assert all(value['reusable_slot'][name] == 0 for name in ('signatures', 'posts', 'reserves'))
         self.receipts.append(value)
         return value
+
+    def finish_refusal(self):
+        """Verify a real refused response completes the original native test cleanly."""
+        self.process.stdin.close()
+        assert self.process.wait(timeout=60) == 0
+        self.lines.append(self.process.stdout.read())
+        assert '1 passed; 0 failed' in ''.join(self.lines)
 
     def finish(self):
         self.process.stdin.close()
@@ -888,7 +993,8 @@ def rr26_environment(monkeypatch, manual_token=None):
 
 def run_successor(env, monkeypatch, name, delta, *, ordinary=False):
     """Original launcher/dispatch/controller; only normal native transport is bridged."""
-    bridge = NativeBridge(delta, case=getattr(env, 'native_case', 'current-reusable'))
+    bridge = NativeBridge(delta, case=getattr(env, 'native_case', 'current-reusable'),
+                          selector=getattr(env, 'native_selector', SELECTOR))
     bridge.fault = getattr(env, 'fault', None)
     env.bridges.append(bridge)
     old_raw = guard.ACTIVATION_PATH.read_bytes()
@@ -904,7 +1010,8 @@ def run_successor(env, monkeypatch, name, delta, *, ordinary=False):
     put(source / 'attempt-reserved.json', safety)
     config = env.root / (name+'-intent.json')
     put(config, env.template)
-    real_run, real_reconcile = control.run, control.local_signer.reconcile_account
+    real_run = getattr(env, 'original_controller', control.run)
+    real_reconcile = control.local_signer.reconcile_account
     def reconcile(config, rpc_url, orders, output, *, environment, observation_intent=None):
         value = bridge.read('observe' if observation_intent else 'verify', config, output,
                             observation_intent.frame if observation_intent else None)
@@ -1483,3 +1590,795 @@ def test_rr26_manual_machine_protection(rr26_manual_environment, monkeypatch, re
     assert env.calls.count('rotate') == (1 if stage == 'dispatch' else 0)
     assert (guard.ACTIVATION_PATH.read_bytes() != original_activation) == (stage in ('rotate', 'dispatch'))
 
+
+def test_rr27_direct_origin_readiness(monkeypatch):
+    """Require the actual public normal-origin to qualify before attempting any successor."""
+    env = bootstrap_public_history(monkeypatch)
+    origin = live.read_live_run(env.root/'rr27-public-origin')
+    put(env.root/'rr27-direct-origin-readiness.json', {
+        'account': env.account, 'guard': env.collection.record,
+        'ended': origin['ended'], 'final': origin['events'][-1],
+        'activation_sha256': hashlib.sha256(guard.ACTIVATION_PATH.read_bytes()).hexdigest()})
+    qualified = launch._qualify_predecessor(env.collection.record, env.account,
+        guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
+    assert qualified['qualification']['kind']=='NORMAL_COMPLETE'
+
+
+def rr27_public_next(env, monkeypatch, capsys, run, *, ordinary=False, before_main=None):
+    """One original public main, with independent native reader and audited child transport."""
+    now = dt.datetime.now(dt.timezone.utc)
+    old, old_raw = copy.deepcopy(env.collection.record), guard.ACTIVATION_PATH.read_bytes()
+    qualified = launch._qualify_predecessor(old, env.account, old_raw, now)
+    old_events = (env.root/old['run_id']/'events.jsonl').read_bytes().splitlines()
+    old_event_time = live.strict_json(old_events[-1])['event_time'] if old_events else None
+    assert qualified['qualification']['kind'] in ('NORMAL_COMPLETE','PRE_NATIVE_CONTROL_CHANNEL_EXIT')
+    import btc5m_pre_send_exit_recovery as releases
+    _, env.root, _ = releases.live_paths(ROOT, now, run, None)
+    env.root.mkdir(parents=True, exist_ok=True)
+    safety = n25_safety(now)
+    safety.update({'old_' + key:old[key] for key in
+        ('run_id','risk_window_id','authorization_ref','candidate_digest')})
+    safety.update(old_activation_sha256=hashlib.sha256(old_raw).hexdigest(),
+        account_identity=env.account,
+        deployment_id=live.strict_json(old_raw)['storage_binding']['deployment_id'],
+        takeover_ref=run+'-safety', declared_orders=qualified['orders'])
+    source = env.root / safety['takeover_ref']
+    put(source/'operator.json', {'purpose':'offline public Current successor only'})
+    safety['source_evidence_sha256'] = [{'path':'operator.json',
+        'sha256':hashlib.sha256((source/'operator.json').read_bytes()).hexdigest()}]
+    put(source/'attempt-reserved.json', safety)
+    config = env.root/(run+'-intent.json')
+    put(config, env.template)
+    cold_reads, controller_calls, successor_readers, effects, cas_attempts = [], [], [], [], []
+    original_delete = env.collection.delete_one
+    def counted_delete(query):
+        cas_attempts.append(copy.deepcopy(query))
+        return original_delete(query)
+    monkeypatch.setattr(env.collection, 'delete_one', counted_delete)
+    real_reconcile, real_controller = control.local_signer.reconcile_account, control.run
+    def ordinary_child(command, **kwargs):
+        # Only this real ordinary subprocess has no procfs; parent/native reads
+        # retain their existing namespace. No host Git/source tree is mounted.
+        argv = ['/usr/bin/bwrap','--unshare-net','--unshare-pid','--die-with-parent',
+            '--clearenv','--ro-bind','/usr','/usr','--symlink','usr/bin','/bin',
+            '--symlink','usr/lib','/lib','--symlink','usr/lib64','/lib64','--dev','/dev',
+            '--dir','/tmp','--dir',str(control.BOT),'--dir',str(ROOT/'home'),'--dir',str(ROOT/'tmp')]
+        paths = [Path(command[0])]
+        for flag in ('--config','--controlled-live-manifest'):
+            paths.append(Path(command[command.index(flag)+1]))
+        for path in paths:
+            assert path.is_file() and not path.is_symlink()
+            argv += ['--ro-bind',str(path),str(path)]
+        child_env = kwargs.pop('env')
+        for key, value in child_env.items():
+            argv += ['--setenv',key,value]
+        argv += ['--chdir',str(control.BOT),'--',*command]
+        put(env.root/(run+'-ordinary-sandbox.json'), {'argv':argv,'cwd':str(control.BOT),
+            'no_procfs':True,'exact_files':list(map(str,paths)),'git_mounts':[]})
+        return subprocess.Popen(argv,env={},**kwargs)
+    actual_launch = launch.launch
+    def observed_launch(*args, **kwargs):
+        for name in ('write_activation','rotate_barrier'):
+            callback = kwargs[name]
+            def observed(*values, _callback=callback, _name=name, **options):
+                effects.append(_name)
+                return _callback(*values, **options)
+            kwargs[name] = observed
+        return actual_launch(*args, **kwargs)
+    predicates = []
+    original_qualify = launch._qualify_predecessor
+    def traced_qualification(*args, **kwargs):
+        try:
+            return original_qualify(*args, **kwargs)
+        except Exception:
+            import traceback
+            predicates.append(traceback.format_exc())
+            raise
+    monkeypatch.setattr(launch, '_qualify_predecessor', traced_qualification)
+    original_require = releases._require
+    def traced_requirement(*args, **kwargs):
+        try:
+            return original_require(*args, **kwargs)
+        except Exception:
+            import traceback
+            predicates.append(''.join(traceback.format_stack()) + traceback.format_exc())
+            raise
+    monkeypatch.setattr(releases, '_require', traced_requirement)
+    monkeypatch.setattr(launch, 'launch', observed_launch)
+    def reconcile(*args, **kwargs):
+        # Origin's two-slot reader has completed; every successor owns a fresh
+        # original reader/cache, allocated only if the first read is reached.
+        if not successor_readers:
+            reader = NativeBridge(case='rr27-public',
+                selector=RR27_PUBLIC_PREFIX+'rr27_public_account_pair_probe')
+            successor_readers.append(reader)
+            env.readers[0] = reader
+        cold_reads.append(True)
+        return real_reconcile(*args, **kwargs)
+    def controller(*args, **kwargs):
+        controller_calls.append(True)
+        if ordinary:
+            return env.original_controller(*args, popen=ordinary_child, **kwargs)
+        return real_controller(*args, **kwargs)
+    monkeypatch.setattr(control.local_signer, 'reconcile_account', reconcile)
+    monkeypatch.setattr(control, 'run', controller)
+    monkeypatch.setattr(launch, 'account_identity', lambda:env.account)
+    main_errors, actual_main = [], launch._main
+    def observed_main(args):
+        try:
+            return actual_main(args)
+        except Exception:
+            import traceback
+            main_errors.append(traceback.format_exc())
+            raise
+    monkeypatch.setattr(launch, '_main', observed_main)
+    if before_main is not None:
+        before_main()
+    try:
+        result = launch.main(['--config',str(config),'--auto-prepare','--run-id',run,
+            '--risk-window-id',run+'-window','--authorization-ref',run+'-auth',
+            '--takeover-ref',safety['takeover_ref'],'--operations-mode','supervised',
+            '--evidence-root',str(env.root)])
+        for reader in successor_readers:
+            if len(reader.receipts) == 2:
+                reader.finish()
+    finally:
+        for reader in successor_readers:
+            reader.close()
+    output = capsys.readouterr().out
+    record = {'public_exit':result,
+        'stdout':output, 'main_errors':main_errors,
+        'cold_reads':len(cold_reads),'controller_calls':len(controller_calls),
+        'native_reader_exits':[reader.process.returncode for reader in successor_readers],
+        'native_reader_output':[reader.lines for reader in successor_readers],
+        'native_receipts':[reader.receipts for reader in successor_readers],
+        'native_requests':[reader.requests for reader in successor_readers],
+        'effects':effects, 'cas_attempts':cas_attempts, 'predicate_failures':predicates,
+        'predecessor':old, 'qualification':qualified,
+        'origin_last_event_time':old_event_time, 'actual_now':now.isoformat()}
+    put(env.root/(run+'-result.json'), record)
+    return record
+
+
+def test_rr27_direct_origin_public_next(monkeypatch, capsys):
+    """Consume the real planned-expiry origin through the original public main."""
+    env = bootstrap_public_history(monkeypatch)
+    record = rr27_public_next(env, monkeypatch, capsys, 'rr27-direct-public-next')
+    assert record['qualification']['qualification']['kind'] == 'NORMAL_COMPLETE'
+    assert record['public_exit'] == 0, record['stdout']
+    assert record['cold_reads'] == 2 and record['controller_calls'] == 1
+
+
+def test_rr27_future_python_clock_is_not_native_clock(monkeypatch, capsys):
+    """A Python-only forward clock cannot qualify a future native approval."""
+    original_bootstrap = bootstrap_public_history
+    real_datetime = dt.datetime
+    observed = {}
+    def after_origin(patch):
+        env = original_bootstrap(patch)
+        terminal = live.read_live_run(env.root/env.collection.record['run_id'])['events'][-1]
+        offset = live.timestamp(terminal['event_time']) - real_datetime.now(dt.timezone.utc) + dt.timedelta(seconds=1)
+        assert offset > dt.timedelta(hours=5)
+        class AfterOrigin(real_datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return real_datetime.now(tz) + offset
+        # Only Python's test clock changes. Native production Utc stays intact;
+        # no original event, confirmation, deadline or receipt is rewritten.
+        patch.setattr(dt, 'datetime', AfterOrigin)
+        observed.update(root=env.root, terminal=terminal['event_time'],
+            real_now=real_datetime.now(dt.timezone.utc).isoformat(),
+            python_now=AfterOrigin.now(dt.timezone.utc).isoformat())
+        return env
+    monkeypatch.setattr(sys.modules[__name__], 'bootstrap_public_history', after_origin)
+    with pytest.raises(AssertionError, match='LAUNCH_PREPARATION_FAILED'):
+        test_rr27_direct_origin_public_next(monkeypatch, capsys)
+    root = observed.pop('root')
+    result = json.loads((root/'rr27-direct-public-next-result.json').read_bytes())
+    assert result['public_exit'] == 1
+    assert result['cold_reads'] == 1 and result['controller_calls'] == 0
+    assert result['native_reader_exits'] == [101]
+    assert 'ApprovalExpired' in '\n'.join(result['main_errors'])
+    put(root/'rr27-python-only-clock-refusal.json',
+        {**observed, 'native_error':result['main_errors'], 'main_success':False})
+
+
+@pytest.mark.parametrize('case', ['expiry-early','expiry-utc-only','expiry-elapsed-only',
+    'expiry-fault-before','expiry-fault-after','expiry-cleanup-timeout',
+    'expiry-early-then-deadline','expiry-manual','expiry-parent-before',
+    'expiry-parent-after','expiry-loss','expiry-halted','expiry-read-error'])
+def test_rr27_planned_expiry_native_veto(monkeypatch, case):
+    """Real stop/clock/failure/timeout controls must never become normal history."""
+    monkeypatch.setenv('RR27_EXPIRY_TEST_CASE', case)
+    env = bootstrap_public_history(monkeypatch)
+    run = env.collection.record['run_id']
+    record = live.read_live_run(env.root/run)
+    assert record['ended']['takeover_required'] is True
+    final = record['events'][-1]['payload']
+    assert final['takeover_required'] is True
+    expected_stop = {'expiry-manual':'MANUAL_STOP','expiry-parent-before':'PARENT_LOST',
+        'expiry-fault-before':'CONTROL_CHANNEL'}.get(case, 'DEADLINE')
+    assert final['stop_reason'] == expected_stop
+    if case == 'expiry-read-error':
+        assert final['execution_complete'] is False
+        assert 'RR27_FINISH_ACCOUNT_READ_DRIFT=' in (env.root/run/'run-log.txt').read_text()
+        initial = record['events'][0]['payload']
+        reads = [event['payload'] for event in record['events']
+            if event['payload'].get('scope') == 'RUNTIME']
+        assert len(reads) == 1 and reads[0]['complete'] is False
+        assert reads[0]['reason'] == 'RECONCILIATION_REQUIRED'
+        assert int(reads[0]['collateral_atoms']) == int(initial['collateral_atoms']) + 1
+    if case == 'expiry-cleanup-timeout':
+        assert record['events'][-1]['payload']['execution_complete'] is False
+        assert 'RR27_CLEANUP_PENDING_TIMEOUT=' in (env.root/run/'run-log.txt').read_text()
+    with pytest.raises(launch.Refused):
+        launch._qualify_predecessor(env.collection.record, env.account,
+            guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
+
+
+@pytest.mark.parametrize('offset', [-61, 0, 300, 301])
+def test_rr27_scoped_clock_approval_endpoints(monkeypatch, offset):
+    """Only time changes: the same original observation consumer enforces both endpoints."""
+    anchor, timeline = rr27_test_timeline(monkeypatch)
+    env = bootstrap_public_history(monkeypatch)
+    original = env.readers[0].requests[0]
+    config = env.root / ('clock-endpoint-' + str(offset)) / 'account-read-config.json'
+    put(config, Path(original['config']).read_bytes())
+    frame = original['frame']
+    before = hashlib.sha256(config.read_bytes()).hexdigest()
+    timeline[0] = anchor + dt.timedelta(seconds=offset)
+    bridge = NativeBridge(case='rr27-public', selector=RR27_PUBLIC_PREFIX+'rr27_public_account_pair_probe')
+    output = config.parent / 'reconciliation-pass-1.json'
+    passed = False
+    try:
+        if offset == 0:
+            bridge.read('observe', config, output, frame)
+            assert bridge.process.stdin is not None and bridge.process.stdout is not None
+            bridge.process.stdin.close()
+            assert bridge.process.wait(timeout=30) == 0
+            bridge.lines.append(bridge.process.stdout.read())
+            passed = True
+        else:
+            with pytest.raises(AssertionError, match='ApprovalExpired'):
+                bridge.read('observe', config, output, frame)
+            assert bridge.process.wait(timeout=30) == 101
+            assert not output.exists() and not bridge.receipts
+    finally:
+        bridge.close()
+    assert hashlib.sha256(config.read_bytes()).hexdigest() == before
+    put(env.root/('rr27-clock-endpoint-' + str(offset) + '.json'), {
+        'anchor_sampled_before_inputs':anchor.isoformat(), 'offset_seconds':offset,
+        'test_utc':timeline[0].isoformat(), 'same_config_sha256':before,
+        'same_frame_sha256':hashlib.sha256(frame.encode()).hexdigest(),
+        'passed_original_observation':passed, 'native_exit':bridge.process.returncode,
+        'native_output':bridge.lines, 'receipts':bridge.receipts,
+        'output_exists':output.exists()})
+
+
+def test_rr27_scoped_clock_public_next(monkeypatch, capsys):
+    """Advance the shared schedule, not any approval or event, after a full six-hour origin."""
+    anchor, timeline = rr27_test_timeline(monkeypatch)
+    original_bootstrap = bootstrap_public_history
+    def after_origin(patch):
+        env = original_bootstrap(patch)
+        timeline[0] = anchor + dt.timedelta(hours=6, seconds=1)
+        timeline[1] = anchor + dt.timedelta(hours=12, seconds=1)
+        put(env.root/'rr27-test-timeline.json', {'sampled_before_inputs':anchor.isoformat(),
+            'next_window_sample':timeline[0].isoformat(), 'advance_seconds':21601})
+        return env
+    monkeypatch.setattr(sys.modules[__name__], 'bootstrap_public_history', after_origin)
+    test_rr27_direct_origin_public_next(monkeypatch, capsys)
+
+
+@pytest.mark.parametrize('second_offset', [1, 300])
+def test_rr27_public_second_read_time_gate(monkeypatch, capsys, second_offset):
+    """Advance between real cold consumers independently of approval fields."""
+    anchor, timeline = rr27_test_timeline(monkeypatch)
+    original_bootstrap, original_read = bootstrap_public_history, NativeBridge.read
+    state: dict = {'reads': []}
+    def after_origin(patch):
+        env = original_bootstrap(patch)
+        timeline[0] = anchor + dt.timedelta(hours=6, seconds=1)
+        timeline[1] = anchor + dt.timedelta(hours=12, seconds=1)
+        state.update(env=env, next_sample=timeline[0], armed=True)
+        return env
+    def timed_read(self, operation, config, output, frame=None):
+        if not state.get('armed'):
+            return original_read(self, operation, config, output, frame)
+        # Choose the schedule before reading approval fields, not from them.
+        timeline[0] = state['next_sample'] + dt.timedelta(
+            seconds=second_offset if operation == 'verify' else 0)
+        raw = Path(config).read_bytes()
+        sample = {'operation':operation, 'test_utc':timeline[0].isoformat(),
+            'config_sha256':hashlib.sha256(raw).hexdigest(),
+            'approval':live.strict_json(raw).get(equity.APPROVAL),
+            'receipt_before':len(self.receipts)}
+        state['reads'].append(sample)
+        try:
+            result = original_read(self, operation, config, output, frame)
+            sample.update(success=True, receipt_after=len(self.receipts))
+            return result
+        except Exception as error:
+            sample.update(success=False, error=str(error), receipt_after=len(self.receipts))
+            raise
+    monkeypatch.setattr(sys.modules[__name__], 'bootstrap_public_history', after_origin)
+    monkeypatch.setattr(NativeBridge, 'read', timed_read)
+    failure = None
+    try:
+        test_rr27_direct_origin_public_next(monkeypatch, capsys)
+    except AssertionError as error:
+        failure = str(error)
+    env = state['env']
+    result = json.loads((env.root/'rr27-direct-public-next-result.json').read_bytes())
+    put(env.root/('rr27-second-read-' + str(second_offset) + '.json'), {
+        'anchor_before_inputs':anchor.isoformat(), 'second_offset_seconds':second_offset,
+        'reads':state['reads'], 'public_result':result, 'original_positive_assertion':failure})
+    assert len(state['reads']) == 2, result
+    first, second = state['reads']
+    assert first['operation'] == 'observe' and first['success']
+    assert second['operation'] == 'verify'
+    parse_sample = dt.datetime.fromisoformat
+    assert parse_sample(first['test_utc']) < parse_sample(second['test_utc'])
+    assert parse_sample(first['test_utc']) < parse_sample(second['approval']['expires_at'])
+    native = ''.join(result['native_reader_output'][0])
+    if second_offset == 300:
+        assert parse_sample(second['test_utc']) == parse_sample(second['approval']['expires_at'])
+        assert 'RR27_VERIFY_FOR_LIVE=Err(ApprovalExpired)' in native
+        assert not second['success'] and second['receipt_after'] == 1
+        assert result['public_exit'] == 1 and result['controller_calls'] == 0
+        assert result['native_reader_exits'] == [101]
+    else:
+        assert parse_sample(second['test_utc']) < parse_sample(second['approval']['expires_at'])
+        assert 'RR27_VERIFY_FOR_LIVE=Ok(true)' in native
+        assert second['success'] and second['receipt_after'] == 2, result
+        assert failure is None, result
+
+
+def rr27_public_ordinary_e(monkeypatch, capsys):
+    """Produce a new E from a new native normal origin, never from an archive."""
+    anchor, timeline = rr27_test_timeline(monkeypatch)
+    env = bootstrap_public_history(monkeypatch)
+    timeline[0] = anchor + dt.timedelta(hours=6, seconds=1)
+    timeline[1] = anchor + dt.timedelta(hours=12, seconds=1)
+    with monkeypatch.context() as step:
+        record = rr27_public_next(env, step, capsys, 'rr27-public-e', ordinary=True)
+    assert record['qualification']['qualification']['kind'] == 'NORMAL_COMPLETE'
+    assert record['public_exit'] == 1 and record['cold_reads'] == 2, record
+    assert record['controller_calls'] == 1
+    assert record['effects'] == ['write_activation','rotate_barrier']
+    qualified = launch._qualify_predecessor(env.collection.record, env.account,
+        guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
+    assert qualified['qualification']['kind'] == 'PRE_NATIVE_CONTROL_CHANNEL_EXIT'
+    put(env.root/'rr27-public-e-qualified.json', qualified)
+    return env, anchor, timeline
+
+
+def test_rr27_public_e_n2_n3(monkeypatch, capsys):
+    """Real public main: new normal origin -> ordinary E -> native N2 -> native N3."""
+    env, anchor, timeline = rr27_public_ordinary_e(monkeypatch, capsys)
+    approvals = []
+    for run, seconds in [('rr27-public-n2',21602), ('rr27-public-n3',43203)]:
+        timeline[0] = anchor + dt.timedelta(seconds=seconds)
+        timeline[1] = anchor + dt.timedelta(seconds=seconds+21600)
+        old_activation = guard.ACTIVATION_PATH.read_bytes()
+        old = copy.deepcopy(env.collection.record)
+        traces, guard_reads, rotations = [], [], []
+        with monkeypatch.context() as step:
+            original_find, original_delete = env.collection.find_one, env.collection.delete_one
+            def find(*args, **kwargs):
+                value = original_find(*args, **kwargs)
+                guard_reads.append(copy.deepcopy(value))
+                return value
+            def delete(*args, **kwargs):
+                value = original_delete(*args, **kwargs)
+                rotations.append('rotate')
+                return value
+            step.setattr(env.collection, 'find_one', find)
+            step.setattr(env.collection, 'delete_one', delete)
+            class Reader:
+                @property
+                def receipts(self):
+                    return env.readers[0].receipts
+            def install_trace():
+                original_main = launch._main
+                def main(args):
+                    traces.append(rr27_handoff_injection(step,'positive',args,env.collection,
+                        old,old_activation,Reader(),rotations,guard_reads)[1])
+                    return original_main(args)
+                step.setattr(launch, '_main', main)
+            record = rr27_public_next(env, step, capsys, run, before_main=install_trace)
+        assert record['public_exit'] == 0, record
+        assert len(traces) == 1 and rotations == ['rotate']
+        trace = traces[0]
+        assert trace['queries'] == [old] and len(trace['controller_calls']) == 1
+        assert trace['effects'] == ['read1','read2','publish','activation-readback',
+            'activation-readback','cas','delete','guard-absent','guard-absent',
+            'activation-readback','dispatch','activation-readback','activation-readback','guard-present']
+        assert guard_reads == [old]*6+[None,None,env.collection.record]
+        current_activation = guard.ACTIVATION_PATH.read_bytes()
+        assert trace['published'] == [current_activation]
+        assert all(raw == current_activation for raw in trace['activation_readbacks'])
+        reader = env.readers[0]
+        assert [row['reusable_slot']['operation'] for row in reader.receipts] == ['observe','verify']
+        assert all(row['reusable_slot'][key] == 0 for row in reader.receipts
+            for key in ('signatures','posts','reserves'))
+        assert all(row['restart_preparation']['current_takeover_facts_sha256']
+            and 'recovery_result' not in row['restart_preparation'] for row in reader.receipts)
+        put(env.root/(run+'-full-effects.json'),dict(effects=trace['effects'],guard_reads=guard_reads,
+            native_receipts=reader.receipts,controller_calls=len(trace['controller_calls'])))
+        assert record['cold_reads'] == 2 and record['controller_calls'] == 1
+        assert record['native_reader_exits'] == [0]
+        assert record['effects'] == ['write_activation','rotate_barrier']
+        assert [item['operation'] for item in record['native_requests'][0]] == ['observe','verify']
+        directory = env.root/'launch-attempts'/run
+        approved = live.strict_json((directory/'public-config.json').read_bytes())[equity.APPROVAL]
+        assert approved['old_run_id'] == old['run_id']
+        assert (directory/'superseded-activation.json').read_bytes() == old_activation
+        assert live.strict_json((directory/'barrier-rotation.json').read_bytes())['readback_absent']
+        assert live.strict_json((directory/'launch-dispatch.json').read_bytes())['controller_invocations'] == 1
+        ledger = live.strict_json((env.root/run/'rr27-independent-ledger.json').read_bytes())
+        assert ledger['run_id'] == run and not ledger['signed'] and not ledger['posted']
+        qualified = launch._qualify_predecessor(env.collection.record, env.account,
+            guard.ACTIVATION_PATH.read_bytes(), timeline[1])
+        assert qualified['qualification']['kind'] == 'NORMAL_COMPLETE'
+        approvals.append(approved)
+    assert approvals[0]['authorization_ref'] != approvals[1]['authorization_ref']
+    assert approvals[0]['risk_window_id'] != approvals[1]['risk_window_id']
+    assert approvals[0]['not_before'] != approvals[1]['not_before']
+    assert env.collection.record['run_id'] == 'rr27-public-n3'
+    put(env.root/'rr27-public-chain.json', {'anchor_before_inputs':anchor.isoformat(),
+        'approvals':approvals, 'last_qualification':qualified})
+
+
+@pytest.mark.parametrize('case', ['source','truncated','extra_log','signal','forced',
+    'symlink','hardlink','dispatch-extra','dispatch-duplicate'])
+def test_rr27_public_nine_early_refusals(monkeypatch, capsys, case):
+    """Reject each independently mutated real ordinary E before first cold read."""
+    env, anchor, timeline = rr27_public_ordinary_e(monkeypatch, capsys)
+    timeline[0] = anchor + dt.timedelta(hours=6, seconds=2)
+    timeline[1] = anchor + dt.timedelta(hours=12, seconds=2)
+    e_dir = env.root/'rr27-public-e'
+    old_guard = copy.deepcopy(env.collection.record)
+    old_activation = guard.ACTIVATION_PATH.read_bytes()
+    def mutate():
+        log = e_dir/'run-log.txt'
+        if case == 'source':
+            source = ROOT/'home/rr27-source-main.rs'
+            assert source.is_file() and not source.is_symlink()
+            source.write_bytes(source.read_bytes()+b'\n// isolated R27 source drift\n')
+        elif case in ('truncated','extra_log'):
+            raw = log.read_bytes()
+            assert raw
+            log.write_bytes(raw[:-1] if case == 'truncated' else raw+b'X')
+        elif case in ('signal','forced'):
+            facts = live.strict_json((e_dir/'ended.json').read_bytes())
+            facts['exit_facts']['child_signal' if case == 'signal' else 'forced_cleanup'] = 15 if case == 'signal' else True
+            (e_dir/'ended.json').write_bytes(live.canonical(facts)+b'\n')
+        elif case in ('symlink','hardlink'):
+            peer = e_dir/'run-log-original.txt'
+            log.rename(peer)
+            if case == 'symlink':
+                log.symlink_to(peer)
+            else:
+                os.link(peer, log)
+        else:
+            path = env.root/'launch-attempts/rr27-public-e/launch-dispatch.json'
+            dispatch = live.strict_json(path.read_bytes())
+            dispatch['controller_argv'] += (['--extra','unexpected'] if case == 'dispatch-extra'
+                else ['--run-id','rr27-public-e'])
+            path.write_bytes(live.canonical(dispatch)+b'\n')
+    with monkeypatch.context() as step:
+        record = rr27_public_next(env, step, capsys, 'rr27-public-rejected', before_main=mutate)
+    result = {'case':case, 'public':record,
+        'guard_unchanged':env.collection.record == old_guard,
+        'activation_unchanged':guard.ACTIVATION_PATH.read_bytes() == old_activation,
+        'new_run_exists':(env.root/'rr27-public-rejected').exists(),
+        'new_attempt_exists':(env.root/'launch-attempts/rr27-public-rejected').exists()}
+    put(env.root/('rr27-public-nine-'+case+'.json'), result)
+    assert record['public_exit'] == 1, result
+    response = json.loads(record['stdout'].strip().splitlines()[-1])
+    assert response['status'] in ('REFUSED_NO_RETRY','STOPPED_NO_RETRY'), result
+    checks = {
+        'source': ('HISTORY_REQUIRES_TAKEOVER', '_require(len(matches) == 1, HISTORY)'),
+        'truncated': ('HISTORY_REQUIRES_TAKEOVER', '_require(raw("events.jsonl") == b"" and raw("run-log.txt")'),
+        'extra_log': ('HISTORY_REQUIRES_TAKEOVER', '_require(raw("events.jsonl") == b"" and raw("run-log.txt")'),
+        'signal': ('HISTORY_REQUIRES_TAKEOVER', '_require(_equal(ended, dict('),
+        'forced': ('HISTORY_REQUIRES_TAKEOVER', '_require(_equal(ended, dict('),
+        'symlink': ('HISTORY_IDENTITY', 'line 1014, in _read_direct_source'),
+        'hardlink': ('HISTORY_IDENTITY', 'line 1021, in _read_direct_source'),
+        'dispatch-extra': ('HISTORY_IDENTITY', 'line 1065, in _reusable_exit_window'),
+        'dispatch-duplicate': ('HISTORY_IDENTITY', 'line 1065, in _reusable_exit_window'),
+    }
+    expected_reason, predicate = checks[case]
+    assert response['reason'] == expected_reason, result
+    assert any(predicate in trace for trace in record['predicate_failures']), result
+    assert not record['cold_reads'] and not record['controller_calls'], result
+    assert not record['native_reader_exits'] and not record['effects'] and not record['cas_attempts'], result
+    assert result['guard_unchanged'] and result['activation_unchanged'], result
+    assert not result['new_run_exists'] and not result['new_attempt_exists'], result
+
+
+@pytest.mark.parametrize('slot', ['observe', 'verify'])
+def test_rr27_public_direct_drift_after_cold_read(monkeypatch, capsys, slot):
+    """Recheck the original E after a real successful read, before any publication."""
+    env, anchor, timeline = rr27_public_ordinary_e(monkeypatch, capsys)
+    timeline[0] = anchor + dt.timedelta(hours=6, seconds=2)
+    timeline[1] = anchor + dt.timedelta(hours=12, seconds=2)
+    old_guard = copy.deepcopy(env.collection.record)
+    old_activation = guard.ACTIVATION_PATH.read_bytes()
+    original_read = NativeBridge.read
+    reached = []
+    def drift_after_read(self, operation, config, output, frame=None):
+        result = original_read(self, operation, config, output, frame)
+        if operation == slot:
+            reached.append({'operation':operation, 'receipts':len(self.receipts),
+                'output_sha256':hashlib.sha256(Path(output).read_bytes()).hexdigest()})
+            log = env.root/'rr27-public-e/run-log.txt'
+            log.write_bytes(log.read_bytes()+b'X')
+        return result
+    with monkeypatch.context() as step:
+        step.setattr(NativeBridge, 'read', drift_after_read)
+        record = rr27_public_next(env, step, capsys, 'rr27-public-late-rejected')
+    put(env.root/('rr27-public-late-'+slot+'.json'), {'reached':reached,'public':record})
+    count = 1 if slot == 'observe' else 2
+    assert len(reached) == 1 and reached[0]['receipts'] == count
+    assert record['cold_reads'] == count and record['public_exit'] == 1, record
+    assert json.loads(record['stdout'].strip().splitlines()[-1]) == {
+        'status':'REFUSED_NO_RETRY', 'reason':'HISTORY_REQUIRES_TAKEOVER'}, record
+    assert any('_recheck_manual_inputs' in trace for trace in record['predicate_failures']), record
+    assert not record['controller_calls'] and not record['effects'] and not record['cas_attempts'], record
+    assert env.collection.record == old_guard
+    assert guard.ACTIVATION_PATH.read_bytes() == old_activation
+    assert not (env.root/'rr27-public-late-rejected').exists()
+    assert not (env.root/'launch-attempts/rr27-public-late-rejected/launch-dispatch.json').exists()
+
+
+@pytest.mark.parametrize('fault', [None, 'mixed_reason', 'forced_cleanup', 'missing_accounting'])
+def test_rr27_scoped_clock_m2_cash_pending(monkeypatch, fault):
+    """Run the original M2 consumer on the same independent causal clock."""
+    import test_btc5m_launch as original
+    anchor, timeline = rr27_test_timeline(monkeypatch)
+    # Choose a fixed past opening before any input exists. Its complete six
+    # hours end at the independent wall sample; new signed-order TTL remains
+    # the original real-UTC producer's, without changing or rebasing an order.
+    anchor -= dt.timedelta(hours=6, seconds=1)
+    timeline[:] = [anchor, anchor + dt.timedelta(hours=6)]
+    bootstrap = bootstrap_public_history
+    def after_origin(patch):
+        env = bootstrap(patch)
+        timeline[0] = anchor + dt.timedelta(hours=6, seconds=1)
+        timeline[1] = timeline[0] + dt.timedelta(milliseconds=3)
+        run = control.run
+        def after_child(*args, **kwargs):
+            result = run(*args, **kwargs)
+            timeline[0] = timeline[1]
+            return result
+        patch.setattr(control, 'run', after_child)
+        return env
+    monkeypatch.setattr(sys.modules[__name__], 'bootstrap_public_history', after_origin)
+    original.test_rr27_public_cash_pending_current_entry(monkeypatch, fault)
+
+
+@pytest.mark.parametrize('case', ['overlap', 'duplicate', 'overlap-duplicate'])
+def test_rr27_m2_independent_order_union(monkeypatch, case):
+    """Strict historical consumer: preserve S order and deduplicate real A inputs.
+
+    The new legacy-shaped replay is a component fixture, not a modified Current
+    approval or a new public launch. Native financial facts/FINAL are unchanged.
+    """
+    from test_btc5m_live_events import metadata
+    import btc5m_live_events as events
+    test_rr27_scoped_clock_m2_cash_pending(monkeypatch, None)
+    day = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
+    root = ROOT / f'data/reports/{day}-btc5m-controlled-paper/evidence'
+    original = root / 'rr27-public-cash'
+    source = events.read_live_run(original)
+    ledger = events.strict_json((original/'rr27-independent-ledger.json').read_bytes())
+    accepted = [row['payload']['signed_hash'] for row in source['events']
+        if row['event_kind'] == 'order' and row['payload']['submission'] == 'ACCEPTED']
+    assert list(dict.fromkeys(accepted)) == ledger['live_hashes']
+    assert len(ledger['live_hashes']) == 2
+    first, second = ledger['live_hashes']
+    seeds = list(reversed(ledger['seed_orders']))
+    if case != 'duplicate':
+        seeds.insert(1, first)
+    expected = seeds + ([first] if case == 'duplicate' else []) + [second]
+    run_id = 'rr27-m2-union-' + case
+    rows = []
+    duplicates = []
+    for original_event in source['events']:
+        row = copy.deepcopy(original_event)
+        row.update(run_id=run_id, risk_window_id=run_id+'-window', event_seq=len(rows)+1)
+        rows.append(row)
+        if (case != 'overlap' and row['event_kind'] == 'order'
+                and row['payload']['submission'] == 'ACCEPTED'):
+            repeated = copy.deepcopy(row)
+            repeated['event_seq'] = len(rows)+1
+            rows.append(repeated)
+            duplicates.append(repeated['event_seq'])
+    # Commit the independent input/expected ledger before invoking either reader.
+    put(root/(run_id+'-input.json'), {'component_fixture':True, 'S':seeds,
+        'A':accepted, 'duplicate_event_sequences':duplicates, 'expected_D':expected,
+        'native_signed':ledger['signed'], 'native_posted':ledger['posted']})
+    started, public, context = metadata(events.EVENT_PREFIX+events.canonical(rows[0])+b'\n')
+    directory = root/run_id
+    from contextlib import closing
+    with closing(events.LiveEventStore(directory, started, public, context)) as store:
+        for row in rows:
+            store.append(events.EVENT_PREFIX+events.canonical(row)+b'\n', ack=lambda _:None)
+        ended = copy.deepcopy(source['ended'])
+        ended.update(run_id=run_id, final_event_seq=rows[-1]['event_seq'])
+        store.finish(ended)
+    put(root/'launch-attempts'/run_id/'attempt-reserved.json', {
+        'run_id':run_id, 'declared_orders':seeds})
+    old = {key:started[key] for key in ('run_id','risk_window_id','authorization_ref')}
+    old['candidate_digest'] = events.candidate_digest(started)
+    result = launch.history_for_window(old, started['account_identity'])
+    put(root/(run_id+'-result.json'), {'orders':result, 'expected_D':expected,
+        'reader':events.read_live_run(directory)['status'], 'duplicates':duplicates})
+    assert result == expected
+    assert len(result) == len(set(result))
+    assert result[:len(seeds)] == seeds
+    assert len(result) == 4
+    assert (directory/'ended.json').is_file()
+
+
+@pytest.mark.parametrize('stage', ['activate', 'rotate', 'dispatch'])
+def test_rr27_public_direct_three_write_rechecks(monkeypatch, capsys, stage):
+    """Mutate E only at the actual three write-boundary recheck callbacks."""
+    import inspect
+    env, anchor, timeline = rr27_public_ordinary_e(monkeypatch, capsys)
+    timeline[0] = anchor + dt.timedelta(hours=6, seconds=2)
+    timeline[1] = anchor + dt.timedelta(hours=12, seconds=2)
+    old_guard = copy.deepcopy(env.collection.record)
+    old_activation = guard.ACTIVATION_PATH.read_bytes()
+    real_check = launch._recheck_manual_inputs
+    calls, injected = [], []
+    def changed_at_boundary(args, frozen, read_guard, expected_guard, activation):
+        stack = inspect.stack()
+        caller = stack[1].function
+        reached = ('activate' if caller == '<lambda>' and stack[2].function == 'activate'
+            else 'dispatch' if caller == 'recheck_written' and expected_guard is None
+            else 'rotate' if caller == 'recheck_written' else caller)
+        calls.append(reached)
+        if reached == stage and not injected:
+            path = env.root/'rr27-public-e/run-log.txt'
+            prior = path.read_bytes()
+            path.write_bytes(prior+b'X')
+            injected.append({'stage':reached, 'guard_before':copy.deepcopy(env.collection.record),
+                'activation_changed_before':guard.ACTIVATION_PATH.read_bytes()!=old_activation,
+                'prior_log_sha256':hashlib.sha256(prior).hexdigest(),
+                'mutated_log_sha256':hashlib.sha256(path.read_bytes()).hexdigest()})
+        return real_check(args, frozen, read_guard, expected_guard, activation)
+    run = 'rr27-three-write-'+stage
+    with monkeypatch.context() as step:
+        step.setattr(launch, '_recheck_manual_inputs', changed_at_boundary)
+        record = rr27_public_next(env, step, capsys, run)
+    result = {'stage':stage, 'calls':calls, 'injected':injected, 'public':record,
+        'guard_after':env.collection.record,
+        'activation_changed':guard.ACTIVATION_PATH.read_bytes()!=old_activation,
+        'dispatch_evidence_exists':(env.root/'launch-attempts'/run/'launch-dispatch.json').exists(),
+        'new_run_exists':(env.root/run).exists()}
+    put(env.root/(run+'-result-boundary.json'), result)
+    assert len(injected)==1 and calls[-1]==stage, result
+    assert record['cold_reads']==2 and record['public_exit']==1, result
+    assert json.loads(record['stdout'].strip().splitlines()[-1]) == {
+        'status':'REFUSED_NO_RETRY', 'reason':'HISTORY_REQUIRES_TAKEOVER'}, result
+    assert any('_recheck_manual_inputs' in trace for trace in record['predicate_failures']), result
+    assert record['controller_calls']==0 and not result['new_run_exists'], result
+    assert len(record['cas_attempts'])==int(stage=='dispatch'), result
+    assert result['activation_changed']==(stage!='activate'), result
+    assert env.collection.record==(None if stage=='dispatch' else old_guard), result
+    assert result['dispatch_evidence_exists']==(stage=='dispatch'), result
+
+
+@pytest.mark.parametrize('case', ['expiry-cash', 'expiry-no-fresh'])
+def test_rr27_deadline_unclosed_obligations(monkeypatch, case):
+    """Full native deadline/finish cannot promote cached reads or unpaid cash to N."""
+    anchor, timeline = rr27_test_timeline(monkeypatch)
+    monkeypatch.setenv('RR27_EXPIRY_TEST_CASE', case)
+    env = bootstrap_public_history(monkeypatch)
+    run = env.collection.record['run_id']
+    record = live.read_live_run(env.root/run)
+    final = record['events'][-1]['payload']
+    log = (env.root/run/'run-log.txt').read_text()
+    assert final['stop_reason']=='DEADLINE' and final['takeover_required'] is True
+    assert record['ended']['takeover_required'] is True
+    assert record['ended']['exit_facts']['child_returncode']==0
+    accounting = record['ended']['final_accounting']
+    if case=='expiry-cash':
+        assert 'RR27_CASH_PENDING_AT_DEADLINE=' in log
+        assert final['cash_complete'] is False and final['unresolved']==[]
+        assert accounting['status']=='COMPLETE' and accounting['reason']=='NONE'
+        assert int(accounting['pending_claim_value'])>0
+        ledger = json.loads((env.root/run/'rr27-independent-ledger.json').read_bytes())
+        assert len(ledger['signed'])==len(ledger['posted'])==len(ledger['live_hashes'])==2
+    else:
+        assert 'RR27_FINISH_ACCOUNT_READ_UNAVAILABLE=' in log
+        assert final['execution_complete'] is True and final['cash_complete'] is False
+        assert accounting['status']=='INCOMPLETE' and accounting['reason']=='FACT_INCOMPLETE'
+        runtime_reads = [event for event in record['events']
+            if event['payload'].get('scope')=='RUNTIME']
+        assert not runtime_reads
+    timeline[0] = timeline[1]
+    with pytest.raises(launch.Refused) as refused:
+        launch._qualify_predecessor(env.collection.record, env.account,
+            guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
+    put(env.root/(case+'-result.json'), {'independent_anchor':anchor.isoformat(),
+        'case':case, 'final':final, 'ended':record['ended'],
+        'qualification_error':str(refused.value), 'native_child_exit':env.children[0].returncode})
+
+
+@pytest.mark.parametrize('case', ['seed-cash-plus', 'seed-cash-minus'])
+def test_rr27_public_full_seed_cash_drift(monkeypatch, capsys, case):
+    """Two real cold reads pass; the dispatched full native seed sees raw cash drift."""
+    env, anchor, timeline = rr27_public_ordinary_e(monkeypatch, capsys)
+    timeline[0] = anchor + dt.timedelta(hours=6, seconds=2)
+    timeline[1] = anchor + dt.timedelta(hours=12, seconds=2)
+    env.fixture_case[0] = case
+    run = 'rr27-full-'+case
+    with monkeypatch.context() as step:
+        result = rr27_public_next(env, step, capsys, run)
+    log = (env.root/run/'run-log.txt').read_text()
+    markers = [line.split('RR27_FULL_SEED_REFUSAL=',1)[1] for line in log.splitlines()
+        if 'RR27_FULL_SEED_REFUSAL=' in line]
+    assert len(markers)==1, log
+    seed = json.loads(markers[0])
+    put(env.root/(run+'-result-seed.json'), {'public':result, 'full_seed':seed})
+    assert seed['case']==case and seed['cash_offset_atoms']==(1 if case.endswith('plus') else -1)
+    assert seed['error']=='CASH_BUDGET_MISMATCH' and not seed['baseline_present']
+    assert seed['signatures']==seed['posts']==0 and seed['rpc_calls']
+    assert result['cold_reads']==2 and result['controller_calls']==1, result
+    assert result['native_reader_exits']==[0]
+    assert result['public_exit']==1 and len(result['cas_attempts'])==1, result
+    assert result['effects']==['write_activation','rotate_barrier']
+    ended = live.strict_json((env.root/run/'ended.json').read_bytes())
+    assert ended['takeover_required'] is True and ended['audit_complete'] is False
+
+
+def test_rr27_public_final_audit_not_durable(monkeypatch, capsys):
+    """The original FINAL append hits an actual failing fsync syscall, never a fake FINAL."""
+    import errno
+    import sys
+    env, anchor, timeline = rr27_public_ordinary_e(monkeypatch, capsys)
+    timeline[0] = anchor + dt.timedelta(hours=6, seconds=2)
+    timeline[1] = anchor + dt.timedelta(hours=12, seconds=2)
+    run = 'rr27-final-audit-unavailable'
+    original_fsync = os.fsync
+    append_code = live.LiveEventStore.append.__code__
+    failures = []
+    def fail_only_final(descriptor):
+        frame = sys._getframe(1)
+        if frame.f_code is append_code:
+            store = frame.f_locals['self']
+            event = frame.f_locals['event']
+            if store.started['run_id']==run and event['event_kind']=='final':
+                assert descriptor==store.stream.fileno()
+                os.fstat(descriptor)
+                row = {'native_final':event, 'relation_final_before':store.relations.final,
+                    'syscall':'fsync(closed-duplicate)', 'descriptor_was_valid':True}
+                failures.append(row)
+                duplicate = os.dup(descriptor)
+                os.close(duplicate)
+                try:
+                    original_fsync(duplicate)
+                except OSError as error:
+                    row['errno']=error.errno
+                    raise
+                pytest.fail('invalid-fd fsync unexpectedly succeeded')
+        return original_fsync(descriptor)
+    with monkeypatch.context() as step:
+        step.setattr(os, 'fsync', fail_only_final)
+        result = rr27_public_next(env, step, capsys, run)
+    put(env.root/(run+'-fsync-result.json'), {'public':result, 'failures':failures})
+    assert len(failures)==1 and failures[0]['errno']==errno.EBADF
+    assert failures[0]['relation_final_before'] is None
+    native = failures[0]['native_final']['payload']
+    assert native['stop_reason']=='DEADLINE' and native['takeover_required'] is False
+    assert result['public_exit']==1 and result['cold_reads']==2 and result['controller_calls']==1
+    assert result['native_reader_exits']==[0] and len(result['cas_attempts'])==1
+    assert not (env.root/run/'ended.json').exists()
+    with pytest.raises(FileNotFoundError) as missing_ended:
+        launch._qualify_predecessor(env.collection.record, env.account,
+            guard.ACTIVATION_PATH.read_bytes(), timeline[1])
+    assert missing_ended.value.filename==str(env.root/run/'ended.json')

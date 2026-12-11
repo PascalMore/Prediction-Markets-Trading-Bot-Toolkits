@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import os
 import re
 from pathlib import Path, PurePosixPath
 
@@ -372,6 +373,14 @@ REUSABLE_RELEASES = {
         "4b5a7d2d9836451da352b4731f42eb5e4385cee426e2d8ffdfe0cd4a2e0a4c4e",
     "6b6c307a62625a2c6ec8967481fff9c05ae427d52c6d5ed13020e7b5397d19ee":
         "c1156951e5974e0f4167fb85912204f620e6806b27d1c802b0882d1bf90a60a4",
+    "71246f004bf03df9310169133a20e843e23a40825584879ae9b32fd7c05e3d4d":
+        "fa49e2f3eb33ca283b5b9cd16e04afc885e429f15433ed3d5aa702dadc28e36b",
+    "d195f08010f302ee43966a004bb6b871f1d8a5e3d46bbcd9b41cb0b662248aa7":
+        "d1612864f7c2a2ea592f8c372dcbd5517ef23c3a8cbc58b086903713baf3da4a",
+    "448d6d5ece2a5b58a133df9c8bd8ea1b2f259ebd1e37df6bac9a625d855fbcfe":
+        "8a49682bc1a9c0db53096a8d1d20b52e86ee5ab695e99243cf100473504f6403",
+    "44d077d714afe171a2b55890eec021019ee8b9a3de853560d8ab15aaea919d97":
+        "daec096ad82fff03393ef3dd242017e5ae344232f03aab3a841a1cf935106058",
 }
 _REUSABLE_RELEASE_PATHS = {
     "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db": REUSABLE_RELEASE,
@@ -381,14 +390,74 @@ _REUSABLE_RELEASE_PATHS = {
         "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-v3.json",
     "6b6c307a62625a2c6ec8967481fff9c05ae427d52c6d5ed13020e7b5397d19ee":
         "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-m2-v1.json",
+    "71246f004bf03df9310169133a20e843e23a40825584879ae9b32fd7c05e3d4d":
+        "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-expiry-v1.json",
+    "d195f08010f302ee43966a004bb6b871f1d8a5e3d46bbcd9b41cb0b662248aa7":
+        "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-expiry-v3.json",
+    "448d6d5ece2a5b58a133df9c8bd8ea1b2f259ebd1e37df6bac9a625d855fbcfe":
+        "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-expiry-v4.json",
+    "44d077d714afe171a2b55890eec021019ee8b9a3de853560d8ab15aaea919d97":
+        "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-expiry-v6.json",
 }
 
 
+_V6_PAIR = "44d077d714afe171a2b55890eec021019ee8b9a3de853560d8ab15aaea919d97"
+_V6_MANIFESTS = (
+    (_REUSABLE_RELEASE_PATHS[_V6_PAIR], REUSABLE_RELEASES[_V6_PAIR]),
+    ("data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-expiry-v6b.json",
+     "5583827ac33a490837f4bd4f2f14bceceb2227f1ff703df2c5a608f1b8cdf33f"),
+)
+
+
+def _v6_pair_inputs() -> dict[str, dict[str, str]]:
+    """Measure both immutable depfiles and their complete current raw inputs."""
+    bot = Path(PROD / BOT)
+    directory = Path(PROD / "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts/recovery-expiry-v6")
+    measured = {}
+    for target, binary_sha in (("polymarket-toolkits", _V6_PAIR),
+            ("btc5m_reconcile", "c3f46d6f2bd522e436e4187aaeb27b50a4ac034d4a1fbd395e785d29898564f5")):
+        binary = directory / target
+        info = binary.stat()
+        _require(_sha(live._read_file(binary, 268435456)) == binary_sha
+                 and info.st_mode & 0o777 == 0o500
+                 and info.st_nlink == 1 and info.st_uid == os.getuid(), IDENTITY)
+        depfile = live._read_file(directory / (target + ".d"), 131072).decode()
+        paths = {str(Path(name).relative_to(bot))
+                 for name in depfile.splitlines()[0].split(": ", 1)[1].split()}
+        paths.update(("Cargo.toml", "Cargo.lock"))
+        _require(0 < len(paths) <= 128 and all(not Path(name).is_absolute()
+                 and ".." not in Path(name).parts for name in paths), IDENTITY)
+        sources, total = {}, 0
+        for name in sorted(paths):
+            raw = live._read_file(bot / name, 4194304 - total)
+            total += len(raw)
+            sources[name] = _sha(raw)
+        measured[target] = sources
+    return measured
+
+
 def _release_selector(binary_sha: str) -> tuple[str, str]:
-    """Select a fixed historical release; no operator path or default release."""
+    """Select only a fixed release, measuring both targets for the one v6 pair."""
     _require(REUSABLE_RELEASES.keys() == _REUSABLE_RELEASE_PATHS.keys()
              and binary_sha in REUSABLE_RELEASES, HISTORY)
-    return _REUSABLE_RELEASE_PATHS[binary_sha], REUSABLE_RELEASES[binary_sha]
+    if binary_sha != _V6_PAIR:
+        return _REUSABLE_RELEASE_PATHS[binary_sha], REUSABLE_RELEASES[binary_sha]
+    try:
+        _require(len(_V6_MANIFESTS) == 2 and len(set(_V6_MANIFESTS)) == 2, IDENTITY)
+        measured = _v6_pair_inputs()
+        matches = []
+        for path, digest in _V6_MANIFESTS:
+            raw = live._read_file(Path(PROD / path), 131072)
+            _require(_sha(raw) == digest, IDENTITY)
+            manifest = live.strict_json(raw)
+            _require(set(manifest) == set(measured), IDENTITY)
+            if all(manifest[target]["depfile_inputs"] == inputs
+                   for target, inputs in measured.items()):
+                matches.append((path, digest))
+        _require(len(matches) == 1, HISTORY)
+        return matches[0]
+    except (OSError, ValueError, LookupError, TypeError, live.LiveInvalid):
+        raise Rejected(HISTORY) from None
 
 
 REUSABLE_CAUSAL_SOURCES = {

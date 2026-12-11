@@ -592,6 +592,23 @@ pub fn risk_exposure(state: &LiveState) -> Option<RiskExposure> {
 pub(super) const LIVE_CLEANUP_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 pub(super) const LIVE_TAIL_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// Non-cloneable, run-bound proof from the full finish consumer, never a bool override.
+pub(super) struct ExpiryFinish {
+    read: super::live_control::LiveAccountRead,
+}
+
+impl ExpiryFinish {
+    pub(super) fn matches(&self, state: &super::State,
+        now: crate::service::observation::CheckTime) -> bool {
+        state.live.controlled.as_ref().is_some_and(|run| {
+            self.read.snapshot.identity == run.identity && self.read.matches(&state.live, now)
+                && run.account_read.as_ref().is_some_and(|read| read.checked == self.read.checked
+                    && read.snapshot == self.read.snapshot && read.generations == self.read.generations
+                    && read.next_attempt_id == self.read.next_attempt_id)
+        })
+    }
+}
+
 impl crate::bot::runtime::Broker {
     /// Stop entries, reconcile with bounded reads, then seal the original live wire.
     /// Cancellation/redemption are not implicitly authorized by shutdown.
@@ -611,9 +628,13 @@ impl crate::bot::runtime::Broker {
             run.stop_expired_recheck();
             if run.control.lock().stop.is_none() { run.stop("MANUAL_STOP", true, chrono::Utc::now()); }
         }
-        let cleanup = tokio::time::timeout(cleanup_budget, async {
+        let (cleanup, cleanup_read) = super::live_control::FINISH_ACCOUNT_READ.scope(
+            std::cell::RefCell::new(None), async {
+        let result = tokio::time::timeout(cleanup_budget, async {
             self.sync_live().await?;
             self.settle_live_results(data, false).await
+        }).await;
+        (result, super::live_control::FINISH_ACCOUNT_READ.with(|slot| slot.borrow_mut().take()))
         }).await;
         let cleanup_complete = matches!(cleanup, Ok(Ok(())));
         // Cleanup consumes the same W0 window. Read the original clocks only
@@ -637,7 +658,14 @@ impl crate::bot::runtime::Broker {
             };
             (budget, run.cash_wait.is_some())
         };
-        if cleanup_complete && (!cash_waiting || !tail_budget.is_zero())
+        let mut finish_read = cleanup_read;
+        let mut tail_complete = {
+            let state = self.state.lock();
+            let run = state.live.controlled.as_ref().unwrap();
+            !state.live.net_inventory.iter().any(|(id, shares)| !shares.is_zero()
+                && !run.attempt_outcomes.contains_key(id))
+        };
+        if cleanup_complete && !tail_complete && (!cash_waiting || !tail_budget.is_zero())
             && self.entry_stop_reason() == Some("DEADLINE") {
             let tail = async {
                 loop {
@@ -654,16 +682,31 @@ impl crate::bot::runtime::Broker {
                 }
                 Ok::<(), anyhow::Error>(())
             };
-            tokio::select! {
+            let (complete, read) = super::live_control::FINISH_ACCOUNT_READ.scope(
+                std::cell::RefCell::new(None), async {
+            let complete = tokio::select! {
                 biased;
-                _ = self.wait_emergency() => (),
-                _ = tokio::signal::ctrl_c() => self.stop_entries(super::ControlledStop::ParentLost),
-                _ = tokio::time::timeout(tail_budget, tail) => (),
-            }
+                _ = self.wait_emergency() => false,
+                _ = tokio::signal::ctrl_c() => {
+                    self.stop_entries(super::ControlledStop::ParentLost); false
+                },
+                result = tokio::time::timeout(tail_budget, tail) => matches!(result, Ok(Ok(()))),
+            };
+            (complete, super::live_control::FINISH_ACCOUNT_READ.with(|slot| slot.borrow_mut().take()))
+            }).await;
+            tail_complete = complete;
+            // A necessary tail must supply its own post-stop read, not cleanup's cache.
+            finish_read = read;
         }
         let lane = self.live_operation_lane().unwrap();
         let _operation = lane.lock().await;
-        let events = super::live_events::prepare_final(&mut self.state.lock(), cleanup_complete);
+        let mut state = self.state.lock();
+        let gate_clear = state.live.controlled.as_ref().is_some_and(|run| self.gate.as_ref()
+            .is_some_and(|gate| gate.budget_confirmed(&run.identity) && gate.allows_new_orders(&run.identity)));
+        let finish = (cleanup_complete && tail_complete && gate_clear)
+            .then_some(finish_read).flatten().map(|read| ExpiryFinish { read });
+        let events = super::live_events::prepare_final_after_finish(&mut state, cleanup_complete, finish);
+        drop(state);
         if let Ok(events) = events { let _ = super::live_events::flush_events(events); }
     }
 

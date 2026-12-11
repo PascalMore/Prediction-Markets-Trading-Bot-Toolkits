@@ -486,13 +486,22 @@ pub(super) fn prepare_claim_paid(
 pub(super) fn prepare_final(
     state: &mut crate::bot::runtime::State, cleanup_complete: bool,
 ) -> Result<Vec<PreparedLiveEvent>, String> {
+    prepare_final_after_finish(state, cleanup_complete, None)
+}
+
+/// Only the complete finish consumer can supply this one-use, receipt-bound result.
+pub(super) fn prepare_final_after_finish(
+    state: &mut crate::bot::runtime::State, cleanup_complete: bool,
+    finish: Option<super::live_accounting::ExpiryFinish>,
+) -> Result<Vec<PreparedLiveEvent>, String> {
     use super::live_control::LiveRunState;
     let run = state.live.controlled.as_ref().ok_or("CONTEXT_MISSING")?;
     if run.emitter.is_finished() { return Ok(Vec::new()); }
     let now = run.phase1.clock.now().map_err(|_| "DATA_UNAVAILABLE")?;
     let mut unresolved = Vec::new();
-    let positions = window_positions(state,
-        run.account_read.as_ref().map(|read| &read.snapshot)).ledger;
+    let projection = window_positions(state, run.account_read.as_ref().map(|read| &read.snapshot));
+    let foreign = projection.foreign || projection.account != projection.ledger;
+    let positions = projection.ledger;
     let mut cash_complete = true;
     let risk = super::live_accounting::risk_exposure(&state.live);
     let mut ids: Vec<_> = state.live.attempts.keys().copied().collect();
@@ -524,12 +533,39 @@ pub(super) fn prepare_final(
     let accounting = state_accounting(state);
     cash_complete &= execution_complete && accounting.status == "COMPLETE";
     let audit_complete = !run.emitter.output_failed();
-    let stop = run.control.lock().stop.clone();
+    let finish_clear = finish.as_ref().is_some_and(|finish| finish.matches(state, now))
+        && execution_complete && cash_complete && audit_complete && !foreign && positions.is_empty()
+        && risk.as_ref().is_some_and(|risk| risk.cost.is_zero() && risk.reserved.is_zero())
+        && accounting.status == "COMPLETE" && accounting.reason == reason::NONE
+        && !state.halted && !run.loss_latched && !run.degraded()
+        && run.pending_candidate.is_none() && run.channel.pending().is_none()
+        && run.order_wait.is_none() && run.cash_wait.is_none()
+        && run.settlement_recheck.is_none() && run.r22_wait.is_none()
+        && state.live.attempts.values().all(|handle| {
+            let record = handle.lock();
+            record.submission != crate::service::venue::Submission::Unknown
+                && record.identity.account == run.identity
+        })
+        && state.live.net_inventory.keys().chain(state.live.applied_q.keys())
+            .chain(state.live.applied_cash.keys()).chain(state.live.applied_collateral_fee.keys())
+            .chain(state.live.applied_share_fee.keys()).chain(state.live.watermarks.keys())
+            .chain(state.live.generation.keys())
+            .all(|id| state.live.attempts.contains_key(id))
+        && run.account_read.as_ref().is_some_and(|read| read.snapshot.open_orders.is_empty());
+    let control = run.control.clone();
+    let mut events = prepare_lifecycle(state)?;
+    // No await or reentrant accounting read under this lock. A watcher fault
+    // before this linearization point always vetoes, regardless of first reason.
+    let mut control = control.lock();
+    let planned = finish_clear && super::live_control::ControlledLiveState::planned_expiry_at(&control)
+        .is_some_and(|at| now.utc >= at.utc && now.elapsed_ms >= at.elapsed_ms
+            && state.live.controlled.as_ref().unwrap().account_read.as_ref().is_some_and(|read|
+                read.checked.utc >= at.utc && read.checked.elapsed_ms >= at.elapsed_ms));
+    let stop = control.stop.clone();
     let stop_reason = stop.as_ref().map(|stop| stop.reason.clone()).unwrap_or_else(|| reason::MANUAL_STOP.into());
     let stop_detail = stop.as_ref().and_then(|stop| stop.detail.clone());
     let takeover = !execution_complete || !cash_complete || !audit_complete
-        || stop.as_ref().is_some_and(|stop| stop.takeover_required);
-    let mut events = prepare_lifecycle(state)?;
+        || stop.as_ref().is_some_and(|stop| stop.takeover_required && !planned);
     let run = state.live.controlled.as_mut().unwrap();
     events.push(run.emitter.prepare(now.utc, None, None, &accounting,
         LivePayload::Recovery(RecoveryPayload { policy: "COLD_START_REFUSE".into(),
@@ -540,7 +576,7 @@ pub(super) fn prepare_final(
             execution_complete, cash_complete, audit_complete, takeover_required: takeover,
             unresolved, positions, stop_detail }))?);
     run.pending_candidate = None;
-    run.control.lock().state = if takeover { LiveRunState::Handoff } else { LiveRunState::Ended };
+    control.state = if takeover { LiveRunState::Handoff } else { LiveRunState::Ended };
     Ok(events)
 }
 

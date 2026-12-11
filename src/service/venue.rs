@@ -401,6 +401,14 @@ pub trait ControlledSendGuard: Send + Sync {
             "controlled_send", "EXECUTION_NOT_ENABLED").into())
     }
 
+    /// Start the actual synchronous signing operation under the owning lock.
+    /// Constructing or polling an outer async wrapper is not a signing start.
+    /// Default refusal never invokes the operation.
+    fn with_signing_permit(&self, _sign: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        Err(VenueError::new(VenueErrorCode::ExecutionNotEnabled,
+            "controlled_send", "EXECUTION_NOT_ENABLED").into())
+    }
+
     /// Check that the venue's refreshed book is usable, not that it is
     /// unchanged.
     ///

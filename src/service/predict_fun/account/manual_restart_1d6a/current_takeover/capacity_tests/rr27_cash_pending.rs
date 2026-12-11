@@ -6,6 +6,7 @@ use crate::service::predict_fun::controlled::r16_fixture::Facts;
 struct PublicCashTransport {
     history: Arc<CapacityTransport>,
     live: Arc<dyn SyntheticTransport>,
+    response_dropped: std::sync::atomic::AtomicBool,
 }
 
 impl PredictFunTrader {
@@ -13,16 +14,24 @@ impl PredictFunTrader {
         PredictFunTrader, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>,
     ) {
         let fault = std::env::var("RR27_PUBLIC_RAW_FAULT").unwrap_or_default();
-        assert!(["", "owner", "page", "receipt", "gas"].contains(&fault.as_str()));
+        Self::rr27_public_cash_fixture_for_fault(&fault).await
+    }
+
+    pub(crate) async fn rr27_public_cash_unknown_fixture() -> (Self, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>) {
+        Self::rr27_public_cash_fixture_for_fault("post-response-lost").await
+    }
+
+    async fn rr27_public_cash_fixture_for_fault(fault: &str) -> (Self, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>) {
+        assert!(["", "owner", "page", "receipt", "gas", "post-response-lost"].contains(&fault));
         let (_, history, originals) = crate::service::predict_fun::account::startup_history_tests::history_fixture("history_claimed_win").await;
         let (mut trader, _rpc, trace, facts) = r16_fixture::trader();
         let live = trader.client.synthetic.as_ref().unwrap().clone();
         let history = Arc::new(CapacityTransport {
             history, live: live.clone(), originals, declared: 2, tokens: 2,
-            class: "zero".into(), fault, calls: Default::default(),
+            class: "zero".into(), fault: fault.into(), calls: Default::default(),
         });
         assert!(Arc::ptr_eq(&history.live, &live));
-        let transport = Arc::new(PublicCashTransport { history, live });
+        let transport = Arc::new(PublicCashTransport { history, live, response_dropped: Default::default() });
         let orders = (0..2).map(CapacityTransport::hash).collect::<Vec<_>>();
         trader.run_context.write().as_mut().unwrap().reconciled_orders = orders.clone();
         Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(transport);
@@ -84,7 +93,17 @@ impl SyntheticTransport for PublicCashTransport {
         Ok(value)
     }
     fn rest(&self, method: &reqwest::Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
-        if *method != reqwest::Method::GET { return self.live.rest(method,path,bearer,body); }
+        if *method != reqwest::Method::GET {
+            let response = self.live.rest(method, path, bearer, body)?;
+            if self.history.fault == "post-response-lost" && *method == reqwest::Method::POST
+                && path == "/orders"
+                && !self.response_dropped.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                eprintln!("RR27_SYNTHETIC_POST_RESPONSE_LOST delegated_success=true response_bytes={}", response.len());
+                anyhow::bail!("RR27 synthetic POST succeeded; response deliberately lost");
+            }
+            return Ok(response);
+        }
         if let Some(query) = path.strip_prefix("/orders/matches?") {
             let params: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
             let wanted = params.iter().find(|(key,_)| key == "orderHashes").map(|(_,value)| value.as_ref());

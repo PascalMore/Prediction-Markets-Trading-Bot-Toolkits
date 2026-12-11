@@ -19,6 +19,28 @@ use serde::Deserialize;
 use crate::config::controlled_live::ActivationAccountIdentity;
 use crate::service::venue::AccountIdentity;
 
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_UTC: Option<DateTime<Utc>>;
+}
+
+/// Sample real UTC unless this test task explicitly owns a scoped sample.
+pub(crate) fn restart_utc_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(Some(now)) = TEST_UTC.try_with(|now| *now) {
+        return now;
+    }
+    Utc::now()
+}
+
+/// Keep an offline sample local to this future; dropping it restores real UTC.
+#[cfg(test)]
+pub(crate) async fn with_restart_test_utc<F: std::future::Future>(
+    now: Option<DateTime<Utc>>, future: F,
+) -> F::Output {
+    TEST_UTC.scope(now, future).await
+}
+
 #[path = "manual_restart_1d6a/percent.rs"]
 mod percent;
 use percent::RiskBasis;
@@ -330,6 +352,21 @@ pub fn risk_allowance(old_risk_atoms: U256) -> Result<U256, Refusal> {
 }
 
 impl RestartApproval {
+    /// Identify an already validated Current window without renewing its approval.
+    pub(crate) fn is_planned_expiry_window(&self, run_id: &str,
+        options: &crate::config::controlled_live::ControlledLiveOptions,
+        identity: &AccountIdentity) -> bool {
+        self.current_takeover().is_some_and(|current| current.recovery().is_none())
+            && self.run_id == run_id && self.risk_window_id == options.risk_window_id
+            && self.authorization_ref == options.authorization_ref
+            && identity.chain_id == self.account.chain_id
+            && identity.trading_address.eq_ignore_ascii_case(&self.account.trading_address)
+            && identity.signer_address.eq_ignore_ascii_case(&self.account.signer_address)
+            && matches!(&self.risk_basis, RiskBasis::StartupEquity { started, .. }
+                if self.check_window(options.operations_mode.as_str(), options.budget_secs,
+                    *started, options.deadline_at, &options.params).is_ok())
+    }
+
     /// Bind the unchanged Broker options to the same final risk and fixed clocks.
     pub fn check_window(&self, mode: &str, duration: i64, started_at: DateTime<Utc>,
         deadline_at: DateTime<Utc>, params: &crate::config::RunParameters) -> Result<(), Refusal> {
@@ -453,7 +490,7 @@ pub fn seed_cash(
     let opening = Opening {
         identity, budget,
         collateral: snapshot.collateral_atoms.ok_or(Refusal::OpeningCash)?,
-        now: Utc::now(),
+        now: restart_utc_now(),
     };
     let cash = opening_cash(approval, &opening)?;
     if !cash.matches(&opening, claim_cash) { return Err(Refusal::OpeningCash); }

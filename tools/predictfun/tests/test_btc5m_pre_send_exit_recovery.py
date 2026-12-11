@@ -887,3 +887,56 @@ def rr26_causal_copy_refused(env, monkeypatch, case):
     with pytest.raises(recovery.Rejected):
         original(evidence, artifacts, **kwargs)
     assert all((launch.ROOT / name).read_bytes() == value for name, value in originals.items())
+
+
+@pytest.mark.parametrize('case', ['old', 'current', 'source', 'missing', 'single-target',
+                                  'depfile-extra', 'manifest-sha', 'multiple', 'third'])
+def test_rr27_v6_pair_unique_manifest(monkeypatch, case):
+    """Use original raw inputs/depfiles; inject only the named read-boundary fault."""
+    import btc5m_pre_send_exit_recovery as recovery
+    original = live._read_file
+    controlled = Path(recovery.PROD / recovery.BOT / 'src/service/predict_fun/controlled.rs')
+    old_source = Path(recovery.PROD / 'data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/expiry-v6-checkpoint-final/before/src/service/predict_fun/controlled.rs')
+    old_raw = original(old_source, 1048576)
+    assert hashlib.sha256(old_raw).hexdigest() == '33cec117af64be0e8677ee7e3ffdec63e532edd88e93bf612e03604bca1f197a'
+    seen = []
+    def read(path, limit):
+        path = Path(path)
+        seen.append(str(path))
+        if path == controlled:
+            if case == 'old':
+                return old_raw
+            if case == 'source':
+                return original(path, limit) + b'\n'
+            if case == 'missing':
+                raise FileNotFoundError(str(path))
+        value = original(path, limit)
+        if case in ('single-target', 'depfile-extra') and path.name == 'btc5m_reconcile.d':
+            # A real depfile parse must reject an extra/missing recorded input.
+            token = str(Path(recovery.PROD / recovery.BOT / 'Cargo.toml')).encode()
+            if case == 'single-target':
+                return value.replace(str(controlled).encode(), token)
+            return value.replace(b': ', b': ' + str(old_source).encode() + b' ', 1)
+        if case == 'manifest-sha' and path.name == 'artifacts-recovery-expiry-v6b.json':
+            return value + b' '
+        return value
+    monkeypatch.setattr(live, '_read_file', read)
+    if case == 'third':
+        monkeypatch.setattr(recovery, '_V6_MANIFESTS', recovery._V6_MANIFESTS + (recovery._V6_MANIFESTS[0],))
+    elif case == 'multiple':
+        # Two distinct fixed candidates with equal input maps must not pick first.
+        current_path, current_sha = recovery._V6_MANIFESTS[1]
+        old_path, _ = recovery._V6_MANIFESTS[0]
+        current_raw = original(Path(recovery.PROD / current_path), 131072)
+        prior_read = read
+        monkeypatch.setattr(live, '_read_file', lambda path, limit:
+            current_raw if str(path) == str(recovery.PROD / old_path) else prior_read(path, limit))
+        monkeypatch.setattr(recovery, '_V6_MANIFESTS', ((old_path, current_sha), (current_path, current_sha)))
+    if case in ('old', 'current'):
+        selected = recovery._release_selector(recovery._V6_PAIR)
+        assert selected == recovery._V6_MANIFESTS[case == 'current']
+        assert any(path.endswith('btc5m_reconcile.d') for path in seen)
+        assert any(path.endswith('polymarket-toolkits.d') for path in seen)
+    else:
+        with pytest.raises(recovery.Rejected, match='HISTORY_(IDENTITY|REQUIRES_TAKEOVER)'):
+            recovery._release_selector(recovery._V6_PAIR)
