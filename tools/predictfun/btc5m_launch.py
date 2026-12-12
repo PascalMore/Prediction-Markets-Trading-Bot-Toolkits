@@ -1104,7 +1104,7 @@ def _reusable_exit_window(previous: Path, metadata: dict[str, bytes], existing: 
             total += len(raw)
             measured[name] = hashlib.sha256(raw).hexdigest()
         if digest == reusable._V6_PAIR:
-            if (reusable._v6_pair_inputs()["polymarket-toolkits"] != measured
+            if (reusable._v6_pair_inputs(reusable._v6_group())["polymarket-toolkits"] != measured
                     or measured != inputs
                     or reusable._release_selector(digest) != (release_path, release_sha)):
                 raise Refused("HISTORY_IDENTITY")
@@ -1917,6 +1917,8 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
             (directory / "account-read-config.json", 131072, intent_bytes),
             (directory / "reconciliation-pass-1.json", 1048576, first_bytes), (second_path, 1048576, second_bytes),
             (directory / "attempt-reserved.json", 65536, reserved), (config, 131072, final_bytes))
+    elif safety["schema_version"] == "btc5m-restart-safety-facts/3":
+        args.startup_verified_files = ((first_path, 1048576, first_bytes),)
     # Revalidate the same frozen local evidence after the second cold read,
     # before preflight can lead to activation/CAS/controller handoff.
     if hasattr(args, "recheck_manual"):

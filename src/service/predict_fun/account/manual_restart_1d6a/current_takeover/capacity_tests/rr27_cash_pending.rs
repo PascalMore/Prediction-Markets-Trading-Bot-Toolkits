@@ -9,7 +9,61 @@ struct PublicCashTransport {
     response_dropped: std::sync::atomic::AtomicBool,
 }
 
+tokio::task_local! {
+    static RR27_COUNTS: std::cell::RefCell<std::collections::BTreeMap<String, usize>>;
+    static RR27_HISTORY_FAULT: &'static str;
+}
+
+fn rr27_count(key: String) {
+    let _ = RR27_COUNTS.try_with(|counts| *counts.borrow_mut().entry(key).or_default() += 1);
+}
+
 impl PredictFunTrader {
+    /// Snapshot the actual consumer without clearing either cache.
+    pub(crate) fn rr27_history_cache(&self) -> Value {
+        let mut bound = self.bound_orders.read().keys().cloned().collect::<Vec<_>>();
+        let mut proven = self.history_proven.read().keys().cloned().collect::<Vec<_>>();
+        bound.sort(); proven.sort();
+        json!({"bound_orders":bound,"history_proven":proven})
+    }
+
+    pub(crate) async fn rr27_transport_measure<T>(read: impl std::future::Future<Output = T>) -> (T, Value) {
+        RR27_COUNTS.scope(std::cell::RefCell::new(Default::default()), async {
+            let result = read.await;
+            (result, RR27_COUNTS.with(|counts| json!(*counts.borrow())))
+        }).await
+    }
+
+    pub(crate) async fn rr27_history_fault<T>(fault: &'static str, read: impl std::future::Future<Output = T>) -> T {
+        RR27_HISTORY_FAULT.scope(fault, read).await
+    }
+
+    pub(crate) fn rr27_final_facts_control(&self, facts: &Value) {
+        let approval = self.run_context.read().as_ref().unwrap().restart_approval.clone().unwrap();
+        let current = approval.current_takeover().unwrap();
+        assert!(current.facts(facts["account_facts"].clone()).is_ok());
+        for fault in ["missing", "extra", "duplicate"] {
+            let mut changed = facts.clone();
+            let rows = changed["account_facts"]["settled_zero"].as_array_mut().unwrap();
+            assert_eq!(rows.len(), 2);
+            if fault == "missing" { rows.pop(); }
+            else {
+                let mut row = rows[0].clone();
+                if fault == "extra" { row["token"] = json!("999999"); }
+                rows.push(row);
+            }
+            assert_eq!(current.facts(changed["account_facts"].clone()).unwrap_err(), Refusal::ApprovalDrift);
+        }
+    }
+
+    /// Read only the installed seed consumer's non-secret input, never fixture expectations.
+    pub(crate) fn rr27_seed_consumer_context(&self) -> Value {
+        let context = self.run_context.read();
+        let context = context.as_ref().unwrap();
+        json!({"reconciled_orders":context.reconciled_orders,
+            "budget_atoms":context.budget_atoms.map(|amount|amount.to_string())})
+    }
+
     pub(crate) async fn rr27_public_cash_fixture() -> (
         PredictFunTrader, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>,
     ) {
@@ -40,7 +94,7 @@ impl PredictFunTrader {
 }
 
 impl PublicCashTransport {
-    fn pages(&self, transport: &dyn SyntheticTransport, query: &str,
+    fn pages(&self, source: &str, transport: &dyn SyntheticTransport, query: &str,
              bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<Vec<Value>> {
         let mut rows = Vec::new();
         let mut cursor = None;
@@ -48,6 +102,8 @@ impl PublicCashTransport {
         loop {
             let path = format!("/orders/matches?{query}{}", cursor.as_ref().map(|c| format!("&after={c}")).unwrap_or_default());
             let raw: Value = serde_json::from_str(&transport.rest(&reqwest::Method::GET, &path, bearer, body)?)?;
+            rr27_count(format!("delegate_matches:{}:{}", source,
+                url::form_urlencoded::parse(query.as_bytes()).find(|(key,_)| key == "orderHashes").map(|(_,value)|value.into_owned()).unwrap_or_else(||"global".into())));
             rows.extend(raw["data"].as_array().ok_or_else(|| anyhow::anyhow!("raw matches array"))?.iter().cloned());
             cursor = raw["cursor"].as_str().map(str::to_owned);
             let Some(next) = &cursor else { break };
@@ -64,6 +120,25 @@ impl SyntheticTransport for PublicCashTransport {
         self.live.sign(order)
     }
     fn rpc(&self, method: &str, params: &Value) -> Result<Value, VenueError> {
+        rr27_count(format!("rpc_request:{method}"));
+        let result = self.rpc_inner(method, params);
+        if result.is_ok() { rr27_count(format!("rpc_success:{method}")); }
+        result
+    }
+    fn rest(&self, method: &reqwest::Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
+        let key = if let Some(query) = path.strip_prefix("/orders/matches?") {
+            format!("matches:{}", url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key,_)|key=="orderHashes").map(|(_,value)|value.into_owned()).unwrap_or_else(||"global".into()))
+        } else { path.to_owned() };
+        rr27_count(format!("rest_request:{method}:{key}"));
+        let result = self.rest_inner(method, path, bearer, body);
+        if result.is_ok() { rr27_count(format!("rest_success:{method}:{key}")); }
+        result
+    }
+}
+
+impl PublicCashTransport {
+    fn rpc_inner(&self, method: &str, params: &Value) -> Result<Value, VenueError> {
         if method == "eth_getTransactionReceipt" {
             let tx = params[0].as_str().unwrap();
             if let Ok(number) = U256::from_str_radix(tx.trim_start_matches("0x"), 16) {
@@ -92,7 +167,7 @@ impl SyntheticTransport for PublicCashTransport {
         // Every collateral/current-share read retains the same R16 cash anchor.
         Ok(value)
     }
-    fn rest(&self, method: &reqwest::Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
+    fn rest_inner(&self, method: &reqwest::Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
         if *method != reqwest::Method::GET {
             let response = self.live.rest(method, path, bearer, body)?;
             if self.history.fault == "post-response-lost" && *method == reqwest::Method::POST
@@ -111,10 +186,21 @@ impl SyntheticTransport for PublicCashTransport {
                 .extend_pairs(params.iter().filter(|(k,_)| k.as_ref() != "after").map(|(k,v)| (k.as_ref(),v.as_ref()))).finish();
             let mut rows = Vec::new();
             if wanted.is_none() || (0..2).any(|i| wanted == Some(CapacityTransport::hash(i).as_str())) {
-                rows.extend(self.pages(self.history.as_ref(), &clean, bearer, body)?);
+                rows.extend(self.pages("history", self.history.as_ref(), &clean, bearer, body)?);
             }
             if wanted.is_none() || !(0..2).any(|i| wanted == Some(CapacityTransport::hash(i).as_str())) {
-                rows.extend(self.pages(self.live.as_ref(), &clean, bearer, body)?);
+                rows.extend(self.pages("live", self.live.as_ref(), &clean, bearer, body)?);
+            }
+            // Negative controls change delegated matches, never the successful fixture.
+            let fault = RR27_HISTORY_FAULT.try_with(|fault| *fault).unwrap_or("");
+            if fault == "missing-leg" && wanted == Some(CapacityTransport::hash(0).as_str()) { rows.pop(); }
+            if wanted.is_none() && matches!(fault, "extra-hash" | "duplicate-event") {
+                let mut row = rows[0].clone();
+                if fault == "extra-hash" {
+                    row["taker"]["hash"] = json!(CapacityTransport::hash(2));
+                    row["transactionHash"] = json!(format!("0x{:064x}", 999999));
+                }
+                rows.push(row);
             }
             let start = params.iter().find(|(key,_)| key == "after").map(|(_,value)| value.parse::<usize>()).transpose()?.unwrap_or(0);
             anyhow::ensure!(start <= rows.len() && start % 8 == 0, "unknown public cursor");

@@ -407,12 +407,39 @@ _V6_MANIFESTS = (
     ("data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-expiry-v6b.json",
      "5583827ac33a490837f4bd4f2f14bceceb2227f1ff703df2c5a608f1b8cdf33f"),
 )
+_V6C_MANIFEST = (
+    "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-expiry-v6c.json",
+    "437b9c61625199d8730879b3a7f1ea373874813dfa26f7a6594886b26aa61e61",
+)
+_V6_WITNESS = "src/service/predict_fun/account/runtime_claims/current_takeover.rs"
+_V6_GROUPS = {
+    "old": ("ed1f7a293243761e200e8d7c37e1d29e1db5245a5a3725f026b441410692ae81",
+            "recovery-expiry-v6",
+            ("5411bea7ac528b5686e58fef1eafdf84560ab15420d28795c77971246f4145a0",
+             "6af9b277452cb9fa9ade6016928139e7eb3f906919e7f52c260e5f873b6a4bd9")),
+    "new": ("a7d3099149ce82ed9f08673805206cb62bb5ec0c3954f572d4841d87d9adf422",
+            "recovery-expiry-v6c",
+            ("be3355ef77624a882dfd5b731804395df7a70e418994ed2ef4f729455e213630",
+             "ff2cce1a7174e492a87767659a74005d01ed4078419b520d5752844b23c55ad9")),
+}
 
 
-def _v6_pair_inputs() -> dict[str, dict[str, str]]:
+def _v6_group() -> str:
+    """Partition the controlled ELF key by its fixed raw source identity."""
+    digest = _sha(live._read_file(Path(PROD / BOT / _V6_WITNESS), 1048576))
+    _require(set(_V6_GROUPS) == {"old", "new"}
+             and len({row[0] for row in _V6_GROUPS.values()}) == 2, IDENTITY)
+    groups = [group for group, row in _V6_GROUPS.items() if row[0] == digest]
+    _require(len(groups) == 1, HISTORY)
+    return groups[0]
+
+
+def _v6_pair_inputs(group: str = "old") -> dict[str, dict[str, str]]:
     """Measure both immutable depfiles and their complete current raw inputs."""
     bot = Path(PROD / BOT)
-    directory = Path(PROD / "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts/recovery-expiry-v6")
+    _require(group in _V6_GROUPS, IDENTITY)
+    _, release, depfile_shas = _V6_GROUPS[group]
+    directory = Path(PROD / "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts") / release
     measured = {}
     for target, binary_sha in (("polymarket-toolkits", _V6_PAIR),
             ("btc5m_reconcile", "c3f46d6f2bd522e436e4187aaeb27b50a4ac034d4a1fbd395e785d29898564f5")):
@@ -421,7 +448,9 @@ def _v6_pair_inputs() -> dict[str, dict[str, str]]:
         _require(_sha(live._read_file(binary, 268435456)) == binary_sha
                  and info.st_mode & 0o777 == 0o500
                  and info.st_nlink == 1 and info.st_uid == os.getuid(), IDENTITY)
-        depfile = live._read_file(directory / (target + ".d"), 131072).decode()
+        depfile_raw = live._read_file(directory / (target + ".d"), 131072)
+        _require(_sha(depfile_raw) == depfile_shas[target == "btc5m_reconcile"], IDENTITY)
+        depfile = depfile_raw.decode()
         paths = {str(Path(name).relative_to(bot))
                  for name in depfile.splitlines()[0].split(": ", 1)[1].split()}
         paths.update(("Cargo.toml", "Cargo.lock"))
@@ -444,13 +473,23 @@ def _release_selector(binary_sha: str) -> tuple[str, str]:
         return _REUSABLE_RELEASE_PATHS[binary_sha], REUSABLE_RELEASES[binary_sha]
     try:
         _require(len(_V6_MANIFESTS) == 2 and len(set(_V6_MANIFESTS)) == 2, IDENTITY)
-        measured = _v6_pair_inputs()
+        _require(len(_V6C_MANIFEST) == 2 and _V6C_MANIFEST not in _V6_MANIFESTS, IDENTITY)
+        group = _v6_group()
+        candidates = _V6_MANIFESTS if group == "old" else (_V6C_MANIFEST,)
+        measured = _v6_pair_inputs(group)
         matches = []
-        for path, digest in _V6_MANIFESTS:
+        for path, digest in candidates:
             raw = live._read_file(Path(PROD / path), 131072)
             _require(_sha(raw) == digest, IDENTITY)
             manifest = live.strict_json(raw)
             _require(set(manifest) == set(measured), IDENTITY)
+            directory = Path(PROD / "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts") / _V6_GROUPS[group][1]
+            _require(all(set(row) == {"path", "sha256", "depfile_inputs"}
+                         and row["path"] == str(directory / target)
+                         and row["sha256"] == (_V6_PAIR if target == "polymarket-toolkits" else
+                             "c3f46d6f2bd522e436e4187aaeb27b50a4ac034d4a1fbd395e785d29898564f5")
+                         and row["depfile_inputs"].get(_V6_WITNESS) == _V6_GROUPS[group][0]
+                         for target, row in manifest.items()), IDENTITY)
             if all(manifest[target]["depfile_inputs"] == inputs
                    for target, inputs in measured.items()):
                 matches.append((path, digest))

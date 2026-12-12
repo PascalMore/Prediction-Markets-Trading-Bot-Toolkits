@@ -899,10 +899,15 @@ def test_rr27_v6_pair_unique_manifest(monkeypatch, case):
     old_source = Path(recovery.PROD / 'data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/expiry-v6-checkpoint-final/before/src/service/predict_fun/controlled.rs')
     old_raw = original(old_source, 1048576)
     assert hashlib.sha256(old_raw).hexdigest() == '33cec117af64be0e8677ee7e3ffdec63e532edd88e93bf612e03604bca1f197a'
+    witness = Path(recovery.PROD / recovery.BOT / recovery._V6_WITNESS)
+    before = original(Path(recovery.PROD / 'data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/expiry-v6c-checkpoint-g5100/before' / recovery._V6_WITNESS), 1048576)
+    assert hashlib.sha256(before).hexdigest() == recovery._V6_GROUPS['old'][0]
     seen = []
     def read(path, limit):
         path = Path(path)
         seen.append(str(path))
+        if path == witness:
+            return before
         if path == controlled:
             if case == 'old':
                 return old_raw
@@ -940,3 +945,188 @@ def test_rr27_v6_pair_unique_manifest(monkeypatch, case):
     else:
         with pytest.raises(recovery.Rejected, match='HISTORY_(IDENTITY|REQUIRES_TAKEOVER)'):
             recovery._release_selector(recovery._V6_PAIR)
+
+
+@pytest.mark.parametrize('case', ['current', 'source', 'missing', 'oversize', 'manifest-sha',
+                                  'old-path', 'single-target', 'reader-depfile',
+                                  'unknown-key', 'zero', 'overlap'])
+def test_rr27_v6c_pair_unique_manifest(monkeypatch, case):
+    """Measure the real v6c group; do not substitute old input bytes for its positive."""
+    import btc5m_pre_send_exit_recovery as recovery
+    original = live._read_file
+    directory = Path(recovery.PROD / 'data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts/recovery-expiry-v6c')
+    seen = []
+    def read(path, limit):
+        path = Path(path)
+        seen.append(str(path))
+        if case == 'missing' and path == directory / 'btc5m_reconcile':
+            raise FileNotFoundError(str(path))
+        if case == 'oversize' and path == directory / 'btc5m_reconcile.d':
+            raise live.LiveInvalid('oversize')
+        value = original(path, limit)
+        if case == 'source' and path == Path(recovery.PROD / recovery.BOT / recovery._V6_WITNESS):
+            return value + b'\n'
+        if case == 'reader-depfile' and path == directory / 'btc5m_reconcile.d':
+            return value.replace(b'/layout1/', b'/old-layout/', 1)
+        if case in ('manifest-sha', 'old-path', 'single-target', 'zero') and str(path) == str(recovery.PROD / recovery._V6C_MANIFEST[0]):
+            if case == 'manifest-sha':
+                return value + b' '
+            changed = live.strict_json(value)
+            if case == 'old-path':
+                changed['btc5m_reconcile']['path'] = str(directory.parent / 'recovery-expiry-v6/btc5m_reconcile')
+            elif case == 'single-target':
+                del changed['btc5m_reconcile']
+            else:
+                changed['btc5m_reconcile']['depfile_inputs']['Cargo.toml'] = '0' * 64
+            return raw(changed)
+        return value
+    monkeypatch.setattr(live, '_read_file', read)
+    if case == 'overlap':
+        monkeypatch.setattr(recovery, '_V6C_MANIFEST', recovery._V6_MANIFESTS[0])
+    key = '0' * 64 if case == 'unknown-key' else recovery._V6_PAIR
+    if case == 'current':
+        assert recovery._release_selector(key) == recovery._V6C_MANIFEST
+        assert str(directory / 'btc5m_reconcile.d') in seen
+        assert str(directory / 'polymarket-toolkits.d') in seen
+        assert not any('artifacts-recovery-expiry-v6b.json' in name for name in seen)
+    else:
+        with pytest.raises(recovery.Rejected, match='HISTORY_(IDENTITY|REQUIRES_TAKEOVER)'):
+            recovery._release_selector(key)
+
+
+def rr27_g6_current_consumer(monkeypatch, capsys, case):
+    """Exercise the real stream collector or fixed qualifier; save no raw stream."""
+    import os
+    import threading
+    import test_btc5m_reusable_restart as restart
+    import btc5m_pre_send_exit_recovery as recovery
+    threads, streams = [], []
+    if case == 'stderr':
+        popen = restart.subprocess.Popen
+        def damaged_child(command, **options):
+            process = popen(command, **options)
+            if command[0] == '/usr/bin/bwrap' and str(restart.control.LIVE_BINARY) in command:
+                source = process.stderr
+                assert source is not None
+                reader, writer = os.pipe()
+                process.stderr = os.fdopen(reader, 'rb', buffering=0)
+                def relay():
+                    digest, count, pending = hashlib.sha256(), 0, b''
+                    try:
+                        while chunk := source.read(4096):
+                            digest.update(chunk)
+                            count += len(chunk)
+                            data = pending + chunk
+                            if len(data) > 1:
+                                os.write(writer, data[:-1])
+                            pending = data[-1:]
+                        streams.append(dict(original_bytes=count, original_sha256=digest.hexdigest(),
+                                            removed_bytes=len(pending), eof=True))
+                    finally:
+                        source.close()
+                        os.close(writer)
+                thread = threading.Thread(target=relay)
+                thread.start()
+                threads.append(thread)
+            return process
+        monkeypatch.setattr(restart.subprocess, 'Popen', damaged_child)
+        anchor, timeline = restart.rr27_test_timeline(monkeypatch)
+        env = restart.bootstrap_public_history(monkeypatch)
+        timeline[:] = [anchor + restart.dt.timedelta(hours=6, seconds=1),
+                       anchor + restart.dt.timedelta(hours=12, seconds=1)]
+        produced = restart.rr27_public_next(env, monkeypatch, capsys, 'rr27-public-e', ordinary=True)
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert produced['public_exit'] == 1 and produced['controller_calls'] == 1
+        assert len(streams) == 1 and streams[0]['original_bytes'] == 40 and streams[0]['removed_bytes'] == 1
+        receipt = restart.live.strict_json((env.root / 'rr27-public-e/child-exit-evidence.json').read_bytes())
+        assert receipt['stderr']['bytes'] == 39 and receipt['stderr']['eof'] and not receipt['stderr']['overflow']
+        assert receipt['stderr']['sha256'] != streams[0]['original_sha256']
+        assert receipt['stdout']['bytes'] == 0 and receipt['exit_facts']['child_returncode'] == 1
+        with pytest.raises(restart.launch.Refused, match='HISTORY_REQUIRES_TAKEOVER'):
+            restart.launch._qualify_predecessor(env.collection.record, env.account,
+                restart.guard.ACTIVATION_PATH.read_bytes(), restart.dt.datetime.now(restart.dt.timezone.utc))
+        restart.put(env.root / 'rr27-damaged-stream-summary.json', dict(streams=streams, receipt=receipt))
+        return
+    env, _, timeline = restart.rr27_public_ordinary_e(monkeypatch, capsys)
+    activation = restart.guard.ACTIVATION_PATH.read_bytes()
+    captured = []
+    qualifier = recovery.qualify_reusable_pre_send
+    def capture(evidence, artifacts, **kwargs):
+        result = qualifier(evidence, artifacts, **kwargs)
+        captured.append(copy.deepcopy((evidence, artifacts, kwargs)))
+        return result
+    with monkeypatch.context() as probe:
+        probe.setattr(recovery, 'qualify_reusable_pre_send', capture)
+        restart.launch._qualify_predecessor(env.collection.record, env.account, activation, restart.dt.datetime.now(restart.dt.timezone.utc))
+    assert len(captured) == 1
+    evidence, artifacts, kwargs = captured[0]
+    originals = dict(evidence)
+    if case == 'producer':
+        artifacts['producer_sources']['tools/predictfun/btc5m_pre_send_exit_recovery.py'] = '0' * 64
+        with pytest.raises(recovery.Rejected, match='HISTORY_REQUIRES_TAKEOVER'):
+            qualifier(evidence, artifacts, **kwargs)
+    else:
+        assert case == 'second-selection'
+        selector, calls = recovery._release_selector, []
+        def drift(key):
+            calls.append(key)
+            selected = selector(key)
+            return (selected[0], '0' * 64) if len(calls) == 2 else selected
+        monkeypatch.setattr(recovery, '_release_selector', drift)
+        with pytest.raises(restart.launch.Refused, match='HISTORY_IDENTITY'):
+            restart.launch._qualify_predecessor(env.collection.record, env.account, activation, restart.dt.datetime.now(restart.dt.timezone.utc))
+        assert len(calls) == 2
+    assert all((restart.ROOT / name).read_bytes() == value for name, value in originals.items())
+    restart.put(env.root / ('rr27-g6-' + case + '.json'), dict(case=case, original_members_unchanged=True,
+        layer='qualifier producer' if case == 'producer' else 'launcher second selection',
+        raw_stream_saved=False))
+
+
+@pytest.mark.parametrize('case', ['stderr', 'producer', 'second-selection',
+                                  'dispatch-extra', 'dispatch-duplicate', 'exit-type',
+                                  'proof-raw-only', 'proof-raw-and-projection'])
+def test_rr27_g6_current_consumer(monkeypatch, capsys, case):
+    """Keep the original assemblers and their consumer-level assertions."""
+    import test_btc5m_rr27_restart_refusals as sibling
+    import inspect
+    inspect.unwrap(sibling.measured_origin_rotation)(monkeypatch)
+    binder = sibling.restart.bind_current_ordinary_candidate
+    def bind(patch):
+        binder(patch)
+        directory = sibling.restart.ROOT / 'data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts/recovery-expiry-v6c'
+        patch.setattr(sibling.restart.control, 'LIVE_BINARY', directory / 'polymarket-toolkits')
+        patch.setattr(sibling.restart.control.local_signer, 'RECONCILE_BINARY', directory / 'btc5m_reconcile')
+    monkeypatch.setattr(sibling.restart, 'bind_current_ordinary_candidate', bind)
+    if case.startswith('dispatch-'):
+        sibling.restart.test_rr27_public_nine_early_refusals(monkeypatch, capsys, case)
+    elif case == 'exit-type':
+        sibling.test_rr27_public_predecessor_input_refusals(monkeypatch, capsys, case)
+    elif case.startswith('proof-'):
+        sibling.test_rr27_current_read_slot_replay(monkeypatch, capsys, case.removeprefix('proof-'))
+    else:
+        rr27_g6_current_consumer(monkeypatch, capsys, case)
+
+
+def test_rr27_public_source_identity(monkeypatch):
+    """Compare public consumers to a static ledger, not their own generated pins."""
+    import test_btc5m_reusable_restart as restart
+    restart.bind_current_ordinary_candidate(monkeypatch)
+    ledger = restart.live.strict_json((Path(restart.os.environ['TMPDIR']).parent /
+                                     'rr27-identity-ledger.json').read_bytes())
+    assert restart.control.public_identity({}, live=True) == ledger['identity']
+    for name, digest in ledger['candidate_identity']['files'].items():
+        assert hashlib.sha256((restart.control.BOT / name).read_bytes()).hexdigest() == digest
+    assert ledger['live_binary'] == str(restart.control.LIVE_BINARY)
+    assert ledger['reconcile_binary'] == str(restart.control.local_signer.RECONCILE_BINARY)
+    import test_btc5m_control as control_tests
+    import test_btc5m_startup_equity as equity_tests
+    equity_tests.test_r25_actual_public_identity_and_ordinary_binaries()
+    consumer = control_tests.ControlledLiveSupervisorTests()
+    try:
+        assert consumer._rr27_expected_identity() == ledger['identity']
+    finally:
+        consumer.doCleanups()
+    for relative, expected in ledger['ordinary_inputs'].items():
+        assert hashlib.sha256((restart.control.BOT / relative).read_bytes()).hexdigest() == expected

@@ -170,7 +170,7 @@ pub(super) async fn qualify(
     let input_sha = verified.as_ref().and_then(ValidatedCurrentTakeover::recovery)
         .map(|binding| recovery_sha(&binding.input)).transpose()?;
     let phase = if context.restart_observation.is_some() { "OBSERVATION" }
-        else if RECEIPT.try_with(|_| ()).is_ok() { "FINAL" } else { "SEED" };
+        else if RECEIPT.try_with(|_| ()).is_ok() { "FINAL" } else { "SEED" }; #[cfg(test)] rr27_witness_phase(chain.trader, phase, verified.is_some());
     let recovery = verified.as_ref().and_then(ValidatedCurrentTakeover::recovery)
         .zip(input_sha.as_deref()).map(|(binding, sha)| (&binding.constraints, recovery_orders, sha, phase));
     qualify_business(request, chain, history, explanation, positions, orders, collateral, gas, recovery).await?;
@@ -251,7 +251,7 @@ async fn qualify_business(
         if request.recovery().is_some() { return Err(Refusal::ApprovalDrift.into()); }
         None
     };
-    explanation.explained = true;
+    explanation.explained = true; #[cfg(test)] rr27_witness_success(chain.trader, &facts, recovery.is_some());
     let _ = RECEIPT.try_with(|slot| *slot.borrow_mut() = Some(json!({"facts":facts,"recovery":recovery})));
     guard.disarm();
     Ok(())
@@ -281,4 +281,50 @@ pub(in crate::service::predict_fun::account) async fn capture<T>(
         });
         (result, preparation)
     }).await
+}
+
+// Test-only passive witness: never opens RECEIPT or participates in qualification.
+#[cfg(test)]
+tokio::task_local! { static RR27_WITNESS: RefCell<Value>; }
+#[cfg(test)]
+impl PredictFunTrader {
+    pub(crate) async fn rr27_seed_witness<T>(&self, read: impl Future<Output = T>) -> (T, Value) {
+        RR27_WITNESS.scope(RefCell::new(json!({
+            "instance":self as *const Self as usize,"qualify_calls":0,"success_calls":0,
+            "context_before":self.rr27_seed_consumer_context(),"same_instance":true
+        })), async {
+            let result = read.await;
+            let mut witness = RR27_WITNESS.with(|slot| slot.borrow().clone());
+            witness.as_object_mut().unwrap().remove("instance");
+            (result, witness)
+        }).await
+    }
+}
+
+#[cfg(test)]
+fn rr27_witness_phase(trader: &PredictFunTrader, phase: &str, recovery: bool) {
+    let _ = RR27_WITNESS.try_with(|slot| {
+        let mut value = slot.borrow_mut();
+        let same = value["instance"].as_u64() == Some(trader as *const _ as u64);
+        value["same_instance"] = json!(same && value["same_instance"] == true);
+        value["qualify_calls"] = json!(value["qualify_calls"].as_u64().unwrap_or(0) + 1);
+        value["phase"] = json!(phase);
+        value["recovery"] = json!(recovery);
+        value["receipt_scope"] = json!(RECEIPT.try_with(|_| ()).is_ok());
+    });
+}
+
+#[cfg(test)]
+fn rr27_witness_success(trader: &PredictFunTrader, facts: &Value, recovery: bool) {
+    let _ = RR27_WITNESS.try_with(|slot| {
+        let mut value = slot.borrow_mut();
+        value["success_calls"] = json!(value["success_calls"].as_u64().unwrap_or(0) + 1);
+        value["success_same_instance"] = json!(value["instance"].as_u64() == Some(trader as *const _ as u64));
+        value["context_success"] = trader.rr27_seed_consumer_context();
+        value["success_recovery"] = json!(recovery);
+        if let Ok(bytes) = startup_settlement::canonical_lf(facts) {
+            value["seed_preparation"] = json!({"current_takeover_facts":facts,
+                "current_takeover_facts_sha256":super::super::manual_restart_1d6a::sha256_hex(&bytes)});
+        }
+    });
 }

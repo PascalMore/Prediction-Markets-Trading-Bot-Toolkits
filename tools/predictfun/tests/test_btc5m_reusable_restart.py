@@ -2084,10 +2084,10 @@ def test_rr27_public_nine_early_refusals(monkeypatch, capsys, case):
         'extra_log': ('HISTORY_REQUIRES_TAKEOVER', '_require(raw("events.jsonl") == b"" and raw("run-log.txt")'),
         'signal': ('HISTORY_REQUIRES_TAKEOVER', '_require(_equal(ended, dict('),
         'forced': ('HISTORY_REQUIRES_TAKEOVER', '_require(_equal(ended, dict('),
-        'symlink': ('HISTORY_IDENTITY', 'line 1014, in _read_direct_source'),
-        'hardlink': ('HISTORY_IDENTITY', 'line 1021, in _read_direct_source'),
-        'dispatch-extra': ('HISTORY_IDENTITY', 'line 1065, in _reusable_exit_window'),
-        'dispatch-duplicate': ('HISTORY_IDENTITY', 'line 1065, in _reusable_exit_window'),
+        'symlink': ('HISTORY_IDENTITY', 'line 1026, in _read_direct_source'),
+        'hardlink': ('HISTORY_IDENTITY', 'line 1033, in _read_direct_source'),
+        'dispatch-extra': ('HISTORY_IDENTITY', 'line 1077, in _reusable_exit_window'),
+        'dispatch-duplicate': ('HISTORY_IDENTITY', 'line 1077, in _reusable_exit_window'),
     }
     expected_reason, predicate = checks[case]
     assert response['reason'] == expected_reason, result
