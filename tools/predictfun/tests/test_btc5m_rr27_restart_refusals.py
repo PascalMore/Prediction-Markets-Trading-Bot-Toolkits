@@ -1071,3 +1071,216 @@ def test_rr27_current_write_before_seed(monkeypatch, capsys, stage, name):
                                  if stage == 3 else ['write_activation', 'rotate_barrier']), proof
     # write_activation is entered before its own publication check at stage 3.
     assert proof['dispatch_exists'] == (stage == 5), proof
+
+
+@pytest.mark.parametrize('case', [
+    pytest.param('expiry-unknown', id='verified'),
+    pytest.param('expiry-unknown-unproven', id='unproven'),
+])
+def test_rr27_supervised_unknown_planned_expiry(monkeypatch, capsys, case):
+    """Only verified execution can release the reserve; neither window can restart."""
+    verified = case == 'expiry-unknown'
+    relative = 'tools/predictfun/tests/' + Path(__file__).name
+    monkeypatch.setattr(restart.control, 'LIVE_PATHS',
+                        tuple(sorted(set(restart.control.LIVE_PATHS) | {relative})))
+    anchor, timeline = restart.rr27_test_timeline(monkeypatch)
+    monkeypatch.setenv('RR27_EXPIRY_TEST_CASE', case)
+    env = restart.bootstrap_public_history(monkeypatch)
+    capsys.readouterr()
+    run = env.collection.record['run_id']
+    directory = env.root / run
+    record = restart.live.read_live_run(directory)
+    assert record['status'] == 'INCOMPLETE' and record['reasons'] == ['FACT_INCOMPLETE']
+    assert record['run_id'] == run and record['events'][-1]['event_kind'] == 'final'
+    ended, final = record['ended'], record['events'][-1]
+    assert ended == restart.live.strict_json((directory / 'ended.json').read_bytes())
+    assert ended['exit_facts'] == dict(launcher_exit=0, child_returncode=0,
+        child_signal=None, forced_cleanup=False, stop_reason='FACT_INCOMPLETE')
+    assert ended['incomplete_reason'] == 'FACT_INCOMPLETE'
+    assert ended['incomplete_detail'] is final['payload']['stop_detail'] is None
+    assert final['payload']['run_status'] == ('STOPPED' if verified else 'INCOMPLETE')
+    for key, expected in (('execution_complete', verified), ('cash_complete', False),
+                          ('audit_complete', True), ('takeover_required', True)):
+        assert ended[key] is expected and final['payload'][key] is expected
+    accounting = ended['final_accounting']
+    assert accounting == final['accounting']
+    assert accounting['status'] == 'INCOMPLETE' and accounting['reason'] == 'FACT_INCOMPLETE'
+    assert accounting['loss_latched'] is False
+    ledger = json.loads((directory / 'rr27-independent-ledger.json').read_bytes())
+    assert ledger['run_id'] == run
+    assert len(ledger['signed']) == len(ledger['posted']) == len(ledger['live_hashes']) == 1
+    signed_hash = ledger['live_hashes'][0]
+    unresolved = final['payload']['unresolved']
+    assert ledger['signed'][0]['hash'] == ledger['posted'][0]['data']['order']['hash'] == signed_hash
+    assert signed_hash not in ledger['seed_orders']
+    if verified:
+        assert unresolved == [] and accounting['reserved'] == '0'
+    else:
+        assert int(accounting['reserved']) > 0
+        assert len(unresolved) == 1 and unresolved[0]['signed_hash'] == signed_hash
+        assert unresolved[0]['closure'] == 'UNPROVEN' and unresolved[0]['reason'] == 'FACT_INCOMPLETE'
+        assert unresolved[0]['reserved_atoms'] == accounting['reserved']
+    orders = [event for event in record['events'] if event['event_kind'] == 'order']
+    assert orders[-1]['payload']['submission'] == 'UNKNOWN'
+    assert {event['payload']['signed_hash'] for event in orders} == {signed_hash}
+    log = (directory / 'run-log.txt').read_text()
+    assert log.count('RR27_SYNTHETIC_POST_RESPONSE_LOST delegated_success=true ') == 1
+    measurements = {}
+    for name in ('RETAINED', 'AT_DEADLINE', 'FINISH', 'FINISH_ACCOUNT_READ'):
+        prefix = 'RR27_UNKNOWN_' + name + '='
+        rows = [json.loads(line.split(prefix, 1)[1]) for line in log.splitlines() if prefix in line]
+        assert len(rows) == 1
+        measurements[name] = rows[0]
+    retained, deadline, finished, read = (measurements[name] for name in
+                                        ('RETAINED', 'AT_DEADLINE', 'FINISH', 'FINISH_ACCOUNT_READ'))
+    for measurement in (retained, deadline, finished):
+        assert measurement['signed'] == measurement['posted'] == 1
+    assert len(retained['reserved']) == 1 and int(retained['reserved'][0]) > 0
+    assert deadline['reserved'] == retained['reserved']
+    assert finished['reserved'] == [accounting['reserved']]
+    if not verified:
+        assert finished['reserved'] == deadline['reserved']
+    ack = [event for event in orders if event['event_seq'] == retained['ack_seq']]
+    assert len(ack) == 1 and ack[0]['payload']['signed_hash'] == retained['ack_hash'] == signed_hash
+    assert ack[0]['payload']['attempt_phase'] == 'PREPARED'
+    assert ack[0]['payload']['submission'] == 'NOT_SUBMITTED'
+    assert retained['submission'] == 'UNKNOWN' and finished['emitter_finished'] is True
+    assert deadline['first_reason'] == 'FACT_INCOMPLETE'
+    assert restart.dt.datetime.fromisoformat(deadline['utc'].replace('Z', '+00:00')) == timeline[1]
+    assert deadline['elapsed_ms'] >= 21600000
+    assert read['signed_hash'] == signed_hash and read['order_reads'] > 0
+    assert (read['account_requests'] > 0) is verified
+    assert ('eth_getBalance' in read['rpc_calls']) is verified
+    unknown = [event for event in orders if event['payload']['submission'] == 'UNKNOWN']
+    assert [event['payload']['diagnostic']['stage'] for event in unknown] == ['SEND_PERMIT', 'POST']
+    assert unknown[-1]['payload']['diagnostic']['detail'] == 'SUBMISSION_UNKNOWN'
+    assert ack[0]['event_seq'] < unknown[0]['event_seq']
+    assert all(event['accounting']['reserved'] == deadline['reserved'][0] for event in unknown)
+    attempt = ack[0]['payload']['attempt_id']
+    gross = ack[0]['payload']['request_gross_atoms']
+    events = record['events']
+    executions = [event for event in events if event['event_kind'] == 'execution']
+    releases = [event for event in events if event['event_kind'] == 'reservation'
+                and event['payload']['action'] == 'RELEASE']
+    stops = [event for event in events if event['event_kind'] == 'stop']
+    assert executions and len(stops) == 1 and stops[0]['payload']['reason'] == 'FACT_INCOMPLETE'
+    assert stops[0]['accounting']['reserved'] == deadline['reserved'][0]
+    assert unknown[-1]['event_seq'] < stops[0]['event_seq'] < executions[0]['event_seq']
+    reconciled = [event for event in events if event['event_kind'] == 'reconciliation'
+                  and event['event_seq'] > stops[0]['event_seq']]
+    assert int(gross) > 0 and finished['takeover_required'] is True
+    for event in executions:
+        execution = event['payload']
+        assert execution['signed_hash'] == signed_hash and execution['attempt_id'] == attempt
+        assert execution['quantity_class'] == 'FULL' and execution['gross_q_atoms'] == gross
+        assert event['accounting']['reserved'] == accounting['reserved']
+    if verified:
+        assert read['before'] != read['after'] and read['missing_pages'] == 0
+        assert read['checked_at'] == deadline['utc'] and read['checked_elapsed_ms'] == deadline['elapsed_ms']
+        assert 'eth_getBlockByNumber' in read['rpc_calls']
+        assert len(executions) >= 2 and len(releases) == 1
+        first = executions[0]['payload']
+        release = releases[0]['payload']
+        assert release['attempt_id'] == attempt and release['remaining_atoms'] == '0'
+        assert release['worst_cash_atoms'] == deadline['reserved'][0]
+        assert executions[0]['event_seq'] < releases[0]['event_seq'] < executions[1]['event_seq']
+        assert reconciled[-1]['event_seq'] > executions[-1]['event_seq']
+        assert all(event['payload']['scope'] == 'RUNTIME' and event['payload']['complete']
+                   and restart.live.timestamp(event['payload']['checked_at']) == timeline[1]
+                   for event in reconciled)
+        generation = 0
+        for index, event in enumerate(executions):
+            execution = event['payload']
+            assert execution['generation'] > generation
+            generation = execution['generation']
+            assert execution['pages_complete'] and execution['closure'] == 'FINAL'
+            assert execution['final_gross_q_atoms'] == execution['accounting_gross_q_atoms'] == gross
+            assert execution['settlement_status'] == 'MATCHED' and execution['reason'] == 'NONE'
+            assert execution['tx_hash'] == first['tx_hash'] is not None
+            assert execution['facts'] == first['facts']
+            assert all(field['status'] == 'KNOWN' and field['coverage_gross_atoms'] == gross
+                       for field in execution['facts'].values())
+            expected = {'gross_q_atoms': gross, **{name + '_atoms': field['atoms']
+                        for name, field in first['facts'].items() if name != 'vwap'}}
+            assert execution['delta'] == (expected if not index else dict.fromkeys(expected, '0'))
+        assert read['after']['generations'][attempt] == generation
+    else:
+        assert read['missing_pages'] > 0 and read['finish_ms'] < 1000
+        assert read['before'] == read['after']
+        assert read['checked_at'] != deadline['utc'] and read['checked_elapsed_ms'] != deadline['elapsed_ms']
+        assert not reconciled and not releases and unresolved[0]['attempt_id'] == attempt
+        for event in executions:
+            execution = event['payload']
+            assert not execution['pages_complete'] and execution['closure'] == 'UNPROVEN'
+            assert execution['final_gross_q_atoms'] is execution['accounting_gross_q_atoms'] is None
+            assert execution['reason'] == 'FACT_INCOMPLETE' and execution['settlement_status'] == 'UNVERIFIED'
+            assert all(field['status'] == 'UNKNOWN' for field in execution['facts'].values())
+            assert all(value is None for value in execution['delta'].values())
+    handoff = events[-2]
+    assert handoff['event_kind'] == 'recovery' and handoff['payload']['state'] == 'HANDOFF'
+    assert handoff['payload']['reason'] == 'FACT_INCOMPLETE'
+    assert handoff['event_seq'] > executions[-1]['event_seq']
+    assert len(env.children) == 1 and env.children[0].returncode == 0
+    assert [row['reusable_slot']['operation'] for row in env.readers[0].receipts] == ['observe', 'verify']
+    seed = json.loads((directory / 'rr27-seed-consumption.json').read_bytes())
+    assert seed['run_id'] == run and seed['witness']['phase'] == 'SEED'
+    old_guard, activation = copy.deepcopy(env.collection.record), restart.guard.ACTIVATION_PATH.read_bytes()
+    before = {name: (directory / name).read_bytes() for name in
+              ('started.json', 'public-config.json', 'live-context.json', 'events.jsonl', 'ended.json')}
+    calls = []
+
+    def observe(owner, name):
+        original = getattr(owner, name)
+        def measured(*args, **kwargs):
+            calls.append(name)
+            return original(*args, **kwargs)
+        monkeypatch.setattr(owner, name, measured)
+
+    for owner, name in ((restart.launch, 'main'), (restart.control, 'run'),
+                        (restart.control.local_signer, 'reconcile_account'),
+                        (env.collection, 'delete_one'), (env.collection, 'insert_one')):
+        observe(owner, name)
+    timeline[0] = timeline[1]
+    successor = 'rr27-unknown-refused-next'
+    # rr27_public_next must fail its real launcher predecessor precheck, before public main.
+    with pytest.raises(restart.launch.Refused) as refused:
+        restart.rr27_public_next(env, monkeypatch, capsys, successor)
+    assert str(refused.value) == 'HISTORY_REQUIRES_TAKEOVER'
+    assert type(refused.value) is restart.launch.Refused and calls == []
+    # Pin the original call sites and innermost raise, not another same-code refusal.
+    site = refused.value.__traceback__
+    for function, line in ((restart.rr27_public_next, 1611),
+                           (restart.launch._qualify_predecessor, 1437),
+                           (restart.launch._stopped_window, 1378 if verified else 1385)):
+        assert site is not None
+        site = site.tb_next
+        assert site is not None and site.tb_frame.f_code is function.__code__
+        assert site.tb_lineno == line
+    assert site is not None and site.tb_next is None
+    fact = site.tb_frame.f_locals.__getitem__
+    assert fact('run') == run and fact('ended') == ended and fact('relations').final == final
+    assert fact('final') == final['payload'] and fact('accounting') == accounting
+    assert fact('latest') == {signed_hash: 'UNKNOWN'}
+    schema = fact('public')[restart.launch.RESTART_KEY]['schema_version']
+    assert fact('current') is True and schema == 'btc5m-manual-restart/3'
+    assert fact('budget') == fact('anchor') > 0 and fact('seed_budget') is None
+    if verified:
+        assert fact('kind') == 'REFUSE' and 'execution' in fact('event_kinds')
+        gate = 'kind == REFUSE'
+    else:
+        assert fact('kind') == 'UNFILLED_ORDER' and fact('unresolved') == unresolved
+        gate = 'seed_budget is None'  # First true operand at 1384, before the order check.
+    reached = dict(run_id=run, kind=fact('kind'), signed_hash=signed_hash,
+                   submission=fact('latest')[signed_hash], reserved_atoms=accounting['reserved'],
+                   schema=schema, gate=gate, raise_line=site.tb_lineno)
+    assert env.collection.record == old_guard
+    assert restart.guard.ACTIVATION_PATH.read_bytes() == activation
+    assert all((directory / name).read_bytes() == raw for name, raw in before.items())
+    assert len(env.children) == len(env.readers) == 1
+    assert not (env.root / successor).exists()
+    assert not (env.root / 'launch-attempts' / successor).exists()
+    restart.put(env.root / 'rr27-supervised-unknown-proof.json', dict(
+        independent_anchor=anchor.isoformat(), scheduled_finish=timeline[1].isoformat(),
+        measurements=measurements, ended=ended, final=final, reached=reached,
+        qualification_error=str(refused.value), stage='launcher-predecessor-precheck-before-main',
+        downstream_calls=calls, native_child_exit=env.children[0].returncode))

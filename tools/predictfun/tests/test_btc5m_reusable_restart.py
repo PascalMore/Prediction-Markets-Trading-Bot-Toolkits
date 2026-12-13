@@ -1720,8 +1720,18 @@ def rr27_public_next(env, monkeypatch, capsys, run, *, ordinary=False, before_ma
             '--takeover-ref',safety['takeover_ref'],'--operations-mode','supervised',
             '--evidence-root',str(env.root)])
         for reader in successor_readers:
-            if len(reader.receipts) == 2:
+            if hasattr(reader, 'refusal'):
+                reader.finish_refusal()
+            elif len(reader.receipts) == 2:
                 reader.finish()
+            elif (run == 'rr27-public-late-rejected' and result == 1 and predicates
+                    and 'line 615, in _reusable_bound' in predicates[0] and '_recheck_manual_inputs' in predicates[0]
+                    and [r['operation'] for r in reader.requests] == ['observe']
+                    and [r['restart_preparation']['phase'] for r in reader.receipts] == ['OBSERVATION']):
+                reader.process.stdin.close()
+                assert reader.process.wait(timeout=60) == 0
+                reader.lines.append(reader.process.stdout.read())
+                assert '1 passed; 0 failed' in ''.join(reader.lines)
     finally:
         for reader in successor_readers:
             reader.close()
@@ -1766,19 +1776,19 @@ def test_rr27_future_python_clock_is_not_native_clock(monkeypatch, capsys):
         # Only Python's test clock changes. Native production Utc stays intact;
         # no original event, confirmation, deadline or receipt is rewritten.
         patch.setattr(dt, 'datetime', AfterOrigin)
-        observed.update(root=env.root, terminal=terminal['event_time'],
+        observed.update(env=env, terminal=terminal['event_time'],
             real_now=real_datetime.now(dt.timezone.utc).isoformat(),
             python_now=AfterOrigin.now(dt.timezone.utc).isoformat())
         return env
     monkeypatch.setattr(sys.modules[__name__], 'bootstrap_public_history', after_origin)
     with pytest.raises(AssertionError, match='LAUNCH_PREPARATION_FAILED'):
         test_rr27_direct_origin_public_next(monkeypatch, capsys)
-    root = observed.pop('root')
+    root = observed.pop('env').root
     result = json.loads((root/'rr27-direct-public-next-result.json').read_bytes())
     assert result['public_exit'] == 1
     assert result['cold_reads'] == 1 and result['controller_calls'] == 0
-    assert result['native_reader_exits'] == [101]
-    assert 'ApprovalExpired' in '\n'.join(result['main_errors'])
+    assert result['native_reader_exits'] == [0]
+    assert 'ValueError: NATIVE_REFUSED:RESTART_APPROVAL_EXPIRED' in '\n'.join(result['main_errors']).splitlines()
     put(root/'rr27-python-only-clock-refusal.json',
         {**observed, 'native_error':result['main_errors'], 'main_success':False})
 
@@ -1839,9 +1849,10 @@ def test_rr27_scoped_clock_approval_endpoints(monkeypatch, offset):
             bridge.lines.append(bridge.process.stdout.read())
             passed = True
         else:
-            with pytest.raises(AssertionError, match='ApprovalExpired'):
+            with pytest.raises(ValueError, match='^NATIVE_REFUSED:RESTART_APPROVAL_EXPIRED$'):
                 bridge.read('observe', config, output, frame)
-            assert bridge.process.wait(timeout=30) == 101
+            bridge.finish_refusal()
+            assert bridge.process.returncode == 0
             assert not output.exists() and not bridge.receipts
     finally:
         bridge.close()
@@ -1926,7 +1937,9 @@ def test_rr27_public_second_read_time_gate(monkeypatch, capsys, second_offset):
         assert 'RR27_VERIFY_FOR_LIVE=Err(ApprovalExpired)' in native
         assert not second['success'] and second['receipt_after'] == 1
         assert result['public_exit'] == 1 and result['controller_calls'] == 0
-        assert result['native_reader_exits'] == [101]
+        assert second['error'] == 'NATIVE_REFUSED:RESTART_APPROVAL_EXPIRED'
+        assert not result['effects'] and not result['cas_attempts']
+        assert result['native_reader_exits'] == [0]
     else:
         assert parse_sample(second['test_utc']) < parse_sample(second['approval']['expires_at'])
         assert 'RR27_VERIFY_FOR_LIVE=Ok(true)' in native
@@ -2121,6 +2134,9 @@ def test_rr27_public_direct_drift_after_cold_read(monkeypatch, capsys, slot):
         record = rr27_public_next(env, step, capsys, 'rr27-public-late-rejected')
     put(env.root/('rr27-public-late-'+slot+'.json'), {'reached':reached,'public':record})
     count = 1 if slot == 'observe' else 2
+    assert record['native_reader_exits'] == [0] and 'line 615, in _reusable_bound' in record['predicate_failures'][0]
+    assert [req['operation'] for req in record['native_requests'][0]] == ['observe', 'verify'][:count]
+    assert [row['reusable_slot']['operation'] for row in record['native_receipts'][0]] == ['observe', 'verify'][:count]
     assert len(reached) == 1 and reached[0]['receipts'] == count
     assert record['cold_reads'] == count and record['public_exit'] == 1, record
     assert json.loads(record['stdout'].strip().splitlines()[-1]) == {

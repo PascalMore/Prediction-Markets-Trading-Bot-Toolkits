@@ -7,6 +7,7 @@ struct PublicCashTransport {
     history: Arc<CapacityTransport>,
     live: Arc<dyn SyntheticTransport>,
     response_dropped: std::sync::atomic::AtomicBool,
+    unavailable_matches: Option<std::sync::OnceLock<String>>,
 }
 
 tokio::task_local! {
@@ -68,14 +69,14 @@ impl PredictFunTrader {
         PredictFunTrader, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>,
     ) {
         let fault = std::env::var("RR27_PUBLIC_RAW_FAULT").unwrap_or_default();
-        Self::rr27_public_cash_fixture_for_fault(&fault).await
+        Self::rr27_public_cash_fixture_for_fault(&fault, false).await
     }
 
-    pub(crate) async fn rr27_public_cash_unknown_fixture() -> (Self, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>) {
-        Self::rr27_public_cash_fixture_for_fault("post-response-lost").await
+    pub(crate) async fn rr27_public_cash_unknown_fixture(unproven: bool) -> (Self, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>) {
+        Self::rr27_public_cash_fixture_for_fault("post-response-lost", unproven).await
     }
 
-    async fn rr27_public_cash_fixture_for_fault(fault: &str) -> (Self, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>) {
+    async fn rr27_public_cash_fixture_for_fault(fault: &str, unproven: bool) -> (Self, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>) {
         assert!(["", "owner", "page", "receipt", "gas", "post-response-lost"].contains(&fault));
         let (_, history, originals) = crate::service::predict_fun::account::startup_history_tests::history_fixture("history_claimed_win").await;
         let (mut trader, _rpc, trace, facts) = r16_fixture::trader();
@@ -85,7 +86,10 @@ impl PredictFunTrader {
             class: "zero".into(), fault: fault.into(), calls: Default::default(),
         });
         assert!(Arc::ptr_eq(&history.live, &live));
-        let transport = Arc::new(PublicCashTransport { history, live, response_dropped: Default::default() });
+        let transport = Arc::new(PublicCashTransport {
+            history, live, response_dropped: Default::default(),
+            unavailable_matches: unproven.then(std::sync::OnceLock::new),
+        });
         let orders = (0..2).map(CapacityTransport::hash).collect::<Vec<_>>();
         trader.run_context.write().as_mut().unwrap().reconciled_orders = orders.clone();
         Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(transport);
@@ -174,6 +178,11 @@ impl PublicCashTransport {
                 && path == "/orders"
                 && !self.response_dropped.swap(true, std::sync::atomic::Ordering::SeqCst)
             {
+                if let Some(target) = &self.unavailable_matches {
+                    let hash = body.unwrap()["data"]["order"]["hash"].as_str().unwrap();
+                    assert!(!(0..2).any(|i| CapacityTransport::hash(i) == hash));
+                    target.set(hash.to_owned()).unwrap();
+                }
                 eprintln!("RR27_SYNTHETIC_POST_RESPONSE_LOST delegated_success=true response_bytes={}", response.len());
                 anyhow::bail!("RR27 synthetic POST succeeded; response deliberately lost");
             }
@@ -182,6 +191,13 @@ impl PublicCashTransport {
         if let Some(query) = path.strip_prefix("/orders/matches?") {
             let params: Vec<_> = url::form_urlencoded::parse(query.as_bytes()).collect();
             let wanted = params.iter().find(|(key,_)| key == "orderHashes").map(|(_,value)| value.as_ref());
+            // Lose only this hash's match proof, never its cumulative order or account facts.
+            if let Some(hash) = self.unavailable_matches.as_ref().and_then(|slot| slot.get()) {
+                if wanted == Some(hash.as_str()) {
+                    rr27_count(format!("unavailable_matches:{hash}"));
+                    anyhow::bail!("RR27 synthetic match page unavailable");
+                }
+            }
             let clean = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(params.iter().filter(|(k,_)| k.as_ref() != "after").map(|(k,v)| (k.as_ref(),v.as_ref()))).finish();
             let mut rows = Vec::new();

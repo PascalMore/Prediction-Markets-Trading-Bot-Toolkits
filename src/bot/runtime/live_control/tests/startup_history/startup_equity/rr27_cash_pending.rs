@@ -291,7 +291,7 @@ async fn rr27_history_duplicate_event() { rr27_public_cash_pending_history_case(
 #[ignore = "same-chain Final facts component, not an entry refusal"]
 async fn rr27_final_history_facts() { rr27_public_cash_pending_history_case(false, Some("q1")).await; }
 
-async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&'static str>) {
+async fn rr27_public_cash_pending_history_case(standalone_unknown: bool, negative: Option<&'static str>) {
     let test_utc = std::env::var("BTC5M_RR27_TEST_UTC").ok()
         .map(|value| value.parse().unwrap());
     // Both samples are fixed by Python's explicit schedule before input exists.
@@ -302,15 +302,18 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
     use crate::service::observation::{Clock, FixtureClock};
     use crate::bot::runtime::live_control::{watch_broker,r16_cash_drive};
     let argv: Vec<String> = serde_json::from_str(&std::env::var("BTC5M_RR27_PUBLIC_CHILD_ARGV_JSON").unwrap()).unwrap();
-    let case = if unknown { "expiry-unknown".to_owned() } else {
+    let case = if standalone_unknown { "expiry-unknown".to_owned() } else {
         std::env::var("BTC5M_RR27_FIXTURE_CASE").unwrap()
     };
+    let unproven = case == "expiry-unknown-unproven";
+    if unproven { assert!(!standalone_unknown && negative.is_none()); }
+    let unknown = standalone_unknown || unproven || (negative.is_none() && case == "expiry-unknown");
     assert!(["normal-origin","cash-target","expiry-early","expiry-utc-only",
         "expiry-elapsed-only","expiry-fault-before","expiry-fault-after",
         "expiry-cleanup-timeout","expiry-early-then-deadline","expiry-manual",
         "expiry-parent-before","expiry-parent-after","expiry-loss",
         "expiry-halted","expiry-read-error","expiry-cash","expiry-no-fresh",
-        "seed-cash-plus","seed-cash-minus","expiry-unknown"].contains(&case.as_str()));
+        "seed-cash-plus","seed-cash-minus","expiry-unknown","expiry-unknown-unproven"].contains(&case.as_str()));
     assert!(argv.len()>4 && argv[argv.len()-2..] == ["run","btc-arb"]);
     let mut fields = std::collections::HashMap::new();
     let mut orders = Vec::new();
@@ -337,7 +340,7 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
     let manifest: Value = serde_json::from_str(&std::fs::read_to_string(&fields["--controlled-live-manifest"]).unwrap()).unwrap();
     assert_eq!(manifest["run_id"],run_id);
     let (source,facts,trace,seed_orders) = if unknown {
-        PredictFunTrader::rr27_public_cash_unknown_fixture().await
+        PredictFunTrader::rr27_public_cash_unknown_fixture(unproven).await
     } else { PredictFunTrader::rr27_public_cash_fixture().await };
     assert_eq!(seed_orders,orders);
     assert_eq!(fields["--predict-budget-confirmation"].to_ascii_lowercase(),format!("56:{}:predict-account",source.identity().trading_address).to_ascii_lowercase());
@@ -433,7 +436,7 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
     }
     // The standalone Unknown case uses the existing in-process ACK channel;
     // unlike the supervised public child, it has no stdin parent to watch.
-    if !unknown { watch_broker(broker.clone()); }
+    if !standalone_unknown { watch_broker(broker.clone()); }
     if matches!(case.as_str(), "seed-cash-plus" | "seed-cash-minus") {
         *facts.cash_offset.lock().unwrap() = if case == "seed-cash-plus" { 1 } else { -1 };
         let rpc_before = facts.rpc_calls.lock().unwrap().len();
@@ -509,7 +512,7 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
             .open(config.parent().unwrap().join("rr27-seed-consumption.json")).unwrap();
         file.write_all(serde_json::to_string(&receipt).unwrap().as_bytes()).unwrap();
     }
-    if matches!(case.as_str(), "cash-target" | "expiry-cash" | "expiry-unknown") {
+    if matches!(case.as_str(), "cash-target" | "expiry-cash" | "expiry-unknown" | "expiry-unknown-unproven") {
         let mut core = crate::bot::arbitrage::DecisionCore::phase1(crate::config::BtcArbConfig { order_usd:1.0,..Default::default() });
         let warm = FixtureClock::new(now-chrono::Duration::seconds(21));
         for _ in 0..=20 {
@@ -560,7 +563,7 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
                     "pending":pending.map(|item|item.context.candidate_id()),
                     "same_candidate":pending.is_some_and(|item|item.context.same_candidate(&candidate))}));
             }
-            let unknown_ack = unknown.then(|| candidate_tests::ack_next(broker.clone(), false));
+            let unknown_ack = standalone_unknown.then(|| candidate_tests::ack_next(broker.clone(), false));
             let attempted = broker.take_live_candidate(crate::bot::runtime::taker::LiveCandidateRequest { market:&market,yes_book:&book,candidate:&candidate }).await;
             if let Some(ack) = unknown_ack { ack.join().unwrap(); }
             if let Err(error) = &attempted {
@@ -577,8 +580,14 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
                 assert!(state.live.reservations.values().any(|amount| *amount > U256::ZERO));
                 assert_eq!(trace.signed.lock().unwrap().len(), 1);
                 assert_eq!(trace.posted.lock().unwrap().len(), 1);
+                let channel = &state.live.controlled.as_ref().unwrap().channel;
+                assert!(channel.pending().is_none());
+                let acknowledged = channel.confirmed();
+                assert_eq!(acknowledged.len(), 1);
+                assert_eq!(Some(&acknowledged[0].signed_hash), state.live.attempts[&1].lock().identity.signed_hash.as_ref());
                 eprintln!("RR27_UNKNOWN_RETAINED={}", json!({"submission":"UNKNOWN",
                     "reserved":state.live.reservations.values().map(|amount|amount.to_string()).collect::<Vec<_>>(),
+                    "ack_seq":acknowledged[0].seq,"ack_hash":acknowledged[0].signed_hash,
                     "signed":1,"posted":1}));
                 break;
             }
@@ -698,7 +707,7 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
     }
     // This schedule is fixed by the test before any approval is read. Finish
     // must see the later sample too, not the scope's opening-time sample.
-    let finish_utc = if unknown { Some(clock.now().unwrap().utc) } else {
+    let finish_utc = if standalone_unknown { Some(clock.now().unwrap().utc) } else {
         finish_utc.or_else(|| test_utc.map(|sample| if case == "normal-origin" {
             sample + chrono::Duration::hours(6)
         } else { sample }))
@@ -737,6 +746,78 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
         eprintln!("RR27_CLEANUP_PENDING_TIMEOUT={}", json!({
             "budget_ms":budget.as_millis(),"held_ms":began.elapsed().as_millis(),
             "first_poll_pending":true,"post_budget_poll_pending":true}));
+    } else if unknown {
+        use crate::service::venue::AttemptPhase;
+        let (hash, before, reserve) = {
+            let state = broker.state.lock();
+            assert!(state.live.baseline.as_ref().unwrap().complete);
+            assert!(!state.live.watermarks.contains_key(&1));
+            let record = state.live.attempts[&1].lock();
+            assert_eq!(record.phase, AttemptPhase::MayHaveSubmitted);
+            let run = state.live.controlled.as_ref().unwrap();
+            assert_eq!(record.identity.signed_hash.as_ref(), Some(&run.channel.confirmed()[0].signed_hash));
+            (record.identity.signed_hash.clone().unwrap(), run.account_read.clone(), state.live.reservations[&1])
+        };
+        assert!(reserve > U256::ZERO);
+        let budget = std::time::Duration::from_secs(1);
+        let began = tokio::time::Instant::now();
+        let (_, counts) = PredictFunTrader::rr27_transport_measure(
+            broker.finish_controlled_live_with(data.as_ref(), budget, std::time::Duration::ZERO)
+        ).await;
+        let elapsed = began.elapsed();
+        let state = broker.state.lock();
+        let run = state.live.controlled.as_ref().unwrap();
+        let after = run.account_read.as_ref();
+        let stamp = |read: &crate::bot::runtime::live_control::LiveAccountRead| {
+            assert_eq!(read.snapshot.identity, run.identity);
+            json!({"checked_at":read.checked.utc,"checked_elapsed_ms":read.checked.elapsed_ms,
+                "next_attempt_id":read.next_attempt_id,"generations":read.generations})
+        };
+        let prior = before.as_ref().map(stamp);
+        let current = after.map(stamp);
+        let calls = facts.rpc_calls.lock().unwrap();
+        let fresh = &calls[rpc_before_finish..];
+        let record = state.live.attempts[&1].lock();
+        assert_eq!(state.live.attempts.len(), 1);
+        assert_eq!(record.identity.signed_hash.as_ref(), Some(&hash));
+        assert!(state.live.baseline.as_ref().unwrap().complete);
+        assert_eq!(state.live.watermarks[&1].is_complete(), !unproven);
+        let reads = counts[format!("rest_success:GET:/orders/{hash}")].as_u64().unwrap();
+        let missing = counts[format!("unavailable_matches:{hash}")].as_u64().unwrap_or(0);
+        let accounts = counts["rest_request:GET:/account"].as_u64().unwrap_or(0);
+        assert!(reads > 0);
+        assert_eq!(accounts > 0, !unproven);
+        if unproven {
+            // live.rs:1222 would overwrite this adapter reason on a failed consume.
+            assert_eq!(record.last_reason.as_deref(), Some("RR27 synthetic match page unavailable"));
+            // live.rs:1253 skips the account batch at :978 for this non-Closed attempt.
+            assert!(elapsed < budget);
+            assert!(missing > 0 && state.halted);
+            assert_eq!(record.phase, AttemptPhase::MayHaveSubmitted);
+            assert_eq!(state.live.reservations[&1], reserve);
+            assert!(!state.live.applied_q.contains_key(&1));
+            assert_eq!(prior, current);
+            assert_eq!(before.as_ref().map(|read| &read.snapshot), after.map(|read| &read.snapshot));
+            assert!(!fresh.iter().any(|method| method == "eth_getBalance"));
+        } else {
+            assert_eq!(missing, 0);
+            assert_eq!(record.phase, AttemptPhase::Closed);
+            assert_eq!(state.live.applied_q[&1], record.request_gross_atoms);
+            assert_eq!(state.live.reservations[&1], U256::ZERO);
+            assert!(fresh.iter().any(|method| method == "eth_getBlockByNumber"));
+            let read = after.unwrap();
+            assert_ne!(prior, current);
+            assert!(read.snapshot.complete);
+            assert_eq!(read.generations, state.live.generation);
+            assert_eq!(read.checked.utc, clock.now().unwrap().utc);
+            assert_eq!(read.checked.elapsed_ms, clock.now().unwrap().elapsed_ms);
+        }
+        eprintln!("RR27_UNKNOWN_FINISH_ACCOUNT_READ={}", json!({
+            "rpc_calls":fresh,"before":prior,"after":current,"signed_hash":hash,
+            "order_reads":reads,"account_requests":accounts,"missing_pages":missing,
+            "finish_ms":elapsed.as_millis(),
+            "checked_at":after.map(|read|read.checked.utc),
+            "checked_elapsed_ms":after.map(|read|read.checked.elapsed_ms)}));
     } else {
         broker.finish_controlled_live_with(data.as_ref(),std::time::Duration::from_secs(1),std::time::Duration::ZERO).await;
     }
@@ -766,6 +847,12 @@ async fn rr27_public_cash_pending_history_case(unknown: bool, negative: Option<&
         assert_eq!(crate::bot::runtime::live_events::state_accounting(&state).status, "INCOMPLETE");
         assert_eq!(trace.signed.lock().unwrap().len(), 1);
         assert_eq!(trace.posted.lock().unwrap().len(), 1);
+        assert_eq!(state.live.attempts[&1].lock().submission, crate::service::venue::Submission::Unknown);
+        if unproven {
+            assert!(state.live.reservations.values().any(|value| *value > U256::ZERO));
+        } else {
+            assert!(state.live.reservations.values().all(|value| value.is_zero()));
+        }
         eprintln!("RR27_UNKNOWN_FINISH={}", json!({"emitter_finished":true,"signed":1,"posted":1,
             "takeover_required":true,"rpc_calls":facts.rpc_calls.lock().unwrap().len(),
             "reserved":state.live.reservations.values().map(|value|value.to_string()).collect::<Vec<_>>()}));
