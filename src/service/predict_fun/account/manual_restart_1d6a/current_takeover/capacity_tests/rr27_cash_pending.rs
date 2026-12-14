@@ -77,20 +77,26 @@ impl PredictFunTrader {
     }
 
     async fn rr27_public_cash_fixture_for_fault(fault: &str, unproven: bool) -> (Self, Arc<Facts>, Arc<ControlledSyntheticTrace>, Vec<String>) {
-        assert!(["", "owner", "page", "receipt", "gas", "post-response-lost"].contains(&fault));
+        let (declared, class) = if fault == "mixed" {
+            assert!(!unproven);
+            (4, "mixed")
+        } else {
+            assert!(["", "owner", "page", "receipt", "gas", "post-response-lost"].contains(&fault));
+            (2, "zero")
+        };
         let (_, history, originals) = crate::service::predict_fun::account::startup_history_tests::history_fixture("history_claimed_win").await;
         let (mut trader, _rpc, trace, facts) = r16_fixture::trader();
         let live = trader.client.synthetic.as_ref().unwrap().clone();
         let history = Arc::new(CapacityTransport {
-            history, live: live.clone(), originals, declared: 2, tokens: 2,
-            class: "zero".into(), fault: fault.into(), calls: Default::default(),
+            history, live: live.clone(), originals, declared, tokens: declared,
+            class: class.into(), fault: fault.into(), calls: Default::default(),
         });
         assert!(Arc::ptr_eq(&history.live, &live));
         let transport = Arc::new(PublicCashTransport {
             history, live, response_dropped: Default::default(),
             unavailable_matches: unproven.then(std::sync::OnceLock::new),
         });
-        let orders = (0..2).map(CapacityTransport::hash).collect::<Vec<_>>();
+        let orders = (0..declared).map(CapacityTransport::hash).collect::<Vec<_>>();
         trader.run_context.write().as_mut().unwrap().reconciled_orders = orders.clone();
         Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(transport);
         (trader, facts, trace, orders)
@@ -146,9 +152,16 @@ impl PublicCashTransport {
         if method == "eth_getTransactionReceipt" {
             let tx = params[0].as_str().unwrap();
             if let Ok(number) = U256::from_str_radix(tx.trim_start_matches("0x"), 16) {
-                if number >= U256::from(200000) && number < U256::from(200020) {
+                let end = 200000 + self.history.declared * 10;
+                if number >= U256::from(200000) && number < U256::from(end) {
                     if self.history.fault == "receipt" { return Ok(Value::Null); }
-                    return self.history.rpc(method, params);
+                    let receipt = self.history.rpc(method, params)?;
+                    if self.history.class == "mixed" {
+                        assert!(!receipt.is_null());
+                        let index = (number.to::<usize>() - 200000) / 10;
+                        rr27_count(format!("mixed_receipt:{index}"));
+                    }
+                    return Ok(receipt);
                 }
             }
         }
@@ -157,7 +170,8 @@ impl PublicCashTransport {
             let registry = format!("0x{}", hex::encode(crate::service::predict_fun::account::ExchangeRead::registryCall::SELECTOR));
             if data.starts_with(&registry) && data.len() >= 64 {
                 let token = U256::from_str_radix(&data[data.len()-64..],16).unwrap();
-                if token >= U256::from(1000) && token <= U256::from(1003) {
+                let end = CapacityTransport::token(self.history.tokens, false);
+                if token >= U256::from(1000) && token < U256::from(end) {
                     return self.history.rpc(method,params);
                 }
             }
@@ -166,6 +180,16 @@ impl PublicCashTransport {
         let value = self.live.rpc(method, params)?;
         if method == "eth_getBalance" {
             if self.history.fault == "gas" { return Ok(json!("0x0")); }
+            let fault = RR27_HISTORY_FAULT.try_with(|fault| *fault).unwrap_or("");
+            if matches!(fault, "r27-low-gas" | "r27-gas-drift") {
+                let atoms = if fault == "r27-low-gas" {
+                    1_999_999_999_999_999u64
+                } else {
+                    3_000_000_000_000_001u64
+                };
+                rr27_count(fault.into());
+                return Ok(json!(format!("0x{atoms:x}")));
+            }
             return Ok(json!(format!("0x{:x}", 3_000_000_000_000_000u64)));
         }
         // Every collateral/current-share read retains the same R16 cash anchor.
@@ -180,7 +204,7 @@ impl PublicCashTransport {
             {
                 if let Some(target) = &self.unavailable_matches {
                     let hash = body.unwrap()["data"]["order"]["hash"].as_str().unwrap();
-                    assert!(!(0..2).any(|i| CapacityTransport::hash(i) == hash));
+                    assert!(!(0..self.history.declared).any(|i| CapacityTransport::hash(i) == hash));
                     target.set(hash.to_owned()).unwrap();
                 }
                 eprintln!("RR27_SYNTHETIC_POST_RESPONSE_LOST delegated_success=true response_bytes={}", response.len());
@@ -201,14 +225,30 @@ impl PublicCashTransport {
             let clean = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(params.iter().filter(|(k,_)| k.as_ref() != "after").map(|(k,v)| (k.as_ref(),v.as_ref()))).finish();
             let mut rows = Vec::new();
-            if wanted.is_none() || (0..2).any(|i| wanted == Some(CapacityTransport::hash(i).as_str())) {
+            let historical = (0..self.history.declared)
+                .any(|i| wanted == Some(CapacityTransport::hash(i).as_str()));
+            let fault = RR27_HISTORY_FAULT.try_with(|fault| *fault).unwrap_or("");
+            if wanted.is_none() || historical {
                 rows.extend(self.pages("history", self.history.as_ref(), &clean, bearer, body)?);
+                if wanted.is_none() && self.history.class == "mixed" {
+                    // Permute whole order groups, never legs within a hash, D or Q1.
+                    assert_eq!(rows.len(), 8);
+                    for (i, row) in rows.iter().enumerate() {
+                        assert_eq!(row["taker"]["hash"], CapacityTransport::hash(i / 2));
+                    }
+                    if fault == "mixed-order" {
+                        rows.rotate_left(4);
+                        assert_eq!(rows[0]["taker"]["hash"], CapacityTransport::hash(2));
+                        rr27_count("mixed_global_permuted".into());
+                    } else {
+                        rr27_count("mixed_global_original".into());
+                    }
+                }
             }
-            if wanted.is_none() || !(0..2).any(|i| wanted == Some(CapacityTransport::hash(i).as_str())) {
+            if wanted.is_none() || !historical {
                 rows.extend(self.pages("live", self.live.as_ref(), &clean, bearer, body)?);
             }
             // Negative controls change delegated matches, never the successful fixture.
-            let fault = RR27_HISTORY_FAULT.try_with(|fault| *fault).unwrap_or("");
             if fault == "missing-leg" && wanted == Some(CapacityTransport::hash(0).as_str()) { rows.pop(); }
             if wanted.is_none() && matches!(fault, "extra-hash" | "duplicate-event") {
                 let mut row = rows[0].clone();
@@ -223,7 +263,7 @@ impl PublicCashTransport {
             let end = (start+8).min(rows.len());
             return Ok(json!({"data":rows[start..end],"cursor":if end<rows.len(){Some(end.to_string())}else{None}}).to_string());
         }
-        let historical = (0..2).any(|i| path == format!("/orders/{}",CapacityTransport::hash(i))
+        let historical = (0..self.history.declared).any(|i| path == format!("/orders/{}",CapacityTransport::hash(i))
             || path == format!("/markets/{}",2000+i) || path == format!("/categories/capacity-{i}"));
         if historical { self.history.rest(method,path,bearer,body) }
         else { self.live.rest(method,path,bearer,body) }

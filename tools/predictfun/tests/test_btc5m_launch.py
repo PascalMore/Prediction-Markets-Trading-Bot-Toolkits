@@ -1770,8 +1770,25 @@ def test_rr27_public_cash_pending_current_entry(monkeypatch, fault):
         elif fault=='forced_cleanup':changed['exit_facts']['forced_cleanup']=True
         else:changed.pop('final_accounting')
         (directory/'ended.json').write_bytes(live_events.canonical(changed)+b'\n')
-        with pytest.raises((launch.Refused,live_events.LiveInvalid)):
+        with _rr27_refusal(missing=fault == 'missing_accounting'):
             launch.history_for_window(env.collection.record,env.account)
+
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def _rr27_refusal(*, missing=False):
+    import btc5m_live_events as live
+    expected = live.LiveInvalid if missing else launch.Refused
+    reason = 'OUTPUT_INVALID' if missing else 'HISTORY_REQUIRES_TAKEOVER'
+    sites = [(launch._stopped_window, 1314), (live.check_ended, 1049),
+             (live.exact, 78), (live.require, 73)] if missing else [(launch._stopped_window, 1378)]
+    with pytest.raises(expected) as caught:
+        yield
+    assert caught.type is expected and caught.value.reason == reason
+    for entry, (func, line) in zip(caught.traceback[-len(sites):], sites, strict=True):
+        assert entry.frame.raw.f_code is func.__code__ and entry.lineno + 1 == line
 
 
 @pytest.mark.parametrize('mutation', ['missing-seed', 'extra-seed', 'duplicate-seed',

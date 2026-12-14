@@ -1821,7 +1821,7 @@ def test_rr27_planned_expiry_native_veto(monkeypatch, case):
     if case == 'expiry-cleanup-timeout':
         assert record['events'][-1]['payload']['execution_complete'] is False
         assert 'RR27_CLEANUP_PENDING_TIMEOUT=' in (env.root/run/'run-log.txt').read_text()
-    with pytest.raises(launch.Refused):
+    with launch_tests._rr27_refusal():
         launch._qualify_predecessor(env.collection.record, env.account,
             guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
 

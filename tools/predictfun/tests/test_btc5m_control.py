@@ -505,8 +505,8 @@ sys.exit(int(sys.argv[2]))
         ledger = json.loads((Path(os.environ["TMPDIR"]).parent /
                              "rr27-identity-ledger.json").read_bytes())
         expected = ledger["identity"]
-        self.assertEqual(expected["main_head"], "b600cb49e7ae0346858f08611583b0baf27a7d93")
-        self.assertEqual(expected["bot_head"], "405fb3879053e043193dce2a4acecab0fdd5967d")
+        self.assertEqual(expected["main_head"], "f8b6615675ad083381cc50e6ff561a9d73e20a5d")
+        self.assertEqual(expected["bot_head"], "0a1a3ec602ab4364cad92a962fa3361639af5188")
         self.assertEqual(expected["binary_sha256"],
                          "44d077d714afe171a2b55890eec021019ee8b9a3de853560d8ab15aaea919d97")
         self.assertEqual(str(control.LIVE_BINARY), ledger["live_binary"])

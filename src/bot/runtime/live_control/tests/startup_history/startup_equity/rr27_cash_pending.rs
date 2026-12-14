@@ -151,6 +151,98 @@ async fn rr27_restart_test_clock_is_task_scoped() {
     }).await;
 }
 
+// Only the direct N2 -> N3 binding gets extra synthetic collateral. Neither
+// the approved cash nor the derived loss is an input to the balance source.
+const N3_OFFSET: i128 = 1_123_459_000_000_000_000;
+fn rr27_n3_window(binding: &Value, previous: &Value) -> bool {
+    binding["run_id"] == "rr27-public-n3"
+        && binding["risk_window_id"] == "rr27-public-n3-window"
+        && binding["authorization_ref"] == "rr27-public-n3-auth"
+        && previous["old_run_id"] == "rr27-public-n2"
+        && previous["old_risk_window_id"] == "rr27-public-n2-window"
+        && previous["old_authorization_ref"] == "rr27-public-n2-auth"
+}
+
+// Only the first delivery is malformed. Keep the cold capture (including Q1) intact.
+fn rr27_negative_delivery(capture: &Value, fault: &str, operation: &str, output: &Path) -> Value {
+    assert!(matches!(operation, "observe" | "verify"));
+    assert_eq!(capture["reusable_slot"]["operation"], operation);
+    let (section, key, before, after) = match fault {
+        "r27-incomplete" => ("/reconciliation", "complete", json!(true), Some(json!(false))),
+        "r27-history-open" => ("/reconciliation", "positions_match_history", json!(true), Some(json!(false))),
+        "r27-unexplained" => ("/account", "positions_explained", json!(true), Some(json!(false))),
+        "r27-pagination" => ("/account", "pagination_complete", json!(true), Some(json!(false))),
+        "r27-not-read-only" => ("", "read_only", json!(true), Some(json!(false))),
+        "r27-account" => ("/account_identity", "chain_id", json!(56), Some(json!(1))),
+        "r27-declarations" => {
+            let orders = capture["reconciliation"]["declared_orders"].as_array().unwrap();
+            let reversed: Vec<_> = orders.iter().rev().collect();
+            assert_ne!(json!(orders), json!(reversed));
+            ("/reconciliation", "declared_orders", json!(orders), Some(json!(reversed)))
+        }
+        "r27-positions-nonempty" => ("/account", "positions", json!([]), Some(json!([{}]))),
+        "r27-positions-missing" => ("/account", "positions", json!([]), None),
+        "r27-positions-null" => ("/account", "positions", json!([]), Some(Value::Null)),
+        "r27-open_orders-nonempty" => ("/account", "open_orders", json!([]), Some(json!([{}]))),
+        "r27-open_orders-missing" => ("/account", "open_orders", json!([]), None),
+        "r27-open_orders-null" => ("/account", "open_orders", json!([]), Some(Value::Null)),
+        "r27-missing-history" => ("/account", "claimed_win", json!([]), None),
+        "r27-removed" | "r27-duplicate" | "r27-unseen" => {
+            let original = &capture["account"]["settled_zero"];
+            let mut rows = original.as_array().unwrap().clone();
+            assert_eq!(rows.len(), 2);
+            if fault == "r27-removed" {
+                rows.pop().unwrap();
+            } else {
+                let mut extra = rows[0].clone();
+                if fault == "r27-unseen" {
+                    assert_eq!(operation, "verify");
+                    assert!(rows.iter().all(|row| row["token"] != "99"));
+                    extra["token"] = json!("99");
+                }
+                rows.push(extra);
+            }
+            ("/account", "settled_zero", original.clone(), Some(Value::Array(rows)))
+        }
+        "r27-null-history" => {
+            assert_eq!(operation, "verify");
+            ("/account", "settled_zero", capture["account"]["settled_zero"].clone(), Some(Value::Null))
+        }
+        "r27-stale" => {
+            // Only this fresh overlay's E. Never search other dates or accept a supplied source.
+            let root = output.ancestors().nth(if operation == "observe" { 2 } else { 3 }).unwrap();
+            assert_eq!(root.file_name().unwrap(), "evidence");
+            let path = root.join("launch-attempts/rr27-public-e/reconciliation-pass-1.json");
+            assert!(path.ancestors().all(|part| !part.is_symlink()));
+            use std::os::unix::fs::MetadataExt;
+            let metadata = path.symlink_metadata().unwrap();
+            assert!(metadata.is_file() && metadata.nlink() == 1 && metadata.len() <= 1_048_576);
+            let previous: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(previous["reusable_slot"]["operation"], "observe");
+            assert_eq!(previous["account_identity"], capture["account_identity"]);
+            assert_eq!(previous["reconciliation"], capture["reconciliation"]);
+            let prior = &previous["observation"];
+            let current = &capture["observation"];
+            let parse = |time: &Value| chrono::DateTime::parse_from_rfc3339(time.as_str().unwrap()).unwrap();
+            assert!(parse(&prior["finished_at"]) < parse(&current["started_at"]));
+            ("", "observation", current.clone(), Some(prior.clone()))
+        }
+        _ => panic!("unexpected delivery fault"),
+    };
+    let mut delivery = capture.clone();
+    let fields = delivery.pointer_mut(section).unwrap().as_object_mut().unwrap();
+    assert_eq!(fields.remove(key), Some(before.clone()));
+    if let Some(value) = &after {
+        fields.insert(key.into(), value.clone());
+    }
+    let mut restored = delivery.clone();
+    let fields = restored.pointer_mut(section).unwrap().as_object_mut().unwrap();
+    assert_eq!(fields.insert(key.into(), before), after);
+    assert_eq!(&restored, capture);
+    assert_ne!(&delivery, capture);
+    delivery
+}
+
 #[tokio::test]
 #[ignore = "isolated RR27 original-entry public bridge only"]
 async fn rr27_public_account_pair_probe() {
@@ -164,8 +256,31 @@ async fn rr27_public_account_pair_probe() {
         let test_utc = request["test_utc"].as_str().map(|value| value.parse().unwrap());
         restart::with_restart_test_utc(test_utc, Box::pin(async {
         let (source, facts, trace, orders) = PredictFunTrader::rr27_public_cash_fixture().await;
+        assert_eq!(orders, seed_orders);
         let fault = request["fault"].as_str().unwrap_or("");
-        let trader = restart::n25_fault_trader(&source, &orders, fault);
+        let delivery = fault.strip_prefix("r27-e10-");
+        let operation = request["operation"].as_str().unwrap();
+        let gas_fault = match (operation, fault) {
+            ("observe" | "verify", "r27-low-gas") => Some("r27-low-gas"),
+            ("verify", "r27-gas-drift") => Some("r27-gas-drift"),
+            _ => None,
+        };
+        let cash_step = match (operation, fault) {
+            ("observe", "r27-first-plus") => 1i128,
+            ("observe", "r27-first-minus") => -1,
+            _ => 0,
+        };
+        let native_fault = if delivery.is_some() || gas_fault.is_some() || cash_step != 0 {
+            assert!(matches!(operation, "observe" | "verify"));
+            assert_eq!(std::env::var("RR27_PUBLIC_RAW_FAULT").unwrap_or_default(), "");
+            ""
+        } else {
+            fault
+        };
+        let trader = restart::n25_fault_trader(&source, &orders, native_fault);
+        if cash_step != 0 {
+            *facts.cash_offset.lock().unwrap() = cash_step;
+        }
         let cache_before = trader.rr27_history_cache();
         let before_rpc = facts.rpc_calls.lock().unwrap().len();
         let before_rest = facts.rest_calls.lock().unwrap().len();
@@ -175,8 +290,19 @@ async fn rr27_public_account_pair_probe() {
         let config = request["config"].as_str().unwrap();
         let output = request["output"].as_str().unwrap();
         let raw = std::fs::read_to_string(config).unwrap();
+        let n3 = test_utc.is_some() && fault.is_empty() && match request["operation"].as_str() {
+            Some("observe") => request["frame"].as_str()
+                .and_then(|frame| serde_json::from_str::<Value>(frame).ok())
+                .is_some_and(|frame| rr27_n3_window(&frame["binding"], &frame["safety_facts"])),
+            Some("verify") => serde_json::from_str::<Value>(&raw).is_ok_and(|wire| {
+                let approval = &wire["manual_restart_1d6a"];
+                rr27_n3_window(approval, approval)
+            }),
+            _ => false,
+        };
+        if n3 { *facts.cash_offset.lock().unwrap() = N3_OFFSET; }
         let started = restart::restart_utc_now();
-        let ((read_result, seed_receipt, slot_stats), transport) = PredictFunTrader::rr27_transport_measure(PredictFunTrader::cap25_measure(Box::pin(async {
+        let measured = PredictFunTrader::rr27_transport_measure(PredictFunTrader::cap25_measure(Box::pin(async {
         let (snapshot, preparation) = if request["operation"] == "observe" {
             let settings = RestartReadSettings::from_raw(&raw)?;
             let observation = restart::RestartObservation::from_frame(&raw,
@@ -225,7 +351,20 @@ async fn rr27_public_account_pair_probe() {
             }
         };
         Ok::<_, anyhow::Error>((snapshot, preparation))
-        }))).await;
+        })));
+        let mixed_verify = operation == "verify" && fault.is_empty()
+            && std::env::var("RR27_PUBLIC_RAW_FAULT").as_deref() == Ok("mixed");
+        let ((read_result, seed_receipt, slot_stats), transport) = if let Some(name) = gas_fault {
+            PredictFunTrader::rr27_history_fault(name, measured).await
+        } else if mixed_verify {
+            PredictFunTrader::rr27_history_fault("mixed-order", measured).await
+        } else {
+            measured.await
+        };
+        if let Some(name) = gas_fault {
+            assert!(transport[name].as_u64().unwrap() > 0);
+            assert_eq!(transport[name], transport["rpc_success:eth_getBalance"]);
+        }
         let (snapshot, preparation) = match read_result {
             Ok(read) => read,
             Err(error) => {
@@ -239,7 +378,18 @@ async fn rr27_public_account_pair_probe() {
                 return;
             }
         };
-        assert_eq!(snapshot.collateral_atoms,Some(U256::from(98)*U256::from(10).pow(U256::from(18))));
+        let expected = if n3 { 99_123_459u64 } else { 98_000_000 };
+        if cash_step == 0 {
+            assert_eq!(snapshot.collateral_atoms, Some(U256::from(expected) * U256::from(1_000_000_000_000u64)));
+        } else {
+            let atoms = 98_000_000_000_000_000_000i128 + cash_step;
+            assert_eq!(snapshot.collateral_atoms, Some(U256::from(atoms as u128)));
+            assert_eq!(preparation["current_takeover_facts"]["account_facts"]["collateral_atoms"], atoms.to_string());
+        }
+        if let Some(name) = gas_fault {
+            let atoms = if name == "r27-low-gas" { 1_999_999_999_999_999u64 } else { 3_000_000_000_000_001u64 };
+            assert_eq!(snapshot.gas_atoms, Some(U256::from(atoms)));
+        }
         assert!(snapshot.claimed_win.is_empty() && snapshot.settled_zero.len()==2);
         assert!(trace.signed.lock().unwrap().is_empty() && trace.posted.lock().unwrap().is_empty());
         let mut result = projection(&snapshot,&orders,started,restart::restart_utc_now());
@@ -252,8 +402,14 @@ async fn rr27_public_account_pair_probe() {
             "signatures":trace.signed.lock().unwrap().len(),"posts":trace.posted.lock().unwrap().len(),
             "reserves":runtime_states.iter().map(|state|state["nonzero_reserves"].as_u64().unwrap()).sum::<u64>(),
             "runtime_states":runtime_states,"seed_preparation":seed_receipt});
+        let bytes = if let Some(name) = delivery {
+            let negative = rr27_negative_delivery(&result, &format!("r27-{name}"), operation, Path::new(output));
+            serde_json::to_vec(&negative).unwrap()
+        } else {
+            serde_json::to_vec(&result).unwrap()
+        };
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output).unwrap();
-        file.write_all(serde_json::to_string(&result).unwrap().as_bytes()).unwrap();
+        file.write_all(&bytes).unwrap();
         println!("R25_RESPONSE={{\"complete\":true}}");
         std::io::stdout().flush().unwrap();
         })).await;
@@ -342,6 +498,10 @@ async fn rr27_public_cash_pending_history_case(standalone_unknown: bool, negativ
     let (source,facts,trace,seed_orders) = if unknown {
         PredictFunTrader::rr27_public_cash_unknown_fixture(unproven).await
     } else { PredictFunTrader::rr27_public_cash_fixture().await };
+    let n3 = rr27_n3_window(approved, approved);
+    let rotation = test_utc.is_some() && case == "normal-origin" && negative.is_none()
+        && (n3 || (run_id == "rr27-public-n2" && approved["old_run_id"] == "rr27-public-e"));
+    if rotation && n3 { *facts.cash_offset.lock().unwrap() = N3_OFFSET; }
     assert_eq!(seed_orders,orders);
     assert_eq!(fields["--predict-budget-confirmation"].to_ascii_lowercase(),format!("56:{}:predict-account",source.identity().trading_address).to_ascii_lowercase());
     let params = crate::config::RunParameters::from_raw(&raw).unwrap();
@@ -470,6 +630,18 @@ async fn rr27_public_cash_pending_history_case(standalone_unknown: bool, negativ
         let state = broker.state.lock();
         let run = state.live.controlled.as_ref().unwrap();
         let baseline = state.live.baseline.as_ref().unwrap();
+        if rotation {
+            let quantum = U256::from(1_000_000_000_000u64);
+            let cash = baseline.collateral_atoms.unwrap();
+            assert_eq!(run.options.params.loss, cash / (quantum * U256::from(5)) * quantum);
+            assert_eq!(run.options.params.budget, U256::from(98_000_000u64) * quantum);
+            let start = broker.controlled.as_ref().unwrap().started_at;
+            assert_eq!(now, start);
+            assert_eq!(run.options.deadline_at, start + chrono::Duration::hours(6));
+            assert_eq!(run.run_deadline_elapsed_ms, clock.now().unwrap().elapsed_ms + 21_600_000);
+            assert!(state.live.applied_collateral_fee.is_empty() && state.live.applied_share_fee.is_empty());
+            assert!(state.live.net_cash.is_empty() && state.live.net_inventory.is_empty());
+        }
         let receipt = json!({"schema_version":"rr27-test-seed-consumption/1",
             "witness":witness,"transport":transport,"cache_before":cache_before,
             "cache_after":trader.rr27_history_cache(),
@@ -700,6 +872,13 @@ async fn rr27_public_cash_pending_history_case(standalone_unknown: bool, negativ
         }
         let state = broker.state.lock();
         let run = state.live.controlled.as_ref().unwrap();
+        if rotation {
+            let stopped = clock.now().unwrap();
+            assert_eq!(stopped.utc, run.options.deadline_at);
+            assert_eq!(stopped.elapsed_ms, run.run_deadline_elapsed_ms);
+            assert!(crate::bot::runtime::live_control::ControlledLiveState::planned_expiry_at(
+                &run.control.lock()).is_some());
+        }
         eprintln!("RR27_EXPIRY_STOP={}", json!({
             "witness": crate::bot::runtime::live_control::ControlledLiveState::planned_expiry_at(&run.control.lock()).is_some(),
             "utc":clock.now().unwrap().utc,"elapsed_ms":clock.now().unwrap().elapsed_ms,
@@ -837,6 +1016,17 @@ async fn rr27_public_cash_pending_history_case(standalone_unknown: bool, negativ
     })).await;
     let state = broker.state.lock();
     assert!(state.live.controlled.as_ref().unwrap().emitter.is_finished());
+    if rotation {
+        let run = state.live.controlled.as_ref().unwrap();
+        let closing = run.account_read.as_ref().unwrap();
+        let opening = state.live.baseline.as_ref().unwrap();
+        assert_eq!(closing.checked.utc, run.options.deadline_at);
+        assert_eq!(closing.checked.elapsed_ms, run.run_deadline_elapsed_ms);
+        assert_eq!(closing.snapshot.collateral_atoms, opening.collateral_atoms);
+        assert_eq!(closing.snapshot.gas_atoms, opening.gas_atoms);
+        assert!(state.live.applied_collateral_fee.is_empty() && state.live.applied_share_fee.is_empty());
+        assert!(state.live.net_cash.is_empty() && state.live.net_inventory.is_empty());
+    }
     if unknown {
         let run = state.live.controlled.as_ref().unwrap();
         let control = run.control.lock();

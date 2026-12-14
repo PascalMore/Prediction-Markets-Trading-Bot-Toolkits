@@ -50,6 +50,7 @@ def test_rr27_rotation_legal_public_chain(monkeypatch, capsys):
     monkeypatch.setattr(restart.control, 'LIVE_PATHS',
                         tuple(sorted(set(restart.control.LIVE_PATHS) | {relative})))
     original_next = restart.rr27_public_next
+    windows = []
 
     def measured_next(env, step, capture, run, **kwargs):
         if kwargs.get('ordinary'):
@@ -150,7 +151,46 @@ def test_rr27_rotation_legal_public_chain(monkeypatch, capsys):
             assert not any(value for key, value in counts.items() if key.startswith('rest_request:POST:'))
         account = facts['account_facts']
         baseline = seed['seed_snapshot']
-        assert seed['baseline_collateral_atoms'] == seed['accounting_cash_atoms'] == account['collateral_atoms']
+        # The venue opens at K0; the no-trade ledger opens and closes at B.
+        settings = config['controlled_run']
+        assert settings == env.template['controlled_run']
+        assert settings['budget_usdt'] == 98 and settings['max_loss_bps'] == approved['max_loss_bps'] == 2000
+        budget = settings['budget_usdt'] * 10**18
+        assert approved['budget_atoms'] == seed['context_before']['budget_atoms'] == str(budget)
+        assert seed['accounting_cash_atoms'] == str(budget)
+        cash = reads[0]['account']['collateral_atoms']
+        assert all(row['account']['collateral_atoms'] == row['reusable_slot']['cash_atoms'] == cash
+                   and row['account']['gas_atoms'] == account['gas_atoms'] for row in reads)
+        assert cash == approved['cash_atoms'] == account['collateral_atoms']
+        assert cash == seed['baseline_collateral_atoms'] == baseline['collateral_atoms']
+        micros = int(cash) // (5 * 10**12)  # floor 20% directly in micro-USDT
+        assert approved['remaining_loss_atoms'] == str(micros * 10**12)
+        expected_loss = f'{micros // 10**6}.{micros % 10**6:06d}'.rstrip('0').rstrip('.')
+        assert str(config['strategies']['limits']['max_loss_usd']) == expected_loss
+        start = restart.equity._time(approved['started_at'])
+        deadline = restart.equity._time(approved['deadline_at'])
+        child = child_environments[0]
+        assert child['BTC5M_RR27_FIXTURE_CASE'] == 'normal-origin'
+        assert start == restart.equity._time(record['actual_now']) == restart.equity._time(child['BTC5M_RR27_TEST_UTC'])
+        assert all(restart.equity._time(req['test_utc']) == start for req in record['native_requests'][0])
+        assert restart.equity._time(approved['not_before']) <= start < restart.equity._time(approved['expires_at'])
+        assert deadline == restart.equity._time(child['BTC5M_RR27_TEST_FINISH_UTC'])
+        assert deadline - start == restart.dt.timedelta(hours=6)
+        assert approved['duration_seconds'] == settings['duration_seconds'] == 21600
+        if run == 'rr27-public-n2':
+            assert int(cash) == budget and micros == 19_600_000
+        else:
+            assert run == 'rr27-public-n3' and approved['old_run_id'] == 'rr27-public-n2'
+            assert int(cash) == 99_123_459 * 10**12 > budget and micros == 19_824_691
+            assert start == windows[0][2] + restart.dt.timedelta(seconds=1)
+            assert cash != windows[0][0] and micros != windows[0][1]
+        windows.append((cash, micros, deadline))
+        ledger = restart.live.strict_json((child_config.parent / 'rr27-independent-ledger.json').read_bytes())
+        assert ledger['run_id'] == run and sorted(ledger['seed_orders']) == sorted(declared)
+        assert ledger['live_hashes'] == ledger['signed'] == ledger['posted'] == []
+        closing = restart.live.strict_json((child_config.parent / 'ended.json').read_bytes())['final_accounting']
+        assert closing['cash'] == closing['available'] == closing['nav'] == str(budget)
+        assert all(closing[key] == '0' for key in ('cost', 'reserved', 'net_pnl', 'realized', 'unrealized'))
         assert baseline['gas_atoms'] == account['gas_atoms']
         fields = ('token', 'market_id', 'oracle_status', 'trading_status', 'outcome_status', 'payout_millionths')
         project = lambda rows: sorted(tuple(row[key] for key in fields) for row in rows)
@@ -196,6 +236,7 @@ def test_rr27_rotation_legal_public_chain(monkeypatch, capsys):
 
     monkeypatch.setattr(restart, 'rr27_public_next', measured_next)
     restart.test_rr27_public_e_n2_n3(monkeypatch, capsys)
+    assert len(windows) == 2
 
 
 @pytest.mark.parametrize('fault', ['wrong-window', 'wrong-guard'])
