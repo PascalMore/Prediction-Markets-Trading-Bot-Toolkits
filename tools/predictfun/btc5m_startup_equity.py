@@ -711,3 +711,24 @@ def _verify_recovery_result(value: dict[str, Any], recovery_input: dict[str, Any
     _require(result["input_sha256"] == _sha(recovery_input)
              and result["current_takeover_facts_sha256"] == q1_sha
              and value["recovery_result_sha256"] == _sha(result))
+
+
+def zero_projection_error(account: dict[str, Any], verified: list[dict[str, Any]]) -> str | None:
+    """Compare this delivery with its verified, token-unique Q1 without reordering Q1."""
+    fields = {"token": str, "market_id": int, "oracle_status": str, "trading_status": str,
+              "outcome_status": str, "payout_millionths": int}
+    rows = account.get("settled_zero")
+    if type(rows) is not list:
+        return "RECONCILIATION_FACTS"
+    for row in rows:
+        if (type(row) is not dict or row.keys() != fields.keys()
+                or any(type(row[key]) is not kind for key, kind in fields.items())):
+            return "RECONCILIATION_FACTS"
+
+    # Consume each verified token once; a duplicate cannot stand in for a missing row.
+    remaining = {row["token"]: row for row in verified}
+    for row in rows:
+        expected = remaining.pop(row["token"], None)
+        if expected is None or any(row[key] != expected[key] for key in fields):
+            return "HISTORY_REQUIRES_TAKEOVER"
+    return "HISTORY_REQUIRES_TAKEOVER" if remaining else None

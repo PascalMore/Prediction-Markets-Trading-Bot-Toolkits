@@ -1565,7 +1565,7 @@ def _restart_fresh(result: dict, output: Path, config: Path, orders: list[str],
     if phase == "INTENT":
         if type(observation_intent) is not equity.RestartObservationIntent:
             raise Refused("RESTART_APPROVAL_REQUIRED")
-        equity.verify_preparation(value.get("restart_preparation"), "OBSERVATION", frame=observation_intent.frame)
+        _verify_observation(value, observation_intent.frame)
         return value
     approval = _restart_approval(data, now)
     if approval is None or cash != _atoms(approval["cash_atoms"]):
@@ -1904,8 +1904,8 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
     second = control.local_signer.reconcile_account(config, args.rpc_url, args.declared_order, second_path, environment=environment)
     second_value = _restart_fresh(second, second_path, config, args.declared_order,
         max(second_start, _parse_time(first_value["observation"]["finished_at"]), _parse_time(final[RESTART_KEY]["started_at"])))
-    equity.verify_preparation(second_value["restart_preparation"], "FINAL", approval=final[RESTART_KEY])
-    facts_key = "current_takeover_facts" if safety["schema_version"] == "btc5m-restart-safety-facts/3" else "settlement_facts"
+    facts = equity.verify_preparation(second_value["restart_preparation"], "FINAL", approval=final[RESTART_KEY])
+    facts_key = _bind_zero(second_value, facts)
     if (_account_facts(first_value["account"]) != _account_facts(second_value["account"])
             or first_value["restart_preparation"][facts_key] != second_value["restart_preparation"][facts_key]):
         raise Refused("RECONCILIATION_DRIFT")
@@ -2374,6 +2374,23 @@ def main(argv: list[str] | None = None) -> int:
         result = {"status": "STOPPED_NO_RETRY", "reason": "LAUNCH_PREPARATION_FAILED"}
     print(json.dumps(result, ensure_ascii=False)[:2000])
     return 0 if result.get("facts", {}).get("launcher_exit") == 0 else 1
+
+
+def _bind_zero(value: dict, facts: dict) -> str:
+    import btc5m_startup_equity as equity
+    if facts["schema_version"] == "btc5m-startup-settlement-facts/1":
+        return "settlement_facts"
+    reason = equity.zero_projection_error(value["account"], facts["account_facts"]["settled_zero"])
+    if reason is not None:
+        raise Refused(reason)
+    return "current_takeover_facts"
+
+
+def _verify_observation(value: dict, frame: bytes) -> None:
+    import btc5m_startup_equity as equity
+    preparation: Any = value.get("restart_preparation")
+    facts = equity.verify_preparation(preparation, "OBSERVATION", frame=frame)
+    _bind_zero(value, facts)
 
 
 if __name__ == "__main__":

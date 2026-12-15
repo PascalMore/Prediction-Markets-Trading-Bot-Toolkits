@@ -239,7 +239,7 @@ DELIVERY_GATES = {
     'open_orders-missing': (1481, 'open_orders'),
     'open_orders-null': (1484, FACTS),
     'missing-history': (1911, 'RECONCILIATION_DRIFT'),
-    'null-history': (1507, FACTS),
+    'null-history': (2385, FACTS),
     'gas': (1496, 'CASH_OR_GAS_UNAVAILABLE'),
     'gas-drift': (1904, 'NATIVE_REFUSED:' + DRIFT),
     'cash-plus': (1904, 'NATIVE_REFUSED:' + CASH),
@@ -325,7 +325,8 @@ def test_rr27_cold_delivery(monkeypatch, capsys, measured_origin_rotation, fault
             node = error.__traceback__
             while node is not None:
                 if node.tb_frame.f_code in (prepare.__code__, launch._restart_fresh.__code__,
-                                            launch._cash_snapshot.__code__, launch._account_facts.__code__):
+                                            launch._cash_snapshot.__code__, launch._account_facts.__code__,
+                                            launch._bind_zero.__code__):
                     sites.append(node.tb_lineno)
                 node = node.tb_next
             failures.append((type(error), error.args, sites))
@@ -376,8 +377,8 @@ def test_rr27_cold_delivery(monkeypatch, capsys, measured_origin_rotation, fault
     sites = [site] if site in (1874, 1904, 1911) else [caller, site]
     if site in (1481, 1484, 1488, 1496):
         sites.insert(1, 1564)
-    elif site == 1507:
-        sites = [1909, 1507]
+    elif fault == 'null-history':
+        sites = [1908, site]
     assert failures == [(error_type, (reason,), sites)]
     public = (dict(status='REFUSED_NO_RETRY', reason=reason) if error_type is launch.Refused else
               dict(status='STOPPED_NO_RETRY', reason='LAUNCH_PREPARATION_FAILED'))
@@ -580,18 +581,48 @@ def test_rr27_history_delivery(monkeypatch, capsys, measured_origin_rotation, tm
             (equity._require.__code__, 39),
         ])]
         assert public == dict(status='STOPPED_NO_RETRY', reason='LAUNCH_PREPARATION_FAILED')
-    elif fault == 'unseen':
-        assert count == 2
-        assert failures == [(launch.Refused, ('RECONCILIATION_DRIFT',), [(prepare.__code__, 1911)])]
-        assert public == dict(status='REFUSED_NO_RETRY', reason='RECONCILIATION_DRIFT')
     else:
-        # No established Current site for this legacy first-read refusal. Never accept a
-        # later or unrelated stop merely because the public exit is nonzero.
-        (kind, reasons, sites), = failures
-        assert count == boundary and sites[0] == (prepare.__code__, 1843)
-        assert sites[1][0] is launch._restart_fresh.__code__
-        assert kind is launch.Refused and reasons == ('HISTORY_REQUIRES_TAKEOVER',)
-        assert public == dict(status='REFUSED_NO_RETRY', reason=reasons[0])
+        assert count == boundary
+        sites = [(prepare.__code__, 1908)] if fault == 'unseen' else [
+            (prepare.__code__, 1843), (launch._restart_fresh.__code__, 1568),
+            (launch._verify_observation.__code__, 2393),
+        ]
+        sites.append((launch._bind_zero.__code__, 2385))
+        reason = 'HISTORY_REQUIRES_TAKEOVER'
+        assert failures == [(launch.Refused, (reason,), sites)]
+        assert public == dict(status='REFUSED_NO_RETRY', reason=reason)
+
+
+def test_rr27_zero_projection() -> None:
+    """Compare only the shared fields against ordered, already verified Q1 rows."""
+    import btc5m_startup_equity as equity
+
+    first = dict(token='2', market_id=1, oracle_status='RESOLVED', trading_status='CLOSED',
+                 outcome_status='LOST', payout_millionths=0)
+    second = dict(first, token='10', market_id=2)
+    expected = [dict(first, inventory_atoms='3'), dict(second, inventory_atoms='4')]
+    original = copy.deepcopy(expected)
+    check = equity.zero_projection_error
+    assert check({'settled_zero': []}, []) is None
+    assert check({'settled_zero': [second, first]}, expected) is None
+    assert expected == original
+    unknown = dict(first, token='99')
+    for rows in ([first], [first, second, unknown], [first, second, first],
+                 [first, first], [first, unknown]):
+        assert check({'settled_zero': rows}, expected) == 'HISTORY_REQUIRES_TAKEOVER'
+    changes = dict(token='3', market_id=3, oracle_status='PENDING', trading_status='OPEN',
+                   outcome_status='WON', payout_millionths=1)
+    for key, changed in changes.items():
+        altered = {**first, key: changed}
+        assert check({'settled_zero': [altered, second]}, expected) == 'HISTORY_REQUIRES_TAKEOVER'
+        missing = first.copy()
+        del missing[key]
+        for invalid in (missing, {**first, key: None}, {**first, key: False}, {**first, key: True},
+                        {**first, key: 1 if isinstance(changed, str) else str(changed)}):
+            assert check({'settled_zero': [invalid, second]}, expected) == FACTS
+    assert check({}, []) == FACTS
+    for malformed in (None, {}, (), [None], [[]], [dict(first, extra=1)]):
+        assert check({'settled_zero': malformed}, expected) == FACTS
 
 
 def _mixed_history(env, run, orders, *, seeded):
