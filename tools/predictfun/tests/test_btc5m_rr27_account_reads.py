@@ -881,3 +881,97 @@ def test_rr27_second_raw_order(monkeypatch, capsys, measured_origin_rotation) ->
     assert record['effects'] == record['cas_attempts'] == env.calls == []
     assert record['controller_calls'] == 0 and not (env.root / RUN).exists()
     assert guard.ACTIVATION_PATH.read_bytes() == baseline and env.collection.record == old
+
+
+def test_rr27_cold_delivery_success(monkeypatch, capsys, measured_origin_rotation) -> None:
+    """G3: the unmodified cold pair must reach the offline controller and commit this run."""
+    env = _current(monkeypatch, capsys)
+    old = copy.deepcopy(env.collection.record)
+    activation = guard.ACTIVATION_PATH.read_bytes()
+    controller = restart.control.run
+    returned = []
+
+    def observe_controller(*args, **kwargs):
+        facts = controller(*args, **kwargs)
+        returned.append(copy.deepcopy(facts))
+        return facts
+
+    monkeypatch.setattr(restart.control, 'run', observe_controller)
+    record = restart.rr27_public_next(env, monkeypatch, capsys, RUN)
+    assert record['public_exit'] == 0 and record['main_errors'] == []
+    assert record['predecessor'] == old and old['run_id'] == 'rr27-public-e'
+    assert record['qualification']['qualification']['kind'] == 'PRE_NATIVE_CONTROL_CHANNEL_EXIT'
+    assert record['cold_reads'] == 2 and record['native_reader_exits'] == [0]
+    requests, = record['native_requests']
+    receipts, = record['native_receipts']
+    assert [(item['operation'], item['fault']) for item in requests] == [
+        ('observe', ''), ('verify', '')]
+    first, second = receipts
+    orders = record['qualification']['orders']
+    assert len(orders) == len(set(orders)) == 2
+    directory = env.root / 'launch-attempts' / RUN
+    _binding(directory, receipts)
+    assert live.strict_json((directory / 'reconciliation-pass-2.json').read_bytes()) == second
+    assert live.strict_json((directory / 'reconciliation.json').read_bytes()) == {
+        **second, 'finished_at': second['observation']['finished_at']}
+
+    child = env.root / RUN
+    raw = (directory / 'public-config.json').read_bytes()
+    assert (child / 'public-config.json').read_bytes() == raw
+    config = live.strict_json(raw)
+    approved = config[launch.RESTART_KEY]
+    assert approved['old_run_id'] == old['run_id'] and approved['declared_orders'] == orders
+    seed = live.strict_json((child / 'rr27-seed-consumption.json').read_bytes())
+    assert seed['run_id'] == approved['run_id'] == RUN
+    assert seed['authorization_ref'] == approved['authorization_ref'] == RUN + '-auth'
+    assert seed['risk_window_id'] == approved['risk_window_id'] == RUN + '-window'
+    witness = seed['witness']
+    assert witness['phase'] == 'SEED' and witness['qualify_calls'] == witness['success_calls'] == 1
+    facts = witness['seed_preparation']['current_takeover_facts']
+    digest = hashlib.sha256(live.canonical(facts) + b'\n').hexdigest()
+    assert digest == approved['current_takeover_facts_sha256']
+    for sample, operation, phase in ((first, 'observe', 'OBSERVATION'), (second, 'verify', 'FINAL')):
+        _delivery_delta('', sample, orders, None)
+        slot = sample['reusable_slot']
+        assert slot['operation'] == operation and slot['transport_rpc'] > 0 and slot['transport_rest'] > 0
+        assert slot['cache_before'] == {'bound_orders': [], 'history_proven': []}
+        assert all(slot[key] == 0 for key in ('signatures', 'posts', 'reserves'))
+        preparation = sample['restart_preparation']
+        assert preparation['phase'] == phase and preparation['current_takeover_facts'] == facts
+        assert preparation['current_takeover_facts_sha256'] == digest
+
+    settings = config['controlled_run']
+    assert settings == env.template['controlled_run'] and settings['budget_usdt'] == 98
+    assert settings['max_loss_bps'] == approved['max_loss_bps'] == 2000
+    assert settings['duration_seconds'] == approved['duration_seconds'] == 21600
+    budget = str(98 * 10**18)
+    assert approved['cash_atoms'] == seed['baseline_collateral_atoms'] == budget
+    assert approved['budget_atoms'] == seed['context_before']['budget_atoms'] == budget
+    assert seed['accounting_cash_atoms'] == budget and seed['context_before']['reconciled_orders'] == orders
+    assert approved['remaining_loss_atoms'] == str(19_600_000 * 10**12)
+    assert str(config['strategies']['limits']['max_loss_usd']) == '19.6'
+
+    assert record['effects'] == ['write_activation', 'rotate_barrier']
+    assert record['cas_attempts'] == [old] and record['controller_calls'] == 1
+    assert (directory / 'superseded-activation.json').read_bytes() == activation
+    assert live.strict_json((directory / 'barrier-rotation.json').read_bytes()) == dict(
+        previous_run_id=old['run_id'], new_run_id=RUN, deleted_count=1, readback_absent=True)
+    published = live.strict_json(guard.ACTIVATION_PATH.read_bytes())
+    assert env.collection.record['run_id'] == RUN
+    assert env.collection.record['candidate_digest'] == published['candidate_digest']
+    for key in ('authorization_ref', 'risk_window_id'):
+        assert env.collection.record[key] == published[key] == approved[key]
+    result, = returned
+    assert result['launcher_exit'] == result['child_returncode'] == 0
+    assert result['child_signal'] is None and result['forced_cleanup'] is False
+    assert json.loads(record['stdout']) == dict(
+        status='ORIGINAL_CONTROLLER_RETURNED_INSPECT_FINAL', facts=result,
+        windows=dict(run_id=RUN, authorization_ref=RUN + '-auth', risk_window_id=RUN + '-window',
+                     operations_mode='supervised', started_at=published['not_before'],
+                     deadline_at=published['deadline_at']))
+    ledger = live.strict_json((child / 'rr27-independent-ledger.json').read_bytes())
+    assert ledger['run_id'] == RUN and sorted(ledger['seed_orders']) == sorted(orders)
+    assert ledger['live_hashes'] == ledger['signed'] == ledger['posted'] == []
+    closing = live.strict_json((child / 'ended.json').read_bytes())['final_accounting']
+    assert closing['cash'] == closing['available'] == closing['nav'] == budget
+    assert all(closing[key] == '0' for key in ('cost', 'reserved', 'net_pnl', 'realized', 'unrealized'))
