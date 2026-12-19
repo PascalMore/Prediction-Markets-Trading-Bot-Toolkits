@@ -159,7 +159,19 @@ async fn hc06_original_account_to_reader_safe_output() {
         assert_eq!(raw::actions(&overlay), checkpoint);
         let (wire, exit) = native_reader::hc_failure(&error, &hashes);
         assert!(matches!(exit, 3 | 4));
-        assert_eq!(wire.get("history_closure_diagnostic").is_some(), fault != "unavailable");
+        // The unavailable fault no longer stops at a three-key projection: the
+        // same-run HISTORY_ORDER attachment is published with its own reason.
+        assert!(wire.get("history_closure_diagnostic").is_some(), "{fault}");
+        if fault == "unavailable" {
+            assert_eq!(exit, 3);
+            assert_eq!(wire["code"], "READ_UNAVAILABLE");
+            assert_eq!(wire["step"], "account_snapshot");
+            assert_eq!(wire["reason"], "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502");
+            assert_eq!(wire["history_closure_diagnostic"]["snapshot_state"], "UNAVAILABLE");
+            assert_eq!(wire["history_closure_diagnostic"]["reasons"], json!(["VENUE_READ_UNAVAILABLE"]));
+            assert_eq!(wire["history_closure_diagnostic"]["order_fingerprint"],
+                fingerprint(&hashes[1]).unwrap());
+        }
         let text = wire.to_string();
         for marker in ["SENSITIVE_BODY", "https://", "SECRET", "JWT", "signature", "CUSTOM_UPPER_TOKEN"] {
             assert!(!text.contains(marker), "public leak: {fault}");
@@ -225,3 +237,186 @@ async fn hc01_native_projection_probe_complete() { projection_probe(false).await
 #[tokio::test]
 #[ignore = "real child original legal incomplete projection"]
 async fn hc01_native_projection_probe_incomplete() { projection_probe(true).await; }
+
+/// The synthetic unavailable fault through the original reader seam, as a real child.
+async fn unavailable_probe() -> ! {
+    let (trader, overlay, hashes) = raw::history_fault("unavailable").await;
+    let checkpoint = raw::actions(&overlay);
+    let error = trader.account_snapshot().await.unwrap_err();
+    assert_eq!(raw::actions(&overlay), checkpoint);
+    let (wire, exit) = native_reader::hc_failure(&error, &hashes);
+    assert_eq!(exit, 3);
+    let trace = overlay.trace.lock();
+    let target = format!("rest:GET:/orders/{}", hashes[1]);
+    assert_eq!(trace.iter().filter(|call| **call == target).count(), 1);
+    let index = trace.iter().position(|call| call == &target).unwrap();
+    assert!(!trace[index + 1..].iter().any(|call| call.starts_with("rest:GET:/orders/0x")
+        || call.contains("orderHashes=")));
+    assert_eq!(wire.as_object().unwrap().len(), 4);
+    assert!(!hashes.iter().any(|hash| wire.to_string().contains(hash)));
+    eprintln!("{wire}");
+    std::process::exit(i32::from(exit));
+}
+
+#[tokio::test]
+#[ignore = "invoked only as a real child by the original Python wrapper"]
+async fn hc08_native_failure_probe_unavailable() { unavailable_probe().await; }
+
+#[test]
+fn hc06_request_errors_keep_caller_and_status_without_body() {
+    use crate::service::predict_fun::{request::account_read_error, ApiError};
+    let hash = format!("0x{}", "a".repeat(64));
+    for operation in ["ACCOUNT", "RUNTIME_ACCOUNT", "OPEN_ORDERS", "POSITIONS", "MATCHES",
+                      "HISTORY_ORDER", "SETTLEMENT_MARKET", "SETTLEMENT_CATEGORY"] {
+        for status in [Some(100), Some(199), Some(300), Some(401), Some(429), Some(503), Some(599), None] {
+            let (cause, suffix): (anyhow::Error, String) = match status {
+                Some(number) => (ApiError {
+                    status: reqwest::StatusCode::from_u16(number).unwrap(),
+                    body: raw::SENTINEL.into(),
+                }.into(), format!("_HTTP_{number}")),
+                // URL builder error, no transport or timeout.
+                None => (reqwest::Client::new().get(":invalid").build().unwrap_err().into(),
+                         String::new()),
+            };
+            let mut notes = OrderReadNotes::default();
+            notes.error(&cause, false);
+            let error = account_read_error(attach(cause, DiagnosticV1::new(&hash, None, &notes)), operation);
+            let (wire, exit) = native_reader::hc_failure(&error, std::slice::from_ref(&hash));
+            assert_eq!(exit, 3);
+            assert_eq!(wire["reason"], format!("{operation}_READ_UNAVAILABLE{suffix}"));
+            assert_eq!(wire.get("history_closure_diagnostic").is_some(), operation == "HISTORY_ORDER");
+            assert!(!wire.to_string().contains("SENSITIVE_BODY"));
+        }
+    }
+    let forged = anyhow::anyhow!("HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502");
+    assert_eq!(native_reader::hc_failure(&forged, &[]).0["reason"], "UNCLASSIFIED");
+}
+
+#[test]
+fn hc06_account_read_projection_publishes_only_the_history_order_attachment() {
+    let hash = format!("0x{}", "a".repeat(64));
+    let mut notes = OrderReadNotes::default();
+    let api: anyhow::Error = crate::service::predict_fun::ApiError {
+        status: reqwest::StatusCode::BAD_GATEWAY, body: raw::SENTINEL.into() }.into();
+    notes.error(&api, false);
+    let diagnostic = DiagnosticV1::new(&hash, None, &notes).unwrap();
+    let declared = [hash.clone()];
+    let projected = |reason: &str, code: VenueErrorCode| {
+        let error = attach(VenueError::new(code, "HISTORY_ORDER", reason).into(),
+            Some(diagnostic.clone()));
+        native_reader::hc_failure(&error, &declared)
+    };
+    // The same-run history-order attachment is published with its own reason.
+    for reason in ["HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_401",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_429",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_503",
+                   "HISTORY_ORDER_READ_UNAVAILABLE"] {
+        let (wire, exit) = projected(reason, VenueErrorCode::ReadUnavailable);
+        assert_eq!(exit, 3, "{reason}");
+        assert_eq!(wire["code"], "READ_UNAVAILABLE");
+        assert_eq!(wire["step"], "account_snapshot");
+        assert_eq!(wire["reason"], reason);
+        assert_eq!(wire["history_closure_diagnostic"]["snapshot_state"], "UNAVAILABLE");
+        assert_eq!(wire["history_closure_diagnostic"]["reasons"], json!(["VENUE_READ_UNAVAILABLE"]));
+        assert_eq!(wire["history_closure_diagnostic"]["order_fingerprint"],
+            fingerprint(&hash).unwrap());
+        assert!(!wire.to_string().contains("SENSITIVE_BODY"));
+    }
+    let reason = "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502";
+    let three = |reason: &str| json!({"code":"READ_UNAVAILABLE", "step":"account_snapshot", "reason":reason});
+    let check = |cause: anyhow::Error, expected: &str| {
+        let error = attach(cause, Some(diagnostic.clone()));
+        assert_eq!(native_reader::hc_failure(&error, &declared), (three(expected), 3));
+    };
+    for bad in ["POSITIONS_READ_UNAVAILABLE_HTTP_５０２", " POSITIONS_READ_UNAVAILABLE",
+                "POSITIONS_READ_UNAVAILABLE_HTTP_502 ", reason, "CUSTOM_UPPER_TOKEN",
+                &format!("POSITIONS_READ_UNAVAILABLE_HTTP_{}", "5".repeat(100))] {
+        check(VenueError::new(VenueErrorCode::ReadUnavailable, "POSITIONS", bad).into(), "UNCLASSIFIED");
+    }
+    check(anyhow::anyhow!(reason), "UNCLASSIFIED");
+    check(anyhow::anyhow!("CUSTOM_UPPER_TOKEN"), "UNCLASSIFIED");
+    check(anyhow::anyhow!("POSITIONS_READ_UNAVAILABLE_HTTP_５０２"), "READ_FAILED");
+    check(anyhow::anyhow!("RPC_HTTP").context("POSITIONS_READ_UNAVAILABLE_HTTP_５０２"), "RPC_HTTP");
+    for old in ["UNCLASSIFIED", "READ_FAILED"] {
+        let mut expected = three(old);
+        expected["history_closure_diagnostic"] = diagnostic.to_public_value(&declared).unwrap();
+        assert_eq!(projected(old, VenueErrorCode::ReadUnavailable), (expected, 3));
+    }
+    let cause = || VenueError::new(VenueErrorCode::ReadUnavailable, "HISTORY_ORDER", reason);
+    let unknown = DiagnosticV1::new(&hash, None, &OrderReadNotes::default());
+    assert_eq!(native_reader::hc_failure(&attach(cause().into(), unknown), &declared), (three(reason), 3));
+    notes.error(&anyhow::anyhow!("unknown"), false);
+    let multi = DiagnosticV1::new(&hash, None, &notes).unwrap();
+    let mut expected = three(reason);
+    expected["history_closure_diagnostic"] = multi.to_public_value(&declared).unwrap();
+    assert_eq!(native_reader::hc_failure(&attach(cause().into(), Some(multi)), &declared), (expected, 3));
+    // No prefix, no free text, no success status, no other operation: three keys.
+    for reason in ["HISTORY_ORDER_READ_UNAVAILABLE_HTTP_200",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_299",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_5020",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_99",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_099",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_5O2",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502X",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502_EXTRA",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_",
+                   "HISTORY_ORDER_READ_UNAVAILABLE:TIMEOUT",
+                   "history_order_read_unavailable_http_502",
+                   "POSITIONS_READ_UNAVAILABLE_HTTP_502",
+                   "OPEN_ORDERS_READ_UNAVAILABLE",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_600",
+                   "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502_HTTP_502",
+                   "LOGIN_READ_UNAVAILABLE_HTTP_502"] {
+        let (wire, exit) = projected(reason, VenueErrorCode::ReadUnavailable);
+        assert_eq!(exit, 3, "{reason}");
+        assert_eq!(wire, three("UNCLASSIFIED"), "{reason}");
+        assert!(wire.get("history_closure_diagnostic").is_none(), "{reason}");
+        assert_eq!(wire.as_object().unwrap().len(), 3, "{reason}");
+    }
+    // A wrong code context never publishes the attachment either.
+    for (code, label) in [(VenueErrorCode::FactIncomplete, "FACT_INCOMPLETE"),
+                          (VenueErrorCode::AccountMismatch, "ACCOUNT_MISMATCH"),
+                          (VenueErrorCode::ReconciliationRequired, "RECONCILIATION_REQUIRED")] {
+        let (wire, exit) = projected(reason, code);
+        assert_eq!(exit, 4);
+        assert_eq!(wire, json!({"code":label,"step":"account_snapshot","reason":"UNCLASSIFIED"}));
+        assert!(wire.get("history_closure_diagnostic").is_none());
+        assert_eq!(wire.as_object().unwrap().len(), 3);
+    }
+    // No same-run diagnostic, or a declaration that does not uniquely match: three keys.
+    let bare: anyhow::Error = VenueError::new(VenueErrorCode::ReadUnavailable, "HISTORY_ORDER",
+        "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502").into();
+    let (wire, exit) = native_reader::hc_failure(&bare, &declared);
+    assert_eq!(exit, 3);
+    assert_eq!(wire.as_object().unwrap().len(), 3);
+    let other = format!("0x{}", "b".repeat(64));
+    let error = attach(VenueError::new(VenueErrorCode::ReadUnavailable, "HISTORY_ORDER",
+        "HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502").into(), Some(diagnostic));
+    assert_eq!(wire, three(reason));
+    assert_eq!(native_reader::hc_failure(&error, &[other]), (three(reason), 3));
+}
+
+#[tokio::test]
+async fn hc06_history_request_cannot_borrow_a_snapshot() {
+    let (trader, _, hash, bound) = read_fixture().await;
+    let mut snapshot = trader.read_order_execution(&hash, &bound).await.unwrap();
+    snapshot.pages_complete = false;
+    snapshot.closure = Closure::Unproven;
+    snapshot.accounting.net_cash = Field::Unknown("FACT_INCOMPLETE".into());
+    let mut notes = OrderReadNotes::default();
+    notes.reasons.insert(DiagnosticReason::VenueReadUnavailable);
+    let reason = "HISTORY_ORDER_READ_UNAVAILABLE";
+    for (degraded, state) in [(false, "RETURNED"), (true, "DEGRADED")] {
+        notes.degraded = degraded;
+        let diagnostic = DiagnosticV1::new(&hash, Some(&snapshot), &notes).unwrap();
+        let declared = std::slice::from_ref(&hash);
+        assert_eq!(diagnostic.to_public_value(declared).unwrap()["snapshot_state"], state);
+        let cause = VenueError::new(VenueErrorCode::ReadUnavailable, "HISTORY_ORDER", reason);
+        let error = attach(cause.into(), Some(diagnostic));
+        assert_eq!(native_reader::hc_failure(&error, declared), (json!({
+            "code":"READ_UNAVAILABLE", "step":"account_snapshot", "reason":reason
+        }), 3));
+    }
+}

@@ -145,7 +145,57 @@ async fn hc03_raw_failures_and_migration_parity() {
             }).collect::<Vec<_>>();
             readings.push((value, trace));
         }
-        assert_eq!(readings[0], readings[1], "thin wrapper vs observed trace/snapshot: {fault}");
+        if !fault.is_empty() {
+            assert_eq!(readings[0], readings[1], "thin wrapper vs observed trace/snapshot: {fault}");
+            continue;
+        }
+
+        // Only the two complete receipt/block pairs can change order (HashSet iteration).
+        let receipt = |id: u64| format!(r#"rpc:eth_getTransactionReceipt:["0x{id:064x}"]"#);
+        let (first, second) = (receipt(1), receipt(2));
+        let block = r#"rpc:eth_getBlockByNumber:["0x123",false]"#;
+        let valid = |trace: &[String]| {
+            trace.len() == 12
+                && trace.iter().filter(|call| call.starts_with("rpc:eth_getTransactionReceipt:")).count() == 2
+                && trace[8] == block && trace[10] == block
+                && ((trace[7] == first && trace[9] == second)
+                    || (trace[7] == second && trace[9] == first))
+        };
+        let parity = |left: &[String], right: &[String]| {
+            valid(left) && valid(right) && left[..7] == right[..7] && left[11] == right[11]
+        };
+        assert_eq!(readings[0].0, readings[1].0, "healthy snapshot");
+        let thin = &readings[0].1;
+        assert!(parity(thin, &readings[1].1), "healthy trace: {readings:?}");
+
+        let mut reversed = thin.clone();
+        reversed[7..11].rotate_left(2);
+        for left in [thin, &reversed] {
+            assert!(parity(left, thin) && parity(left, &reversed));
+            let mut missing = left.clone();
+            missing.remove(7);
+            let mut split = left.clone();
+            split.swap(8, 9);
+            for bad in [missing, split] {
+                assert!(!parity(&bad, &bad));
+            }
+            for (slot, call) in [
+                (7, left[9].clone()),
+                (7, left[7].replacen("0x0", "0xf", 1)),
+                (8, block.replace("0x123", "0x124")),
+                (10, block.replace("false", "true")),
+                (11, first.clone()),
+            ] {
+                let mut bad = left.clone();
+                bad[slot] = call;
+                assert!(!parity(&bad, &bad) && !parity(left, &bad) && !parity(&bad, left));
+            }
+            for slot in (0..7).chain([11]) {
+                let mut changed = left.clone();
+                changed[slot].push('!');
+                assert!(!parity(left, &changed));
+            }
+        }
     }
 }
 

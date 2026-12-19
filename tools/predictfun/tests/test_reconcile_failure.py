@@ -905,11 +905,234 @@ def test_hc09_public_identity_closure(tmp_path, monkeypatch, hc_native_elf):
     monkeypatch.setattr(control, 'LIVE_BINARY', hc_native_elf)
     monkeypatch.setattr(control, 'LIVE_BINARY_SHA256', hashlib.sha256(hc_native_elf.read_bytes()).hexdigest())
     identity = control.public_identity({}, live=True)
-    assert identity['main_head'] == 'df49560feb696ac50065ed79683ddf080d283be0'
-    assert identity['bot_head'] == '9e14197b32433d6143b12a0e0720756ae2326d5f'
+    assert identity['main_head'] == '454bb1be536fbc28242950522e338d091ef8ad20'
+    assert identity['bot_head'] == '8bac221a0494c254e98d3ab6c2a1f8bad56a3356'
     for leaf in leafs:
         assert leaf in control.LIVE_PATHS
         assert identity['files'][leaf] == hashlib.sha256((signer.BOT / leaf).read_bytes()).hexdigest()
     assert (signer.RECONCILE_BINARY, signer.RECONCILE_SHA256) == original_reader
     assert original_live[0] != hc_native_elf and original_reader[0] != hc_native_elf
     print('HC09_SOURCE_IDENTITY ' + json.dumps(identity, sort_keys=True))
+
+
+# --- the account-read projection category --------------------------------------
+
+ACCOUNT_READ_REASON = 'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502'
+
+
+def account_read_wire(reason=ACCOUNT_READ_REASON, code='READ_UNAVAILABLE',
+                      step='account_snapshot', value=None):
+    """The exact request-boundary projection the reader prints on stderr."""
+    wire = {"code": code, "step": step, "reason": reason}
+    if value is not None:
+        wire["history_closure_diagnostic"] = value
+    return wire
+
+
+def unavailable_diagnostic(order='0x' + 'a' * 64):
+    empty = dict(pages_complete=None, accounting_complete=None, closure_final=None)
+    return {**diagnostic(order), 'snapshot_state': 'UNAVAILABLE', 'gate_checks': empty,
+            'observed_checks': dict(empty), 'reasons': ['VENUE_READ_UNAVAILABLE']}
+
+
+@pytest.mark.parametrize('reason', [
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_401',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_429',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_503',
+    'HISTORY_ORDER_READ_UNAVAILABLE',
+    'POSITIONS_READ_UNAVAILABLE_HTTP_502',
+    'OPEN_ORDERS_READ_UNAVAILABLE',
+])
+def test_account_read_projection_keeps_its_reason(reason):
+    """The fixed operation's own HTTP status and stateless reason survive."""
+    wire = account_read_wire(reason)
+    assert signer._native_envelope(json.dumps(wire).encode(), hc_orders()) == wire
+
+
+@pytest.mark.parametrize('reason', [
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_200',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_299',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_5020',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_99',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_099',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_5O2',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502X',
+    'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502_EXTRA',
+    'HISTORY_ORDER_READ_UNAVAILABLE_',
+    'HISTORY_ORDER_READ_UNAVAILABLE:TIMEOUT',
+    'history_order_read_unavailable_http_502',
+    'LOGIN_READ_UNAVAILABLE_HTTP_502',
+])
+def test_account_read_lookalikes_stay_unclassified(reason):
+    """No prefix, no free text, no success status, no login endpoint."""
+    wire = account_read_wire(reason)
+    assert signer._native_envelope(json.dumps(wire).encode(), hc_orders()) == {
+        'code': 'READ_UNAVAILABLE', 'step': 'account_snapshot', 'reason': 'UNCLASSIFIED'}
+
+
+@pytest.mark.parametrize('code,step', [
+    ('FACT_INCOMPLETE', 'account_snapshot'),
+    ('RECONCILIATION_REQUIRED', 'account_snapshot'),
+    ('READ_UNAVAILABLE', 'rpc'),
+])
+def test_account_read_projection_needs_its_own_context(code, step):
+    """The new reason is accepted only inside its own code and step context."""
+    wire = account_read_wire(code=code, step=step)
+    assert signer._native_envelope(json.dumps(wire).encode(), hc_orders()) == {
+        'code': code, 'step': step, 'reason': 'UNCLASSIFIED'}
+
+
+def test_account_read_attachment_only_for_the_history_order_operation():
+    """Only the history-order operation may carry the same-run attachment."""
+    orders = hc_orders()
+    wire = account_read_wire(value=unavailable_diagnostic())
+    assert signer._native_envelope(json.dumps(wire).encode(), orders) == wire
+    for reason in ['POSITIONS_READ_UNAVAILABLE_HTTP_502', 'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_200',
+                   'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502X']:
+        other = account_read_wire(reason, value=unavailable_diagnostic())
+        assert signer._native_envelope(json.dumps(other).encode(), orders) is None
+
+
+def test_account_read_projection_keeps_its_reason_through_the_wrapper(tmp_path, monkeypatch):
+    """The original wrapper publishes the classification, exit and attachment."""
+    binary, config, output = reader(tmp_path, monkeypatch)
+    wire = account_read_wire(value=unavailable_diagnostic())
+    monkeypatch.setattr(signer.subprocess, 'run',
+                        fake_reader(stderr=json.dumps(wire).encode(), returncode=3))
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, hc_orders())
+    assert failed.value.result['native_error'] == {**wire, 'native_exit': 3}
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('exit_code', [2, 4, 5, 64])
+def test_account_read_projection_needs_its_own_exit(tmp_path, monkeypatch, exit_code):
+    """A projection reason outside the reader's own exit 3 context fails closed."""
+    binary, config, output = reader(tmp_path, monkeypatch)
+    monkeypatch.setattr(signer.subprocess, 'run',
+                        fake_reader(stderr=json.dumps(account_read_wire()).encode(),
+                                    returncode=exit_code))
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, hc_orders())
+    assert 'native_error' not in failed.value.result
+
+
+@pytest.mark.parametrize('operation', [
+    'ACCOUNT', 'RUNTIME_ACCOUNT', 'OPEN_ORDERS', 'POSITIONS', 'MATCHES',
+    'HISTORY_ORDER', 'SETTLEMENT_MARKET', 'SETTLEMENT_CATEGORY',
+])
+@pytest.mark.parametrize('suffix', ['', '_HTTP_401', '_HTTP_429', '_HTTP_503'])
+def test_account_read_all_callers(operation, suffix):
+    wire = account_read_wire(operation + '_READ_UNAVAILABLE' + suffix)
+    result = signer._read_failure(SimpleNamespace(returncode=3), json.dumps(wire).encode())
+    assert result.result['native_error'] == {**wire, 'native_exit': 3}
+
+
+@pytest.mark.parametrize('step,reason,code,exit_code', [
+    ('rpc', 'RPC_HTTP', 'READ_UNAVAILABLE', 3),
+    ('rpc', 'RPC_TRANSPORT', 'READ_UNAVAILABLE', 3),
+    ('account_snapshot', 'READ_UNAVAILABLE:PAGE_CAP', 'READ_UNAVAILABLE', 3),
+    ('account_snapshot', 'READ_UNAVAILABLE:PAGINATION_LOOP', 'READ_UNAVAILABLE', 3),
+    ('account_snapshot', 'RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED', 'RECONCILIATION_REQUIRED', 4),
+])
+def test_account_read_legacy_controls(step, reason, code, exit_code):
+    wire = account_read_wire(reason, code, step)
+    result = signer._read_failure(SimpleNamespace(returncode=exit_code), json.dumps(wire).encode())
+    assert result.result['native_error'] == {**wire, 'native_exit': exit_code}
+
+
+def test_account_read_rejects_forged_attachments():
+    wire = account_read_wire(value=unavailable_diagnostic())
+    raw = json.dumps(wire).encode()
+    for other in [dict(wire, code='FACT_INCOMPLETE'), dict(wire, step='rpc'),
+                  dict(wire, extra='SECRET'), account_read_wire(value=diagnostic()),
+                  account_read_wire(value=dict(unavailable_diagnostic(), reasons=['UNCLASSIFIED'])),
+                  account_read_wire(value=dict(unavailable_diagnostic(), reasons=['SENSITIVE_BODY'])),
+                  account_read_wire(value=unavailable_diagnostic('0x' + 'f' * 64))]:
+        assert signer._native_envelope(json.dumps(other).encode(), hc_orders()) is None
+    for bad in [raw.replace(b'"code":', b'"code":"SECRET","code":'),
+                raw.replace(b'"scope":', b'"scope":"SECRET","scope":'),
+                raw.replace(b'"scope":', b' ' * 2048 + b'"scope":'), raw.ljust(4097),
+                raw.replace(b'"UNAVAILABLE"', b'[' * 5000 + b'0' + b']' * 5000),
+                raw + b'\nSECRET', raw + raw]:
+        result = signer._read_failure(SimpleNamespace(returncode=3), bad, hc_orders())
+        assert result.result == {'code': 'LAUNCH_FAILED', 'step': 'reconcile', 'reason': 'READ_FAILED'}
+    assert 'native_error' not in signer._read_failure(SimpleNamespace(returncode=4), raw, hc_orders()).result
+
+
+def test_hc08_native_history_unavailable(tmp_path, monkeypatch, hc_native_elf):
+    """The real synthetic HTTP 502 history fault through stderr and the wrapper."""
+    binary, config, output = reader(tmp_path, monkeypatch)
+    records = []
+    hc_dispatch(monkeypatch, binary, config, output, hc_native_elf,
+                'hc08_native_failure_probe_unavailable', records)
+    orders = ['0x' + 'd' * 64] + [f'0x{index:064x}' for index in range(1, 50)]
+    with pytest.raises(signer.Failure) as failed:
+        hc_call(config, output, orders)
+    assert failed.value.exit_code == 1
+    native = failed.value.result['native_error']
+    assert (native['native_exit'], native['code'], native['step'], native['reason']) == (
+        3, 'READ_UNAVAILABLE', 'account_snapshot', 'HISTORY_ORDER_READ_UNAVAILABLE_HTTP_502')
+    assert failed.value.result == {
+        'code': 'LAUNCH_FAILED', 'step': 'reconcile', 'reason': 'READ_FAILED',
+        'native_error': {**account_read_wire(value=unavailable_diagnostic(orders[0])), 'native_exit': 3},
+    }
+    diagnostic_value = native['history_closure_diagnostic']
+    assert diagnostic_value['snapshot_state'] == 'UNAVAILABLE'
+    assert diagnostic_value['reasons'] == ['VENUE_READ_UNAVAILABLE']
+    assert diagnostic_value['order_fingerprint'] == signer._history_fingerprint(orders[0])
+    assert len(orders) == 50 and not output.exists()
+    assert len(records) == 1 and records[0]['native_exit'] == 3
+    for marker in ['SENSITIVE_BODY', 'https://', 'SECRET', 'JWT', 'signature', 'CUSTOM_UPPER_TOKEN']:
+        assert marker not in json.dumps(failed.value.result)
+    print('HC08_REAL_NATIVE_UNAVAILABLE ' + json.dumps(records[0], sort_keys=True))
+
+
+def test_hc07_request_matrix(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    _, config, output = reader(tmp_path, monkeypatch)
+    orders = hc_orders()
+    source = Mock(wraps=signer._api_source)
+    owned = Mock(wraps=signer._read_owned)
+    monkeypatch.setattr(signer, '_api_source', source)
+    monkeypatch.setattr(signer, '_read_owned', owned)
+    value = unavailable_diagnostic()
+
+    def check(wire, status, expected=None):
+        source.reset_mock()
+        owned.reset_mock()
+        calls = []
+        raw = wire if isinstance(wire, bytes) else json.dumps(wire).encode()
+        monkeypatch.setattr(signer.subprocess, 'run', fake_reader(raw, status, calls=calls))
+        with pytest.raises(signer.Failure) as failed:
+            hc_call(config, output, orders)
+        result: dict = dict(code='LAUNCH_FAILED', step='reconcile', reason='READ_FAILED')
+        if expected:
+            result['native_error'] = dict(expected, native_exit=status)
+        assert failed.value.result == result and failed.value.exit_code == 1
+        assert not output.exists() and (source.call_count, owned.call_count, len(calls)) == (2, 1, 1)
+        assert calls[0][0][7:] == [arg for order in orders for arg in ('--predict-reconciled-order', order)]
+
+    for attachment in (None, value):
+        wire = account_read_wire(value=attachment)
+        check(wire, 3, wire)
+        for status in (2, 4, 5, 64, True):
+            check(wire, status)
+        for change in [dict(code='FACT_INCOMPLETE'), dict(step='rpc'),
+                       dict(reason=ACCOUNT_READ_REASON + 'X'), dict(reason='POSITIONS_READ_UNAVAILABLE_HTTP_５０２')]:
+            bad = dict(wire, **change)
+            for status in (3, 4):
+                check(bad, status, None if attachment else dict(bad, reason='UNCLASSIFIED'))
+        check(dict(wire, code='OTHER'), 3)
+        check(dict(wire, step='other'), 3)
+    for op in ('ACCOUNT', 'RUNTIME_ACCOUNT', 'OPEN_ORDERS', 'POSITIONS', 'MATCHES',
+               'SETTLEMENT_MARKET', 'SETTLEMENT_CATEGORY'):
+        check(account_read_wire(op + '_READ_UNAVAILABLE', value=value), 3)
+    multi = account_read_wire(value=dict(value, reasons=['UNCLASSIFIED', 'VENUE_READ_UNAVAILABLE']))
+    check(multi, 3, multi)
+    raw = json.dumps(multi).encode()
+    check(raw.replace(b'"scope":', b'"scope":0,"scope":'), 3)
+    check(raw.replace(b'"UNAVAILABLE"', b'[' * 5000 + b'0' + b']' * 5000), 3)
+    check(raw.ljust(4097), 3)

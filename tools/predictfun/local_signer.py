@@ -500,6 +500,16 @@ def _diagnostic_span_bytes(text: str) -> int:
         index += 1
 
 
+def _account_read_operation(reason: str) -> str | None:
+    """Match request.rs callers, not endpoints; a statusless error need not be a timeout."""
+    match = re.fullmatch(
+        r"(ACCOUNT|RUNTIME_ACCOUNT|OPEN_ORDERS|POSITIONS|MATCHES|HISTORY_ORDER|"
+        r"SETTLEMENT_MARKET|SETTLEMENT_CATEGORY)_READ_UNAVAILABLE(?:_HTTP_[13-5][0-9]{2})?",
+        reason,
+    )
+    return match[1] if match else None
+
+
 def _native_envelope(stderr: bytes | None, declared_orders=()) -> dict | None:
     """Extract the native reader's own failure envelope from its stderr.
 
@@ -524,7 +534,7 @@ def _native_envelope(stderr: bytes | None, declared_orders=()) -> dict | None:
     try:
         value = json.loads(text, object_pairs_hook=_unique_object,
                            parse_constant=_reject_constant)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, IndexError, RecursionError):
         return None
     if not isinstance(value, dict) or set(value) not in (
             {"code", "step", "reason"},
@@ -535,15 +545,26 @@ def _native_envelope(stderr: bytes | None, declared_orders=()) -> dict | None:
         return None
     if code not in NATIVE_CODES or step not in NATIVE_STEPS:
         return None
+    operation = (_account_read_operation(reason)
+                 if code == "READ_UNAVAILABLE" and step == "account_snapshot" else None)
     if "history_closure_diagnostic" in value:
-        if (step != "account_snapshot" or reason not in NATIVE_REASONS
+        diagnostic = value["history_closure_diagnostic"]
+        try:
+            span = _diagnostic_span_bytes(text)
+        except (ValueError, TypeError, IndexError, RecursionError):
+            return None
+        if (step != "account_snapshot"
+                or (reason not in NATIVE_REASONS and operation != "HISTORY_ORDER")
                 or len(text.encode("utf-8")) > 4096
-                or _diagnostic_span_bytes(text) > 2048
-                or not _history_diagnostic(value["history_closure_diagnostic"], declared_orders)):
+                or not 1 <= span <= 2048
+                or not _history_diagnostic(diagnostic, declared_orders)):
+            return None
+        if operation and (diagnostic["snapshot_state"] != "UNAVAILABLE"
+                          or "VENUE_READ_UNAVAILABLE" not in diagnostic["reasons"]):
             return None
         return value
     return {"code": code, "step": step,
-            "reason": reason if reason in NATIVE_REASONS else "UNCLASSIFIED"}
+            "reason": reason if reason in NATIVE_REASONS or operation else "UNCLASSIFIED"}
 
 
 def reconcile_account(config: Path, rpc_url: str, orders: list[str], output: Path,
@@ -661,6 +682,8 @@ def _read_failure(result, stderr: bytes, declared_orders=()) -> Failure:
         return failure
     exit_code = getattr(result, "returncode", None)
     if type(exit_code) is not int or exit_code not in NATIVE_FAILURE_EXITS:
+        return failure
+    if exit_code != 3 and _account_read_operation(envelope["reason"]):
         return failure
     failure.result["native_error"] = {**envelope, "native_exit": exit_code}
     return failure

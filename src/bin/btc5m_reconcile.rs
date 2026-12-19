@@ -97,7 +97,7 @@ struct Failure {
     code: &'static str,
     step: &'static str,
     reason: String,
-    history_closure_diagnostic: Option<polymarket_toolkits::service::predict_fun::account::history_diagnostics::DiagnosticV1>,
+    history_closure_diagnostic: Option<Value>,
     exit: u8,
 }
 
@@ -148,9 +148,9 @@ impl Failure {
     fn public_json(&self) -> Value {
         let mut value = json!({"code": self.code, "step": self.step, "reason": self.reason});
         if let Some(diagnostic) = &self.history_closure_diagnostic {
-            value["history_closure_diagnostic"] = serde_json::to_value(diagnostic).unwrap();
-            if value.to_string().len() > 4096 {
-                value.as_object_mut().unwrap().remove("history_closure_diagnostic");
+            value["history_closure_diagnostic"] = diagnostic.clone();
+            if !serde_json::to_vec(&value).is_ok_and(|line| line.len() <= 4096) {
+                value = json!({"code": self.code, "step": self.step, "reason": self.reason});
             }
         }
         value
@@ -187,6 +187,12 @@ fn sanitize(raw: &str) -> String {
 /// `ApiError`'s display carries the HTTP body, so only typed venue errors and
 /// bare token-shaped context messages may cross into the boundary.
 fn classify(error: &AnyhowError, step: &'static str) -> Failure {
+    classify_source(error, step).0
+}
+
+enum Source { Exact, Fixed, Fallback, Altered, SkippedRequest }
+
+fn classify_source(error: &AnyhowError, step: &'static str) -> (Failure, Source) {
     if let Some(venue) = error.downcast_ref::<VenueError>() {
         let code = match venue.code {
             VenueErrorCode::InvalidInput => "INVALID_INPUT",
@@ -200,16 +206,19 @@ fn classify(error: &AnyhowError, step: &'static str) -> Failure {
             VenueErrorCode::SdkIncompatible => "SDK_INCOMPATIBLE",
             VenueErrorCode::BudgetUnconfirmed => "BUDGET_UNCONFIRMED",
         };
-        return Failure::new(code, step, &venue.reason);
+        let failure = Failure::new(code, step, &venue.reason);
+        let source = if failure.reason == venue.reason { Source::Exact } else { Source::Altered };
+        return (failure, source);
     }
+    let mut skipped = false;
     for cause in error.chain() {
         let text = cause.to_string();
         // Fixed prefixes are safe to classify: only the prefix survives.
         if text.starts_with("CONTROLLED_MODE") {
-            return Failure::new("INVALID_INPUT", step, "CONTROLLED_MODE");
+            return (Failure::new("INVALID_INPUT", step, "CONTROLLED_MODE"), Source::Fixed);
         }
         if text.starts_with("PUBLIC_CONFIG") {
-            return Failure::new("INVALID_INPUT", step, "PUBLIC_CONFIG");
+            return (Failure::new("INVALID_INPUT", step, "PUBLIC_CONFIG"), Source::Fixed);
         }
         if sanitize(&text) != "UNCLASSIFIED" {
             let code = match text.split(':').next().unwrap_or("") {
@@ -219,16 +228,50 @@ fn classify(error: &AnyhowError, step: &'static str) -> Failure {
                 "FACT_INCOMPLETE" | "FACT_CONFLICT" => "FACT_INCOMPLETE",
                 _ => "READ_UNAVAILABLE",
             };
-            return Failure::new(code, step, &text);
+            let failure = Failure::new(code, step, &text);
+            let source = if failure.reason != text { Source::Altered }
+                else if skipped { Source::SkippedRequest } else { Source::Exact };
+            return (failure, source);
         }
+        skipped |= text.contains("_READ_UNAVAILABLE");
     }
-    Failure::new("READ_UNAVAILABLE", step, "READ_FAILED")
+    let source = if skipped { Source::SkippedRequest } else { Source::Fallback };
+    (Failure::new("READ_UNAVAILABLE", step, "READ_FAILED"), source)
 }
 
 // Only this original account_snapshot failure seam may carry the immutable attachment.
 fn account_snapshot_failure(error: &AnyhowError, declared: &[String]) -> Failure {
     use polymarket_toolkits::service::predict_fun::account::history_diagnostics::from_error;
-    let mut failure = classify(error, "account_snapshot");
+    let typed = error.downcast_ref::<VenueError>();
+    let (mut failure, source) = classify_source(error, "account_snapshot");
+    let operation = |op: &str| matches!(op, "ACCOUNT" | "RUNTIME_ACCOUNT" | "POSITIONS"
+        | "OPEN_ORDERS" | "MATCHES" | "SETTLEMENT_MARKET" | "SETTLEMENT_CATEGORY" | "HISTORY_ORDER");
+    let diagnostic = || from_error(error).and_then(|dto| dto.to_public_value(declared));
+    if matches!(source, Source::Altered) {
+        failure.reason = "UNCLASSIFIED".into();
+        return failure;
+    }
+    if let Some(venue) = typed {
+        if let Some((op, suffix)) = venue.reason.split_once("_READ_UNAVAILABLE") {
+            let status = suffix.strip_prefix("_HTTP_").unwrap_or_default().as_bytes();
+            let http = matches!(status, [b'1' | b'3'..=b'5', b'0'..=b'9', b'0'..=b'9']);
+            if !operation(op) || venue.step != op || !(suffix.is_empty() || http)
+                || venue.code != VenueErrorCode::ReadUnavailable || failure.exit != EXIT_READ
+                || failure.code != "READ_UNAVAILABLE" || failure.step != "account_snapshot" {
+                failure.reason = "UNCLASSIFIED".into();
+            } else if op == "HISTORY_ORDER" {
+                failure.history_closure_diagnostic = diagnostic().filter(|value| {
+                    value["snapshot_state"] == "UNAVAILABLE" && value["reasons"].as_array()
+                        .is_some_and(|items| items.iter().any(|item| item == "VENUE_READ_UNAVAILABLE"))
+                });
+            }
+            return failure;
+        }
+        if venue.code == VenueErrorCode::FactIncomplete && operation(&venue.step)
+            && venue.reason.strip_suffix("_FACT_INCOMPLETE") == Some(venue.step.as_ref()) {
+            return failure;
+        }
+    }
     // These are the existing public account/history reasons, not raw lower-layer text.
     let known_reason = "RECONCILIATION_REQUIRED:HISTORY_NOT_CLOSED \
         FACT_INCOMPLETE:MISSING_CONTRACT_ORDER FACT_INCOMPLETE:MISSING_TOKEN \
@@ -237,12 +280,31 @@ fn account_snapshot_failure(error: &AnyhowError, declared: &[String]) -> Failure
         FACT_INCOMPLETE:AMBIGUOUS_MATCH_DUPLICATE TOKEN_MISMATCH HASH_MISMATCH \
         ADDRESS_MISMATCH OWNER_MISMATCH SIGNER_MISMATCH SIGNATURE_MISMATCH \
         RPC_TRANSPORT RPC_HTTP RPC_JSON READ_FAILED UNCLASSIFIED";
+    // Other fixed account, chain and restart failures retain only their original three keys.
+    let legacy = "ABI_RESULT ACCOUNT_NOT_INITIALIZED ASSET_ROUTE_MISMATCH BAD_ACCOUNT_MODE \
+        BAD_ADDRESS BAD_CHAIN_ID BLOCK_HASH BUDGET_UNCONFIRMED CHAIN_MISMATCH COLLATERAL_DECIMALS \
+        CONDITION_MISSING CONDITION_TOKEN_MISMATCH CONTEXT_MISSING CONTROLLED_MODE PUBLIC_CONFIG \
+        CTF_ARRAY_LENGTH CTF_TRANSFER_ABI DECLARATION_MISMATCH EVENT_ASSET_MISMATCH EXECUTION_NOT_ENABLED \
+        FACT_INCOMPLETE:DUPLICATE_ORDER FACT_INCOMPLETE:DUPLICATE_POSITION FACT_INCOMPLETE:PAGINATION \
+        FACT_INCOMPLETE:EXECUTED_AT ACCOUNT_MISMATCH:MARKET_MISMATCH ACCOUNT_MISMATCH:LEG_IDENTITY_MISMATCH \
+        HASH_MISSING HISTORICAL_INVENTORY_CONFLICT HISTORICAL_INVENTORY_OVERFLOW IDENTITY_MISMATCH \
+        INCOMPLETE_PAGES INSUFFICIENT_ALLOWANCE INSUFFICIENT_INVENTORY INVALID_HEX INVENTORY_MISMATCH \
+        LOG_ADDRESS LOG_DATA LOG_TOPICS MISSING_READ_CONTEXT OPERATOR_NOT_APPROVED ORDER_FILLED_ABI \
+        READ_UNAVAILABLE RECEIPT_BLOCK_MISMATCH RECEIPT_LOGS RECEIPT_LOG_IDENTITY RPC_LIMIT_EXCEEDED \
+        RECONCILIATION_REQUIRED:CLAIM_GENERATION RECONCILIATION_REQUIRED:CLAIM_IDENTITY \
+        RECONCILIATION_REQUIRED:UNBOUND_ORDER RECONCILIATION_REQUIRED:UNEXPLAINED_HISTORY \
+        RECONCILIATION_REQUIRED:UNEXPLAINED_POSITIONS RPC_CLIENT RPC_HEAD_REGRESSED RPC_METHOD_NOT_ALLOWED \
+        RPC_RESPONSE RPC_RESULT_MISSING RUN_STOPPED SETTLEMENT_AMOUNT SETTLEMENT_OVERFLOW SETTLEMENT_TX_INVALID \
+        SETTLEMENT_TX_MISSING SIGNED_BOUND_UNPROVEN STARTUP_AUDIT STARTUP_HISTORY_CONFLICT STARTUP_INPUT \
+        STARTUP_SCOPE STARTUP_PROOF_BUDGET STARTUP_PROOF_TIMEOUT TRANSFER_ABI WRAPPED_COLLATERAL_UNPROVEN \
+        RESTART_APPROVAL_REQUIRED RESTART_APPROVAL_DRIFT RESTART_APPROVAL_EXPIRED RESTART_APPROVAL_REPLAYED \
+        RESTART_OCCUPANCY_UNKNOWN CASH_BUDGET_MISMATCH RESTART_RISK_NOT_EXPRESSIBLE";
     if known_reason.split_ascii_whitespace().any(|reason| reason == failure.reason) {
-        if let Some(diagnostic) = from_error(error) {
-            if diagnostic.to_public_value(declared).is_some() {
-                failure.history_closure_diagnostic = Some(diagnostic.clone());
-            }
+        if !matches!(source, Source::SkippedRequest) {
+            failure.history_closure_diagnostic = diagnostic();
         }
+    } else if !legacy.split_ascii_whitespace().any(|reason| reason == failure.reason) {
+        failure.reason = "UNCLASSIFIED".into();
     }
     failure
 }
