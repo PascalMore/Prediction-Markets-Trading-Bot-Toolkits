@@ -905,8 +905,8 @@ def test_hc09_public_identity_closure(tmp_path, monkeypatch, hc_native_elf):
     monkeypatch.setattr(control, 'LIVE_BINARY', hc_native_elf)
     monkeypatch.setattr(control, 'LIVE_BINARY_SHA256', hashlib.sha256(hc_native_elf.read_bytes()).hexdigest())
     identity = control.public_identity({}, live=True)
-    assert identity['main_head'] == '454bb1be536fbc28242950522e338d091ef8ad20'
-    assert identity['bot_head'] == '8bac221a0494c254e98d3ab6c2a1f8bad56a3356'
+    assert identity['main_head'] == '8aa395d91d32396ea995ad22636585a13d7d8865'
+    assert identity['bot_head'] == '3e1f0c956e189a03ceb5a3c9f1c65d147b6013c7'
     for leaf in leafs:
         assert leaf in control.LIVE_PATHS
         assert identity['files'][leaf] == hashlib.sha256((signer.BOT / leaf).read_bytes()).hexdigest()
