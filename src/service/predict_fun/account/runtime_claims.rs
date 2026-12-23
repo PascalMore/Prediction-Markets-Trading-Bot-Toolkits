@@ -769,6 +769,43 @@ impl PredictFunTrader {
         let identity = self.identity();
         let result: anyhow::Result<RuntimeAccountObservation> = async {
             let mut recovery_guard = current_takeover::RecoveryGuard::for_context(self);
+            // Never consume a position, balance or claim before the complete source
+            // and match comparison. This applies to warm reads and lag probes too.
+            if self.incident_required()? {
+                let history = self.reconcile_account_history().await?;
+                history.visible_sha()?;
+                let proof = history.incident.as_ref().ok_or_else(|| VenueError::new(
+                    VenueErrorCode::FactIncomplete, "MATCHES", "R28_PARTITION_MISSING"))?;
+                let chain = self.chain_read().await?;
+                proof.check_execution_boundary(chain.timestamp, chrono::Utc::now())?;
+                if chain.hash.is_zero() || chain.block == "0x0" {
+                    return Err(VenueError::new(VenueErrorCode::FactIncomplete, "CHAIN", "R28_BLOCK_IDENTITY").into());
+                }
+                let account = self.authed::<ApiAccount>(Method::GET, "/account", None).await
+                    .map_err(|error| super::super::request::account_read_error(error, "ACCOUNT"))?;
+                check_identity(&account.data.address, &identity)?;
+                let (cash, gas) = chain.balances().await?;
+                if gas.is_zero() || cash.is_zero() {
+                    return Err(VenueError::new(VenueErrorCode::FactIncomplete, "CHAIN", "R28_CASH_OR_GAS_ZERO").into());
+                }
+                if current_takeover::cold_required(self)? {
+                    let request = current_takeover::context_request(self).ok_or_else(||
+                        VenueError::new(VenueErrorCode::FactIncomplete, "ACCOUNT", "R28_CONTEXT_MISSING"))?;
+                    if request.incident_final().is_some_and(|outer| outer["cash_atoms"] != cash.to_string()) {
+                        return Err(VenueError::new(VenueErrorCode::ReconciliationRequired, "CHAIN", "R28_CASH_DRIFT").into());
+                    }
+                    if !self.read_open_orders().await?.is_empty() {
+                        return Err(VenueError::new(VenueErrorCode::ReconciliationRequired, "ORDERS", "R28_OPEN_ORDER").into());
+                    }
+                    current_takeover::check_incident_route(&chain, proof, &request).await?;
+                    let positions = self.position_pages(true).await?;
+                    current_takeover::check_incident_retirements(&chain, &history, positions).await?;
+                }
+                // AccountData and balanceOf cannot establish venue-wide coverage.
+                // A missing mapping is not evidence of native unobservability.
+                return Err(VenueError::new(VenueErrorCode::FactIncomplete, "MATCHES",
+                    "R28_SLOT_MATCHES_FEES_ASOF_COVERAGE_UNKNOWN").into());
+            }
             // Positions populate the market cache used by declared-order history.
             // Keep other legs concurrent, and keep the original error priority.
             let position_history = async {

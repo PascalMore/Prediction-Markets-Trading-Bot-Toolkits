@@ -45,7 +45,8 @@ pub(super) fn parse_basis(raw: &str, risk: &Map<String, Value>) -> Result<RiskBa
     if phase != PublicRunPhase::StartupEquityFinal {
         return Err(Refusal::ApprovalRequired);
     }
-    let recovery = risk.get("schema_version").and_then(Value::as_str) == Some("btc5m-manual-restart/4");
+    let incident = risk.get("schema_version").and_then(Value::as_str) == Some("btc5m-manual-restart/5");
+    let recovery = incident || risk.get("schema_version").and_then(Value::as_str) == Some("btc5m-manual-restart/4");
     let current = recovery || risk.get("schema_version").and_then(Value::as_str) == Some("btc5m-manual-restart/3");
     let proof_keys = if current { ["current_takeover_evidence", "current_takeover_facts_sha256"] }
         else { ["startup_settlement_evidence", "startup_settlement_facts_sha256"] };
@@ -55,6 +56,7 @@ pub(super) fn parse_basis(raw: &str, risk: &Map<String, Value>) -> Result<RiskBa
         proof_keys[0], proof_keys[1],
     ];
     if recovery { keys.extend(["recovery_input", "recovery_input_sha256", "recovery_facts_sha256"]); }
+    if incident { keys.extend(["confirmation_sha256","launch_permission_sha256"]); }
     exact_keys(risk, &keys)?;
     // This also checks the original integer tokens and all exact money mirrors.
     // It never calls back into this approval parser.

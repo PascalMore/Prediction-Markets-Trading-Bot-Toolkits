@@ -4,6 +4,7 @@ use super::*;
 #[path = "current_takeover/tests.rs"]
 pub(in crate::service::predict_fun::account) mod tests;
 use super::super::manual_restart_1d6a::{current_takeover::ValidatedCurrentTakeover, Refusal};
+use super::super::manual_restart_1d6a::current_takeover::{incident_route, IncidentHistory};
 use serde_json::{json, Value};
 use std::{cell::RefCell, future::Future};
 use chrono::Utc;
@@ -107,7 +108,11 @@ fn reopen_recovery_sources(request: &ValidatedCurrentTakeover, reports: &std::pa
         let role = row["role"].as_str().ok_or(Refusal::ApprovalDrift)?;
         let path = row["path"].as_str().ok_or(Refusal::ApprovalDrift)?.to_owned();
         let sha = row["sha256"].as_str().ok_or(Refusal::ApprovalDrift)?.to_owned();
-        let limit = if ["live_context", "ended", "old_activation"].contains(&role) { 65536 } else { 1048576 };
+        let limit = match role {
+            "live_context" | "ended" | "old_activation" => 65536,
+            "public_config" if request.safety()["schema_version"] == "btc5m-restart-safety-facts/4" => 131072,
+            _ => 1048576,
+        };
         if let Some((previous_sha, previous_limit)) = specifications.get_mut(&path) {
             if *previous_sha != sha { return Err(Refusal::ApprovalDrift.into()); }
             *previous_limit = (*previous_limit).min(limit);
@@ -141,21 +146,205 @@ fn reopen_recovery_sources(request: &ValidatedCurrentTakeover, reports: &std::pa
     Ok(result)
 }
 
+/// FINAL and seed independently reopen the parent's bound inputs before transport.
+fn reopen_incident_final(request: &ValidatedCurrentTakeover, proof: &mut IncidentHistory,
+    reports: &std::path::Path, sources:&std::collections::BTreeMap<String,Vec<u8>>) -> anyhow::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    use super::super::manual_restart_1d6a::current_takeover::recovery_canonical;
+    let Some(outer) = request.incident_final() else { return Ok(()) };
+    let read = &request.safety()["read_approval"];
+    let root = read["source_root"].as_str().ok_or(Refusal::ApprovalDrift)?;
+    let start = outer["started_at"].as_str().ok_or(Refusal::ApprovalDrift)?.parse::<chrono::DateTime<Utc>>()?;
+    let day = start.checked_add_signed(chrono::Duration::hours(8)).ok_or(Refusal::ApprovalDrift)?;
+    let directory = format!("{}-btc5m-controlled-paper/evidence/launch-attempts/{}", day.format("%Y-%m-%d"), request.run());
+    let load = |base:&str, name:&str, sha:&Value, limit| {
+        read_recovery_source(reports, &format!("{base}/{name}.json"), sha.as_str().ok_or(Refusal::ApprovalDrift)?, limit)
+    };
+    let decode = |bytes:&[u8]| -> anyhow::Result<Value> {
+        crate::config::run_parameters::strict_value(std::str::from_utf8(bytes)?)
+    };
+    let attempt = decode(&load(&directory,"attempt-reserved",&outer["verified_evidence_sha256"],65536)?)?;
+    let record = &attempt["restart_preparation"];
+    let first_sha = &record["first_read_sha256"];
+    let first_bytes = load(root,"reconciliation-pass-1",first_sha,1048576)?;
+    if first_bytes != load(&directory,"reconciliation-pass-1",first_sha,1048576)?
+        || load(root,"account-read-config",&read["intent_sha256"],131072)? != load(&directory,"account-read-config",&read["intent_sha256"],131072)? {
+        return Err(Refusal::ApprovalDrift.into());
+    }
+    let first = decode(&first_bytes)?;
+    let path = reports.join(root).join("confirmation.json");
+    let check_inode = || -> anyhow::Result<()> {
+        let meta = path.symlink_metadata()?;
+        if record["confirmation_file"] != json!({"dev":meta.dev(),"ino":meta.ino()}) { return Err(Refusal::ApprovalDrift.into()); }
+        Ok(())
+    };
+    check_inode()?;
+    let mut total = 0u64;
+    for row in proof.batch["sources"].as_array().ok_or(Refusal::ApprovalDrift)? {
+        total = total.checked_add(row["bytes"].as_u64().ok_or(Refusal::ApprovalDrift)?).ok_or(Refusal::ApprovalDrift)?;
+    }
+    for name in ["old-activation.json","operator.json"] {
+        let bytes = sources.get(&format!("{root}/{name}")).ok_or(Refusal::ApprovalDrift)?;
+        total = total.checked_add(bytes.len() as u64).ok_or(Refusal::ApprovalDrift)?;
+    }
+    let mut document = |name,sha:&Value| -> anyhow::Result<Value> {
+        let bytes = load(root,name,sha,1048576)?;
+        total = total.checked_add(bytes.len() as u64).filter(|n| *n <= 4194304).ok_or(Refusal::ApprovalDrift)?;
+        let value = decode(&bytes)?;
+        if bytes != recovery_canonical(&value)? { return Err(Refusal::ApprovalDrift.into()); }
+        Ok(value)
+    };
+    let confirmation = document("confirmation",&outer["confirmation_sha256"])?;
+    let permission = document("launch-permission",&outer["launch_permission_sha256"])?;
+    check_inode()?;
+    let time = |v:&Value| -> anyhow::Result<chrono::DateTime<Utc>> {
+        Ok(v.as_str().ok_or(Refusal::ApprovalDrift)?.parse()?)
+    };
+    let reserved = time(&attempt["reserved_utc"])?;
+    if reserved > start || reserved < time(&permission["not_before"])? { return Err(Refusal::ApprovalDrift.into()); }
+    request.check_first_preparation(&first,&attempt,proof)?;
+    request.check_confirmation(&confirmation,&permission,first_sha.as_str().ok_or(Refusal::ApprovalDrift)?,
+        time(&first["observation"]["finished_at"])?,&first["restart_preparation"]["business_facts"]["changes"],Utc::now())?;
+    proof.first_visible = Some(first["restart_preparation"]["business_facts"]["visible_sha256"]
+        .as_str().ok_or(Refusal::ApprovalDrift)?.to_owned());
+    Ok(())
+}
+
 /// Reopen and validate the same source union for history and Current, never a cache.
 pub(in crate::service::predict_fun::account) fn verified_recovery_request(
     trader: &super::super::PredictFunTrader,
 ) -> anyhow::Result<Option<ValidatedCurrentTakeover>> {
+    let (request, incident) = verified_sources(trader)?;
+    // Legacy consumers must not project an incident as per-order FINAL.
+    if incident.is_some() { return Err(Refusal::UnknownOccupancy.into()); }
+    Ok(request)
+}
+
+pub(in crate::service::predict_fun::account) fn verified_sources(
+    trader: &PredictFunTrader,
+) -> anyhow::Result<(Option<ValidatedCurrentTakeover>, Option<IncidentHistory>)> {
     let mut guard = RecoveryGuard::for_context(trader);
-    if !cold_required(trader)? { return Ok(None); }
-    let Some(request) = context_request(trader) else { return Ok(None); };
-    if request.recovery().is_none() { return Ok(None); }
+    if !cold_required(trader)? { return Ok((None,None)); }
+    let Some(request) = context_request(trader) else { return Ok((None,None)); };
+    if request.recovery().is_none() { return Ok((None,None)); }
     request.check_identity(&trader.identity(), Utc::now())?;
     let reports = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5)
         .ok_or(Refusal::ApprovalDrift)?.join("data/reports");
     let sources = reopen_recovery_sources(&request, &reports)?;
-    request.check_recovery_sources(&sources)?;
+    let mut incident = request.check_recovery_sources(&sources)?;
+    if incident.as_ref().is_some_and(|proof| proof.batch["route"] != incident_route(trader.client.deployment)) {
+        return Err(Refusal::ApprovalDrift.into());
+    }
+    if let Some(proof) = &mut incident { reopen_incident_final(&request,proof,&reports,&sources)?; }
     guard.disarm();
-    Ok(Some(request))
+    Ok((Some(request),incident))
+}
+
+/// Check the incident's actual BUY route at the approved budget, never a zero probe.
+pub(super) async fn check_incident_route(chain: &ChainRead<'_>, proof: &IncidentHistory,
+    request: &ValidatedCurrentTakeover) -> anyhow::Result<()> {
+    let order = &proof.batch["A"];
+    let id = order["market_id"].as_str().ok_or(Refusal::ApprovalDrift)?.parse::<u64>()?;
+    let token = order["token"].as_str().ok_or(Refusal::ApprovalDrift)?;
+    let required = request.safety()["read_approval"]["budget_atoms"].as_str()
+        .ok_or(Refusal::ApprovalDrift)?.parse::<U256>()?;
+    if required.is_zero() { return Err(Refusal::ApprovalDrift.into()); }
+    let market = chain.trader.client.get::<super::super::ApiMarket>(&format!("/markets/{id}")).await
+        .map_err(|error| crate::service::predict_fun::request::account_read_error(error,"MARKET"))?.data;
+    if market.id != id || market.outcomes.len()!=2 || !market.outcomes.iter().any(|o|o.on_chain_id==token) {
+        return Err(Refusal::ApprovalDrift.into());
+    }
+    chain.trader.check_history_market(&market)?;
+    chain.authorize(&market,token.parse()?,crate::models::Side::Buy,required).await?;
+    chain.trader.client.remember_market(&market);
+    Ok(())
+}
+
+fn incident_market_matches(row: &Value, market: &ApiMarket) -> bool {
+    row["market_id"] == market.id && market.outcomes.len() == 2
+        && row["yes_token"] == market.outcomes[0].on_chain_id
+        && row["no_token"] == market.outcomes[1].on_chain_id
+        && market.condition_id.is_some_and(|id| row["condition_id"] == format!("{id:#x}"))
+}
+
+/// Recheck every inherited result, including tokens absent from REST. Neither a
+/// missing position nor a previously paid claim creates a new cash credit.
+pub(super) async fn check_incident_retirements(
+    chain: &ChainRead<'_>, history: &startup_history::HistoryRead,
+    positions: Vec<(String, U256, ApiMarket)>,
+) -> anyhow::Result<()> {
+    use crate::service::venue::MarketData;
+    let refuse = |reason: &'static str| VenueError::new(VenueErrorCode::ReconciliationRequired, "POSITIONS", reason);
+    let proof = history.incident.as_ref().ok_or(Refusal::ApprovalDrift)?;
+    let groups = &proof.batch["contributions"];
+    let zeros = groups["settled_zero"].as_array().ok_or(Refusal::ApprovalDrift)?;
+    let claims = groups["retired_history_claims"].as_array().ok_or(Refusal::ApprovalDrift)?;
+    let mut observed = HashMap::new();
+    for (token, amount, market) in positions {
+        let row = zeros.iter().chain(claims).find(|row| row["token"] == token)
+            .ok_or_else(|| refuse("R28_UNEXPLAINED_INVENTORY"))?;
+        if !incident_market_matches(row, &market)
+            || row["trading_status"] != market.trading_status
+            || (!market.status.is_empty() && row["oracle_status"] != market.status)
+            || market.outcomes.iter().any(|outcome| outcome.on_chain_id == token
+                && outcome.status.as_ref().is_some_and(|status| row["outcome_status"] != *status)) {
+            return Err(refuse("R28_POSITION_MARKET").into());
+        }
+        if !amount.is_zero() {
+            if row["payout_millionths"] != 0 { return Err(refuse("R28_CLAIM_POSITION").into()); }
+            if history.totals.get(&token) != Some(&amount) {
+                return Err(refuse("R28_UNEXPLAINED_INVENTORY").into());
+            }
+        }
+        observed.insert(token, (amount, market));
+    }
+    let trader = chain.trader;
+    for row in zeros.iter().chain(claims) {
+        let token = row["token"].as_str().ok_or(Refusal::ApprovalDrift)?;
+        let id = row["market_id"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+        let quantity = *history.totals.get(token).ok_or(Refusal::ApprovalDrift)?;
+        // Use the exact response behind settlement_market, not an earlier cache hit.
+        let (read, native) = capture_native_market(trader.client.settlement_market(id)).await;
+        let market = read?;
+        let binding = native.ok_or_else(|| refuse("R28_RETIREMENT_MARKET"))?;
+        let route = trader.client.market_for_token(token).map_err(|_| refuse("R28_RETIREMENT_MARKET"))?;
+        if !incident_market_matches(row, &route) || binding.id != id || binding.condition != route.condition_id
+            || binding.tokens[0] != route.outcomes[0].on_chain_id || binding.tokens[1] != route.outcomes[1].on_chain_id
+            || binding.neg_risk != route.is_neg_risk || binding.yield_bearing != route.is_yield_bearing
+            || !history.matches_market(trader, &route) {
+            return Err(refuse("R28_RETIREMENT_MARKET").into());
+        }
+        let position = observed.get(token);
+        if position.is_some_and(|(_, held)| held.is_neg_risk != binding.neg_risk
+            || held.is_yield_bearing != binding.yield_bearing) {
+            return Err(refuse("R28_POSITION_MARKET").into());
+        }
+        let official = PredictFunTrader::settlement_from_market(token, &route, market)?
+            .ok_or_else(|| refuse("R28_UNSETTLED"))?;
+        let status = official.settled_zero(token);
+        let claimed = row["payout_millionths"] != 0;
+        if row["oracle_status"] != status.oracle_status || row["trading_status"] != status.trading_status
+            || row["outcome_status"] != status.outcome_status || (!claimed && official.payout != 0.0)
+            || (claimed && official.claimed_win(token, quantity).is_none_or(|claim|
+                row["payout_millionths"] != claim.payout_millionths || row["claim_atoms"] != claim.claim_atoms.to_string())) {
+            return Err(refuse("R28_SETTLEMENT_DRIFT").into());
+        }
+        chain.token_identity(&route, token.parse()?).await?;
+        let inventory = chain.position_balance(&route, token).await?;
+        if !inventory.is_zero() {
+            if claimed { return Err(refuse("R28_PENDING_CLAIM").into()); }
+            if inventory != quantity { return Err(refuse("R28_ZERO_INVENTORY").into()); }
+        }
+        if position.is_some_and(|(held, _)| *held != inventory) {
+            return Err(refuse("R28_POSITION_BALANCE").into());
+        }
+        // REST omission is not a zero reading, even with both opt-ins set.
+        if position.is_none() && !inventory.is_zero() {
+            return Err(VenueError::new(VenueErrorCode::FactIncomplete, "POSITIONS",
+                "R28_RETIRED_POSITION_EXCLUSION_UNKNOWN").into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn qualify(

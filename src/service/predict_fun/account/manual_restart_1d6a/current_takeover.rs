@@ -25,6 +25,7 @@ pub(in crate::service::predict_fun::account) struct ValidatedCurrentTakeover {
     safety: Value,
     binding: Value,
     phase: Phase,
+    incident_final: Option<Value>,
     recovery: Option<RecoveryBinding>,
 }
 
@@ -34,6 +35,20 @@ pub(in crate::service::predict_fun::account) struct RecoveryBinding {
     pub(in crate::service::predict_fun::account) input: Value,
     pub(in crate::service::predict_fun::account) constraints: RecoveryConstraints,
     expected_business_sha256: Option<String>,
+}
+
+/// Select only a complete private input family, never a fallback after decode failure.
+/// A recognized version is not source authority or permission to read an account.
+pub(in crate::service::predict_fun::account) fn check_private_versions(
+    observation: &str, safety: &str, recovery: Option<&str>,
+) -> Result<(), Refusal> {
+    match (observation, safety, recovery) {
+        ("btc5m-startup-observation/1", "btc5m-restart-safety-facts/2", None)
+        | ("btc5m-startup-observation/2", "btc5m-restart-safety-facts/3", None)
+        | ("btc5m-startup-observation/3", "btc5m-restart-safety-facts/3", Some("btc5m-unknown-recovery-input/1"))
+        | ("btc5m-startup-observation/4", "btc5m-restart-safety-facts/4", Some("btc5m-unknown-recovery-input/2")) => Ok(()),
+        _ => Err(Refusal::ApprovalDrift),
+    }
 }
 
 fn exact(value: &Value, keys: &[&str]) -> Result<(), Refusal> {
@@ -90,7 +105,7 @@ pub(in crate::service::predict_fun::account) fn bind(
     outer: &Value, binding: &Value, expected: Option<&Value>, now: DateTime<Utc>,
 ) -> Result<ValidatedCurrentTakeover, Refusal> {
     let safety = if let Some(expected) = expected {
-        if !matches!(outer["schema_version"].as_str(), Some("btc5m-manual-restart/3" | "btc5m-manual-restart/4")) { return Err(Refusal::ApprovalDrift); }
+        if !matches!(outer["schema_version"].as_str(), Some("btc5m-manual-restart/3" | "btc5m-manual-restart/4" | "btc5m-manual-restart/5")) { return Err(Refusal::ApprovalDrift); }
         digest(expected)?;
         for key in ["cash_atoms", "budget_atoms", "remaining_loss_atoms"] { decimal(&outer[key])?; }
         let safety = &outer["current_takeover_evidence"];
@@ -100,8 +115,14 @@ pub(in crate::service::predict_fun::account) fn bind(
         }
         safety
     } else { outer };
-    exact(safety, SAFETY)?;
-    if safety["schema_version"] != "btc5m-restart-safety-facts/3" || canonical_lf(safety)?.len() > 49152 {
+    let read_only = safety["schema_version"] == "btc5m-restart-safety-facts/4";
+    let keys: Vec<_> = SAFETY.iter().map(|key| if read_only && *key == "operator_confirmation" {
+        "read_approval"
+    } else { *key }).collect();
+    exact(safety, &keys)?;
+    let incident_final = expected.is_some() && outer["schema_version"] == "btc5m-manual-restart/5";
+    if (expected.is_some() && read_only != incident_final) || (!read_only && safety["schema_version"] != "btc5m-restart-safety-facts/3")
+        || (if read_only { recovery_canonical(safety)? } else { canonical_lf(safety)? }).len() > 49152 {
         return Err(Refusal::ApprovalDrift);
     }
     exact(binding, BINDING)?;
@@ -140,16 +161,206 @@ pub(in crate::service::predict_fun::account) fn bind(
         }
         digest(&source["sha256"])?;
     }
-    let confirmation = &safety["operator_confirmation"];
-    exact(confirmation, &["subject", "confirmed_at", "scope"])?;
-    id(&confirmation["subject"])?;
-    let confirmed = utc(&confirmation["confirmed_at"])?;
-    if confirmation["confirmed_at"] != confirmed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-        || confirmation["scope"] != "CURRENT_FUNDS_KNOWN_ENTRANCES_TERMINAL_OBLIGATIONS" { return Err(Refusal::ApprovalDrift); }
+    if read_only {
+        check_read_approval(safety, binding)?;
+        if incident_final {
+            for key in ["confirmation_sha256","launch_permission_sha256","verified_evidence_sha256",
+                "recovery_input_sha256","recovery_facts_sha256","current_takeover_facts_sha256"] { digest(&outer[key])?; }
+            if outer["max_loss_bps"] != 2000 || outer["loss_policy"] != "startup_equity_percent_v1"
+                || outer["confirmation_sha256"] == outer["launch_permission_sha256"]
+                || outer["recovery_input_sha256"] != recovery_sha(&outer["recovery_input"])?
+                || ["budget_atoms","operations_mode","duration_seconds"].iter().any(|key| outer[*key]!=safety["read_approval"][*key])
+                || now < utc(&outer["started_at"])? || now >= utc(&outer["deadline_at"])? {
+                return Err(Refusal::ApprovalDrift);
+            }
+        }
+    } else {
+        let confirmation = &safety["operator_confirmation"];
+        exact(confirmation, &["subject", "confirmed_at", "scope"])?;
+        id(&confirmation["subject"])?;
+        let confirmed = utc(&confirmation["confirmed_at"])?;
+        if confirmation["confirmed_at"] != confirmed.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+            || confirmation["scope"] != "CURRENT_FUNDS_KNOWN_ENTRANCES_TERMINAL_OBLIGATIONS" { return Err(Refusal::ApprovalDrift); }
+    }
     let request = ValidatedCurrentTakeover { safety: safety.clone(), binding: binding.clone(), recovery: None,
+        incident_final: incident_final.then(||outer.clone()),
         phase: match expected { Some(value) => Phase::Final(value.as_str().unwrap().to_owned()), None => Phase::Observation } };
     request.check_time(now)?;
     Ok(request)
+}
+
+/// Validate read authority as a different purpose, never terminal-funds confirmation.
+fn check_read_approval(safety: &Value, binding: &Value) -> Result<(), Refusal> {
+    let approval = &safety["read_approval"];
+    exact(approval, &["subject","authority_ref","scope","binding","old_target","old_guard_sha256",
+        "account_identity","deployment_id","asset","source_root","intent_sha256","pre_read_identity_sha256",
+        "reader_sha256","batch_sha256","budget_atoms","operations_mode","duration_seconds","not_before","expires_at"])?;
+    for key in ["subject","authority_ref"] { id(&approval[key])?; }
+    exact(&approval["old_target"], OLD)?;
+    for key in OLD { if approval["old_target"][*key] != safety[*key] { return Err(Refusal::ApprovalDrift); } }
+    for key in ["account_identity","deployment_id","asset","not_before","expires_at"] {
+        if approval[key] != safety[key] { return Err(Refusal::ApprovalDrift); }
+    }
+    for key in ["old_guard_sha256","intent_sha256","pre_read_identity_sha256","reader_sha256","batch_sha256"] {
+        digest(&approval[key])?;
+    }
+    recovery_path(approval["source_root"].as_str().ok_or(Refusal::ApprovalDrift)?)?;
+    if approval["binding"] != *binding || approval["scope"] != "INCIDENT_ONCE_READ_ONLY_EVIDENCE"
+        || approval["operations_mode"] != "supervised" || decimal(&approval["budget_atoms"])?.is_zero()
+        || approval["duration_seconds"].as_u64().is_none_or(|seconds| seconds == 0)
+        || utc(&approval["not_before"])? >= utc(&approval["expires_at"])? {
+        return Err(Refusal::ApprovalDrift);
+    }
+    let sources = safety["source_evidence_sha256"].as_array().ok_or(Refusal::ApprovalDrift)?;
+    if sources.len() != 2 || !["old-activation.json","operator.json"].iter().all(|path|
+        sources.iter().any(|source| source["path"] == *path)) {
+        return Err(Refusal::ApprovalDrift);
+    }
+    Ok(())
+}
+
+/// Local deployment, not an assertion of venue-wide API coverage.
+pub(in crate::service::predict_fun::account) fn incident_route(d: &crate::service::predict_fun::Deployment) -> Value {
+    let routes = [(false,false),(true,false),(false,true),(true,true)].map(|(neg,yielding)| {
+        let (usdt,ctf,adapter) = super::super::assets(d.chain_id,neg,yielding);
+        json!({"neg_risk":neg,"yield_bearing":yielding,"exchange":d.exchange(neg,yielding),
+            "collateral":usdt,"ctf":ctf,"adapter":adapter})
+    });
+    json!({"chain_id":d.chain_id,"api_base":d.api_base,"routes":routes})
+}
+
+/// A source-bound partition only; it grants neither a receipt nor a FINAL order.
+#[derive(Clone,PartialEq,Eq)]
+pub(in crate::service::predict_fun::account) struct IncidentHistory {
+    pub(in crate::service::predict_fun::account) first_visible: Option<String>,
+    pub(in crate::service::predict_fun::account) input_sha: String,
+    pub(in crate::service::predict_fun::account) batch: Value,
+}
+
+impl IncidentHistory {
+    /// Expiration only ends executability. It cannot establish absence of earlier fills.
+    pub(in crate::service::predict_fun::account) fn check_execution_boundary(
+        &self, timestamp: U256, now: DateTime<Utc>,
+    ) -> Result<(),Refusal> {
+        let order = &self.batch["A"];
+        let expiry = utc(&order["expires_at"])?;
+        if expiry.timestamp() <= 0 || expiry.timestamp_subsec_nanos() != 0
+            || timestamp <= U256::from(expiry.timestamp() as u64)
+            || timestamp > U256::from(now.timestamp().max(0) as u64)
+            || order.get("removal_locked_until") != Some(&Value::Null)
+            || order["known_execution"] != json!([]) || order["accounting"]["loss_latched"] != false {
+            return Err(Refusal::UnknownOccupancy);
+        }
+        Ok(())
+    }
+}
+
+fn check_review_binding(batch: &Value, started: &Value, events: &[Value]) -> Result<(),Refusal> {
+    let producer=&batch["producer"];
+    exact(producer,&["candidate_identity","reader_sha256","artifacts_sha256"])?;
+    digest(&producer["reader_sha256"])?;
+    let sources=&batch["sources"];
+    if producer["candidate_identity"]!=started["candidate_identity"] || producer["artifacts_sha256"]!=sources[13]["sha256"]
+        || batch["route"]!=incident_route(&crate::service::predict_fun::MAINNET) {
+        return Err(Refusal::ApprovalDrift);
+    }
+    let reads=batch["reads"].as_array().filter(|rows|rows.len()==2).ok_or(Refusal::ApprovalDrift)?;
+    let contribution_sha=recovery_sha(&batch["contributions"])?;
+    for (index,read) in reads.iter().enumerate() {
+        exact(read,&["started_at","finished_at","raw_sha256","business_facts_sha256","contributions_sha256"])?;
+        digest(&read["business_facts_sha256"])?;
+        if read["raw_sha256"]!=sources[8+index*2]["sha256"] || read["contributions_sha256"]!=contribution_sha
+            || utc(&read["started_at"])? >= utc(&read["finished_at"])? {
+            return Err(Refusal::ApprovalDrift);
+        }
+    }
+    let event=events.get(81).ok_or(Refusal::ApprovalDrift)?;
+    if utc(&reads[0]["finished_at"])? >= utc(&reads[1]["started_at"])?
+        // Reservation follows observe and precedes verify; dispatch is later.
+        || utc(&reads[0]["finished_at"])? > utc(&started["started_at"])?
+        || utc(&reads[1]["started_at"])? < utc(&started["started_at"])?
+        || utc(&reads[1]["finished_at"])? > utc(&events[0]["event_time"])?
+        || reads[0]["started_at"] != "2026-12-08T15:28:29.295Z" || reads[0]["finished_at"] != "2026-12-08T15:30:02.080Z"
+        || reads[1]["started_at"] != "2026-12-08T15:30:02.747Z" || reads[1]["finished_at"] != "2026-12-08T15:31:21.810Z"
+        || reads[0]["business_facts_sha256"]!=reads[1]["business_facts_sha256"]
+        || batch["cut"]!=json!({"accepted_seq":82,"event_time":event["event_time"],
+            "accounting":event["accounting"],"read_finished_at":reads[1]["finished_at"]}) {
+        return Err(Refusal::ApprovalDrift);
+    }
+    Ok(())
+}
+
+/// Compare the independent declaration and event reconstruction, never a prefix by count alone.
+pub(in crate::service::predict_fun::account) fn check_incident_partition(
+    batch: &Value, historical: &[String], declared: &[String], unresolved: &Value,
+) -> Result<(), Refusal> {
+    let [incident] = unresolved.as_array().ok_or(Refusal::ApprovalDrift)?.as_slice() else {
+        return Err(Refusal::ApprovalDrift);
+    };
+    let (last, prefix) = declared.split_last().ok_or(Refusal::ApprovalDrift)?;
+    if historical.len() != 50 || historical != prefix || batch["H"] != json!(historical)
+        || batch["D"] != json!(declared) || batch["A"] != *incident
+        || incident["signed_hash"] != last.as_str() || incident["send_permit_seq"] != 87
+        || incident["known_execution"] != json!([]) || incident["accounting"]["loss_latched"] != false {
+        return Err(Refusal::ApprovalDrift);
+    }
+    let mut seen = std::collections::HashSet::new();
+    for hash in declared {
+        super::super::validate_order_hash(hash).map_err(|_| Refusal::ApprovalDrift)?;
+        if !seen.insert(hash.to_ascii_lowercase()) { return Err(Refusal::ApprovalDrift); }
+    }
+    Ok(())
+}
+
+/// Recheck the two historical Q1 groups without attributing token balances to individual orders.
+pub(in crate::service::predict_fun::account) fn check_historical_contributions(
+    contributions: &Value,
+) -> Result<(), Refusal> {
+    exact(contributions, &["settled_zero", "retired_history_claims"])?;
+    let mut seen = std::collections::HashSet::new();
+    for (key, count) in [("settled_zero", 27), ("retired_history_claims", 13)] {
+        let rows = contributions[key].as_array().filter(|rows| rows.len() == count)
+            .ok_or(Refusal::ApprovalDrift)?;
+        let mut keys = vec!["token", "market_id", "condition_id", "yes_token", "no_token",
+            "inventory_atoms", "chain_inventory_atoms", "oracle_status", "trading_status",
+            "outcome_status", "payout_millionths"];
+        let claimed = key == "retired_history_claims";
+        if claimed { keys.push("claim_atoms"); }
+        let mut previous = None;
+        for row in rows {
+            exact(row, &keys)?;
+            let token = decimal(&row["token"])?;
+            let yes = decimal(&row["yes_token"])?;
+            let no = decimal(&row["no_token"])?;
+            let quantity = decimal(&row["inventory_atoms"])?;
+            let chain = decimal(&row["chain_inventory_atoms"])?;
+            let payout = row["payout_millionths"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+            let condition = row["condition_id"].as_str().and_then(|v| v.strip_prefix("0x"))
+                .ok_or(Refusal::ApprovalDrift)?;
+            if previous.is_some_and(|value| value >= token) || !seen.insert(token)
+                || yes == no || (token != yes && token != no) || quantity.is_zero()
+                || !valid_digest(condition) || condition.bytes().all(|byte| byte == b'0')
+                || row["market_id"].as_u64().unwrap_or_default() == 0
+                || row["oracle_status"] != "RESOLVED" || row["trading_status"] != "CLOSED"
+                || !matches!(row["outcome_status"].as_str(), Some("WON" | "LOST")) {
+                return Err(Refusal::ApprovalDrift);
+            }
+            previous = Some(token);
+            if claimed {
+                let expected = match payout {
+                    500000 => quantity / U256::from(2),
+                    1000000 if row["outcome_status"] == "WON" => quantity,
+                    _ => return Err(Refusal::ApprovalDrift),
+                };
+                if !chain.is_zero() || decimal(&row["claim_atoms"])? != expected {
+                    return Err(Refusal::ApprovalDrift);
+                }
+            } else if payout != 0 || row["outcome_status"] != "LOST" || (!chain.is_zero() && chain != quantity) {
+                return Err(Refusal::ApprovalDrift);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl ValidatedCurrentTakeover {
@@ -160,7 +371,12 @@ impl ValidatedCurrentTakeover {
         exact(input, &["schema_version", "safety_facts_sha256", "binding", "candidate_identity",
             "predecessor", "source_root", "sources", "accepted_seq", "unresolved"])?;
 
-        if input["schema_version"] != "btc5m-unknown-recovery-input/1"
+        let read_only = self.safety["schema_version"] == "btc5m-restart-safety-facts/4";
+        if read_only && (self.incident_final.is_some() != expected_business.is_some()
+            || self.incident_final.as_ref().is_some_and(|outer| outer["recovery_input"] != *input
+                || Some(&outer["recovery_facts_sha256"]) != expected_business)) { return Err(Refusal::ApprovalDrift); }
+        let version = if read_only { "btc5m-unknown-recovery-input/2" } else { "btc5m-unknown-recovery-input/1" };
+        if input["schema_version"] != version
             || recovery_canonical(input)?.len() > 32768 || input["binding"] != self.binding
             || input["safety_facts_sha256"] != recovery_sha(&self.safety)? {
             return Err(Refusal::ApprovalDrift);
@@ -186,6 +402,14 @@ impl ValidatedCurrentTakeover {
         let files = candidate["files"].as_object().filter(|files| !files.is_empty()).ok_or(Refusal::ApprovalDrift)?;
         for (path, sha) in files { recovery_path(path)?; digest(sha)?; }
         recovery_path(input["source_root"].as_str().ok_or(Refusal::ApprovalDrift)?)?;
+        if read_only {
+            let approval = &self.safety["read_approval"];
+            if approval["pre_read_identity_sha256"] != sha256_hex(&old_recovery_source_canonical(candidate)?)
+                || approval["source_root"] != input["source_root"]
+                || approval["old_guard_sha256"] != predecessor["old_guard_sha256"] {
+                return Err(Refusal::ApprovalDrift);
+            }
+        }
         let sources = input["sources"].as_array().filter(|sources| sources.len() == 8).ok_or(Refusal::ApprovalDrift)?;
 
         let mut roles = std::collections::HashSet::new();
@@ -210,13 +434,149 @@ impl ValidatedCurrentTakeover {
     pub(in crate::service::predict_fun::account) fn recovery(&self) -> Option<&RecoveryBinding> { self.recovery.as_ref() }
     pub(in crate::service::predict_fun::account) fn safety(&self) -> &Value { &self.safety }
 
+    /// Verify S4's reopened 08/20 bytes and the received C, not caller-asserted equality.
+    /// This does not qualify the batch, read a guard DB, or grant startup authority.
+    pub(in crate::service::predict_fun::account) fn check_read_approval_sources(
+        &self, sources: &std::collections::BTreeMap<String, Vec<u8>>,
+    ) -> Result<Value, Refusal> {
+        if self.safety["schema_version"] != "btc5m-restart-safety-facts/4" { return Err(Refusal::ApprovalDrift); }
+        check_read_approval(&self.safety, &self.binding)?;
+        let recovery = self.recovery.as_ref().ok_or(Refusal::ApprovalDrift)?;
+        let input = &recovery.input;
+        let root = input["source_root"].as_str().ok_or(Refusal::ApprovalDrift)?;
+        let approval = &self.safety["read_approval"];
+        if input["schema_version"] != "btc5m-unknown-recovery-input/2"
+            || input["binding"] != self.binding || input["safety_facts_sha256"] != recovery_sha(&self.safety)?
+            || approval["pre_read_identity_sha256"] != sha256_hex(&old_recovery_source_canonical(&input["candidate_identity"])?)
+            || approval["source_root"] != root || approval["old_guard_sha256"] != input["predecessor"]["old_guard_sha256"] {
+            return Err(Refusal::ApprovalDrift);
+        }
+        for row in input["sources"].as_array().ok_or(Refusal::ApprovalDrift)? {
+            let role = row["role"].as_str().ok_or(Refusal::ApprovalDrift)?;
+            let bytes = sources.get(role).ok_or(Refusal::ApprovalDrift)?;
+            let path = row["path"].as_str().ok_or(Refusal::ApprovalDrift)?;
+            let limit = if ["live_context","ended","old_activation"].contains(&role) { 65536 } else { 1048576 };
+            if bytes.len() > limit || sources.get(path) != Some(bytes) || sha256_hex(bytes) != row["sha256"] {
+                return Err(Refusal::ApprovalDrift);
+            }
+        }
+        for row in self.safety["source_evidence_sha256"].as_array().ok_or(Refusal::ApprovalDrift)? {
+            let path = format!("{root}/{}", row["path"].as_str().ok_or(Refusal::ApprovalDrift)?);
+            let bytes = sources.get(&path).ok_or(Refusal::ApprovalDrift)?;
+            let limit = if row["path"] == "old-activation.json" { 65536 } else { 1048576 };
+            if bytes.len() > limit || sha256_hex(bytes) != row["sha256"] { return Err(Refusal::ApprovalDrift); }
+        }
+        let activation = sources.get(&format!("{root}/old-activation.json")).ok_or(Refusal::ApprovalDrift)?;
+        let activation_row = input["sources"].as_array().ok_or(Refusal::ApprovalDrift)?.iter()
+            .find(|row| row["role"] == "old_activation").ok_or(Refusal::ApprovalDrift)?;
+        if activation_row["path"] != format!("{root}/old-activation.json")
+            || sources.get("old_activation") != Some(activation)
+            || sha256_hex(activation) != self.safety["old_activation_sha256"] {
+            return Err(Refusal::ApprovalDrift);
+        }
+        let operator = sources.get(&format!("{root}/operator.json")).ok_or(Refusal::ApprovalDrift)?;
+        let text = std::str::from_utf8(operator).map_err(|_| Refusal::ApprovalDrift)?;
+        let operator = crate::config::run_parameters::strict_value(text).map_err(|_| Refusal::ApprovalDrift)?;
+        exact(&operator, &["read_approval","batch"])?;
+        if operator["read_approval"] != *approval || recovery_sha(&operator["batch"])? != approval["batch_sha256"]
+            || recovery_canonical(&operator)? != text.as_bytes() {
+            return Err(Refusal::ApprovalDrift);
+        }
+        Ok(operator["batch"].clone())
+    }
+
+    /// 01–07 are direct reads; 09–19 are bound by the independent review, never reopened here.
+    pub(in crate::service::predict_fun::account) fn check_batch_sources(
+        &self, batch: &Value, sources: &std::collections::BTreeMap<String, Vec<u8>>,
+    )
+        -> Result<(), Refusal> {
+        exact(batch, &["old_target", "producer", "account_identity", "deployment_id", "asset", "route",
+            "sources", "reads", "H", "contributions", "cut", "D", "A"])?;
+        let input = &self.recovery.as_ref().ok_or(Refusal::ApprovalDrift)?.input;
+        let old = &batch["old_target"];
+        exact(old, &OLD[..4])?;
+        if OLD[..4].iter().any(|key| old[*key] != self.safety[*key])
+            || ["account_identity", "deployment_id", "asset"].iter().any(|key| batch[*key] != self.safety[*key])
+            || old["old_run_id"] != "btc5m-live-20261208-232827" || input["accepted_seq"] != 87 {
+            return Err(Refusal::ApprovalDrift);
+        }
+        let base = "2026-12-08-btc5m-controlled-paper/evidence";
+        let run = "btc5m-live-20261208-232827";
+        let launch = format!("{base}/launch-attempts/{run}");
+        let paths = [
+            format!("{base}/{run}/started.json"), format!("{base}/{run}/public-config.json"),
+            format!("{base}/{run}/live-context.json"), format!("{base}/{run}/ended.json"),
+            format!("{base}/{run}/events.jsonl"), format!("{base}/{run}/stop-output.json"),
+            format!("{base}/232827-root-cause-reviewed-source-pins.json"),
+            format!("{launch}/account-read-config.json"), format!("{launch}/reconciliation-pass-1.json"),
+            format!("{launch}/attempt-reserved.json"), format!("{launch}/reconciliation-pass-2.json"),
+            format!("{launch}/reconciliation.json"), format!("{base}/{run}-takeover/monitor-153204624408.json"),
+            "2026-12-08-btc5m-reusable-restart/evidence/artifacts.json".to_owned(),
+            format!("{launch}/launch-dispatch.json"), format!("{launch}/barrier-before-rotation.json"),
+            format!("{launch}/superseded-activation.json"), format!("{launch}/barrier-rotation.json"),
+        ];
+        let rows = batch["sources"].as_array().filter(|rows| rows.len() == paths.len())
+            .ok_or(Refusal::ApprovalDrift)?;
+        let root = input["source_root"].as_str().ok_or(Refusal::ApprovalDrift)?;
+        let direct = input["sources"].as_array().ok_or(Refusal::ApprovalDrift)?;
+        let mut total = 0u64;
+        for name in ["old-activation.json", "operator.json"] {
+            let path = format!("{root}/{name}");
+            recovery_path(&path)?;
+            total += sources.get(&path).ok_or(Refusal::ApprovalDrift)?.len() as u64;
+        }
+        let mut roles = std::collections::HashSet::new();
+        let direct_roles = ["started", "public_config", "live_context", "ended", "events", "stop_output", "source_pins"];
+        for (index, (row, path)) in rows.iter().zip(paths).enumerate() {
+            exact(row, &["role", "path", "sha256", "bytes"])?;
+            digest(&row["sha256"])?;
+            let role = row["role"].as_str().filter(|s| !s.is_empty()).ok_or(Refusal::ApprovalDrift)?;
+            let length = row["bytes"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+            let limit = match index {
+                1 | 7 | 13 => 131072,
+                2 | 3 | 9 | 14..=17 => 65536,
+                _ => 1048576,
+            };
+            if row["path"] != path || !roles.insert(role) || !(1..=limit).contains(&length) {
+                return Err(Refusal::ApprovalDrift);
+            }
+            total = total.checked_add(length).filter(|sum| *sum <= 4194304).ok_or(Refusal::ApprovalDrift)?;
+            if let Some(expected) = direct_roles.get(index) {
+                if role != *expected { return Err(Refusal::ApprovalDrift); }
+                let source = direct.iter().find(|source| source["role"] == role).ok_or(Refusal::ApprovalDrift)?;
+                if source["path"] != path || source["sha256"] != row["sha256"]
+                    || sources.get(&path).is_none_or(|bytes| bytes.len() as u64 != length) {
+                    return Err(Refusal::ApprovalDrift);
+                }
+            }
+        }
+        let reviewed = ["account-read-config.json", "reconciliation-pass-1.json", "attempt-reserved.json",
+            "reconciliation-pass-2.json", "reconciliation.json", "monitor", "artifacts", "launch-dispatch.json",
+            "barrier-before-rotation.json", "superseded-activation.json", "barrier-rotation.json"];
+        let lengths = [2415,49501,1155,49416,38107,4253,18720,5835,628,1068,130];
+        for ((row,role),length) in rows[7..].iter().zip(reviewed).zip(lengths) {
+            if row["role"]!=role || row["bytes"]!=length { return Err(Refusal::ApprovalDrift); }
+        }
+        if rows[12]["sha256"] != "586d46d31b8a1eb20940d6cbb2f528a403c9ba0cd667a2281e1a12736fedbe9d"
+            || rows[13]["sha256"] != "d37bcc7890cf362becd47b45bf11685ce802a3afce96e77a9515b6d0e963ef5d" {
+            return Err(Refusal::ApprovalDrift);
+        }
+        Ok(())
+    }
+
     /// Re-derive the bounded predecessor facts from reopened, raw source bytes.
     /// The guard digest remains a locked Python/CAS fact, not a claimed DB read here.
     pub(in crate::service::predict_fun::account) fn check_recovery_sources(
         &self, sources: &std::collections::BTreeMap<String, Vec<u8>>,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Option<IncidentHistory>, Refusal> {
         let binding = self.recovery.as_ref().ok_or(Refusal::ApprovalDrift)?;
         let input = &binding.input;
+        let read_only = self.safety["schema_version"] == "btc5m-restart-safety-facts/4";
+        let batch = if read_only {
+            let batch = self.check_read_approval_sources(sources)?;
+            self.check_batch_sources(&batch, sources)?;
+            Some(batch)
+        } else { None };
         let parse = |bytes: &[u8]| -> Result<Value, Refusal> {
             let text = std::str::from_utf8(bytes).map_err(|_| Refusal::ApprovalDrift)?;
             crate::config::run_parameters::strict_value(text).map_err(|_| Refusal::ApprovalDrift)
@@ -356,15 +716,148 @@ impl ValidatedCurrentTakeover {
         if json!(declared) != self.safety["declared_orders"] || unresolved != input["unresolved"] {
             return Err(Refusal::ApprovalDrift);
         }
+        if let Some(batch) = batch {
+
+            check_incident_partition(&batch, &historical, &declared, &unresolved)?;
+            check_historical_contributions(&batch["contributions"])?;
+            check_review_binding(&batch,&started,&events)?;
+            return Ok(Some(IncidentHistory { input_sha: recovery_sha(input)?, batch, first_visible: None }));
+        }
+        Ok(None)
+    }
+
+    pub(in crate::service::predict_fun::account) fn incident_final(&self) -> Option<&Value> {
+        self.incident_final.as_ref()
+    }
+
+    /// A single declaration covers both known facts and bounded residual risk.
+    /// It is never a replacement for a missing native read or an authority lookup.
+    pub(in crate::service::predict_fun::account) fn check_confirmation(
+        &self, confirmation: &Value, permission: &Value, first_sha: &str,
+        finished: DateTime<Utc>, changes: &Value, now: DateTime<Utc>,
+    ) -> Result<(),Refusal> {
+        let outer = self.incident_final().ok_or(Refusal::ApprovalDrift)?;
+        let input = &self.recovery().ok_or(Refusal::ApprovalDrift)?.input;
+        let read = &self.safety["read_approval"];
+        exact(confirmation,&["subject","authority_ref","binding","input_sha256","first_read_sha256",
+            "facts_sha256","cash_atoms","budget_atoms","loss_policy","known_operations","no_known_obligations",
+            "accepted_risks","confirmed_at","expires_at"])?;
+        exact(permission,&["subject","authority_ref","binding","input_sha256","first_read_sha256",
+            "confirmation_sha256","scope","not_before","expires_at"])?;
+        for item in [confirmation,permission] {
+            id(&item["subject"])?;
+            id(&item["authority_ref"])?;
+            digest(&item["first_read_sha256"])?;
+            if item["binding"] != self.binding || item["input_sha256"] != recovery_sha(input)?
+                || item["first_read_sha256"] != first_sha { return Err(Refusal::ApprovalDrift); }
+            if now >= utc(&item["expires_at"])? { return Err(Refusal::ApprovalExpired); }
+        }
+        let confirmed = utc(&confirmation["confirmed_at"])?;
+        let authorized = utc(&permission["not_before"])?;
+        let start = utc(&outer["started_at"])?;
+        self.check_time(now)?;
+        if finished < utc(&read["not_before"])? || finished > confirmed || confirmed > authorized
+            || authorized > start || start > now || now >= utc(&outer["deadline_at"])? {
+            return Err(Refusal::ApprovalExpired);
+        }
+        if confirmation["facts_sha256"] != outer["recovery_facts_sha256"]
+            || ["cash_atoms","budget_atoms","loss_policy"].iter().any(|k|confirmation[*k]!=outer[*k])
+            || !changes.is_array() || confirmation["known_operations"] != *changes
+            || confirmation["no_known_obligations"] != true
+            || permission["scope"] != "ONE_FINAL_VERIFY_AND_SINGLE_DISPATCH"
+            || permission["confirmation_sha256"] != outer["confirmation_sha256"]
+            || recovery_sha(confirmation)? != outer["confirmation_sha256"]
+            || recovery_sha(permission)? != outer["launch_permission_sha256"] {
+            return Err(Refusal::ApprovalDrift);
+        }
+        let risks = &confirmation["accepted_risks"];
+        if risks != &json!({"account_identity":self.safety["account_identity"],"batch_sha256":read["batch_sha256"],
+            "risk_window_id":self.binding["risk_window_id"],"window_only":true,"not_exhaustive":true,
+            "nonzero_loss_possible":true,"reserve_and_stop_not_loss_caps":true,"stop_and_escalate":true,
+            "available_discrepancy":"REDUCED_SPENDABLE","hidden_freeze_or_settlement":"FUNDS_UNAVAILABLE",
+            "late_h_a_fill_fee_or_settlement":"CASH_OR_INVENTORY_CHANGE"}) {
+            return Err(Refusal::ApprovalDrift);
+        }
+        Ok(())
+    }
+
+    /// Validate the embedded first-slot details, not just a caller's result hashes.
+    pub(in crate::service::predict_fun::account) fn check_first_preparation(
+        &self, first:&Value, attempt:&Value, proof:&IncidentHistory,
+    ) -> Result<(),Refusal> {
+        let outer=self.incident_final().ok_or(Refusal::ApprovalDrift)?;
+        let prep=&first["restart_preparation"];
+        let record=&attempt["restart_preparation"];
+        exact(prep,&["schema_version","phase","approval_cash_checked","intent_sha256","context_sha256",
+            "safety_facts_sha256","current_takeover_facts","current_takeover_facts_sha256","recovery_result",
+            "recovery_result_sha256","business_facts","observation_evidence"])?;
+        exact(record,&["schema_version","intent_sha256","context_sha256","safety_facts_sha256","source_evidence_sha256",
+            "first_read_sha256","current_takeover_facts_sha256","candidate_identity","old_guard_sha256","old_activation_sha256",
+            "recovery_input_sha256","recovery_facts_sha256","recovery_result_sha256","confirmation_sha256",
+            "launch_permission_sha256","confirmation_file"])?;
+        exact(&record["confirmation_file"],&["dev","ino"])?;
+        let partition: Vec<_> = proof.batch["D"].as_array().ok_or(Refusal::ApprovalDrift)?
+            .iter().enumerate().map(|(index,hash)| json!([hash,if index<50 {"H"} else {"A"}])).collect();
+        let business=&prep["business_facts"];
+        let evidence=&prep["observation_evidence"];
+        let result=&prep["recovery_result"];
+        let facts=&prep["current_takeover_facts"];
+        let context=json!({"kind":"btc5m-startup-observation/4","intent_sha256":self.safety["read_approval"]["intent_sha256"],
+            "binding":self.binding,"safety_facts":self.safety,"safety_facts_sha256":recovery_sha(&self.safety)?,
+            "recovery_input":outer["recovery_input"]});
+        if attempt["run_id"]!=self.run() || attempt["automatic_retry"]!=false || attempt["maximum_controller_invocations"]!=1
+            || record["old_guard_sha256"]!=self.safety["read_approval"]["old_guard_sha256"]
+            || record["source_evidence_sha256"]!=self.safety["source_evidence_sha256"]
+            || ["old_activation_sha256","candidate_identity","recovery_input_sha256","recovery_facts_sha256",
+                "confirmation_sha256","launch_permission_sha256","current_takeover_facts_sha256"].iter().any(|k|record[*k]!=outer[*k])
+            || ["schema_version","intent_sha256","context_sha256","safety_facts_sha256","current_takeover_facts_sha256",
+                "recovery_result_sha256"].iter().any(|k|record[*k]!=prep[*k])
+            || prep["schema_version"]!="btc5m-unknown-recovery-preparation/2" || prep["phase"]!="OBSERVATION"
+            || prep["approval_cash_checked"]!=false || prep["intent_sha256"]!=context["intent_sha256"]
+            || prep["context_sha256"]!=recovery_sha(&context)? || prep["safety_facts_sha256"]!=context["safety_facts_sha256"]
+            || recovery_canonical(prep)?.len()>65536 || recovery_canonical(&context)?.len()>65536
+            || recovery_canonical(result)?.len()>4096 || recovery_canonical(business)?.len()>32768
+            || recovery_canonical(evidence)?.len()>32768 || first["account"]["pagination_complete"]!=true
+            || first["reconciliation"]["complete"]!=true || first["reconciliation"]["positions_match_history"]!=true
+            || first["reconciliation"]["declared_orders"]!=proof.batch["D"]
+            || first["account"]["collateral_atoms"]!=outer["cash_atoms"]
+            || facts["account_facts"]["collateral_atoms"]!=outer["cash_atoms"]
+            || self.facts(facts["account_facts"].clone())? != *facts || recovery_sha(facts)?!=prep["current_takeover_facts_sha256"] {
+            return Err(Refusal::ApprovalDrift);
+        }
+        self.check_recovery_facts(business)?;
+        exact(evidence,&["schema_version","phase","input_sha256","business_facts_sha256","interval","block","requests","watermarks","sources"])?;
+        if evidence["schema_version"]!="btc5m-unknown-recovery-observation/2" || evidence["phase"]!="OBSERVATION"
+            || evidence["input_sha256"]!=proof.input_sha || evidence["business_facts_sha256"]!=recovery_sha(business)?
+            || business["partition_sha256"]!=recovery_sha(&json!(partition))?
+            || business["contributions_sha256"]!=recovery_sha(&proof.batch["contributions"])?
+            || business["current_takeover_facts_sha256"]!=recovery_sha(facts)?
+            || result!=&json!({"schema_version":"btc5m-unknown-recovery-result/2","input_sha256":proof.input_sha,
+                "business_facts_sha256":recovery_sha(business)?,"current_takeover_facts_sha256":recovery_sha(facts)?,
+                "observation_evidence_sha256":recovery_sha(evidence)?}) || recovery_sha(result)?!=prep["recovery_result_sha256"] {
+            return Err(Refusal::ApprovalDrift);
+        }
         Ok(())
     }
 
     /// Check the newly computed stable S before publishing a receipt or seed facts.
     pub(in crate::service::predict_fun::account) fn check_recovery_facts(&self, business: &Value) -> Result<(), Refusal> {
         let recovery = self.recovery.as_ref().ok_or(Refusal::ApprovalDrift)?;
-        exact(business, &["schema_version", "input_sha256", "orders", "current_takeover_facts_sha256"])?;
-        if business["schema_version"] != "btc5m-unknown-recovery-business/1"
-            || business["input_sha256"] != recovery_sha(&recovery.input)?
+        if self.safety["schema_version"] == "btc5m-restart-safety-facts/4" {
+            exact(business,&["schema_version","input_sha256","current_takeover_facts_sha256","partition_sha256",
+                "contributions_sha256","incident","visible_sha256","coverage","changes"])?;
+            for key in ["partition_sha256","contributions_sha256","visible_sha256","current_takeover_facts_sha256"] { digest(&business[key])?; }
+            if business["schema_version"]!="btc5m-unknown-recovery-business/2" || !business["changes"].is_array()
+                || business["coverage"].as_object().is_none_or(|v|v.is_empty())
+                || business["incident"]!=json!({"constraints_sha256":recovery_sha(&recovery.input["unresolved"][0])?,
+                    "status":"UNKNOWN","execution_boundary_passed":true,"historical_writeoff":true}) {
+                return Err(Refusal::ApprovalDrift);
+            }
+        } else {
+            exact(business, &["schema_version", "input_sha256", "orders", "current_takeover_facts_sha256"])?;
+            if business["schema_version"] != "btc5m-unknown-recovery-business/1" { return Err(Refusal::ApprovalDrift); }
+        }
+        if business["input_sha256"] != recovery_sha(&recovery.input)?
             || recovery.expected_business_sha256.as_ref().is_some_and(|expected|
                 recovery_sha(business).as_ref() != Ok(expected)) { return Err(Refusal::ApprovalDrift); }
         Ok(())
@@ -386,8 +879,12 @@ impl ValidatedCurrentTakeover {
     fn check_time(&self, now: DateTime<Utc>) -> Result<(), Refusal> {
         let before = utc(&self.safety["not_before"])?;
         let expires = utc(&self.safety["expires_at"])?;
-        let confirmed = utc(&self.safety["operator_confirmation"]["confirmed_at"])?;
-        if before > confirmed || confirmed > now || now >= expires { return Err(Refusal::ApprovalExpired); }
+        if self.safety["schema_version"] == "btc5m-restart-safety-facts/4" {
+            if now < before || now >= expires { return Err(Refusal::ApprovalExpired); }
+        } else {
+            let confirmed = utc(&self.safety["operator_confirmation"]["confirmed_at"])?;
+            if before > confirmed || confirmed > now || now >= expires { return Err(Refusal::ApprovalExpired); }
+        }
         Ok(())
     }
     pub(in crate::service::predict_fun::account) fn check_identity(&self, identity: &AccountIdentity, now: DateTime<Utc>) -> Result<(), Refusal> {
@@ -407,8 +904,11 @@ impl ValidatedCurrentTakeover {
     pub(in crate::service::predict_fun::account) fn facts(&self, account: Value) -> Result<Value, Refusal> {
         let mut old = json!({});
         for key in OLD { old[*key] = self.safety[*key].clone(); }
+        let safety_sha = if self.safety["schema_version"] == "btc5m-restart-safety-facts/4" {
+            recovery_sha(&self.safety)?
+        } else { sha256_hex(&canonical_lf(&self.safety)?) };
         let facts = json!({"schema_version":"btc5m-current-takeover-facts/1", "binding":self.binding,
-            "old_target":old, "safety_facts_sha256":sha256_hex(&canonical_lf(&self.safety)?), "account_facts":account});
+            "old_target":old, "safety_facts_sha256":safety_sha, "account_facts":account});
         let bytes = canonical_lf(&facts)?;
         if bytes.len() > 32768 { return Err(Refusal::ApprovalDrift); }
         if let Phase::Final(expected) = &self.phase {
@@ -725,6 +1225,33 @@ pub(in crate::service::predict_fun::account) fn verify_recovery_producer(started
     Ok(digest)
 }
 
+/// Cross-check accepted producers before projecting any unresolved constraint.
+/// Explicit null removal is preserved; missing fields never compare as null.
+pub(in crate::service::predict_fun::account) fn check_prepared_permit(
+    prepared: &Value, permit: &Value,
+) -> Result<(), Refusal> {
+    for key in ["run_id", "risk_window_id", "market_id", "token"] {
+        if prepared.get(key).is_none() || prepared[key].is_null() || prepared.get(key) != permit.get(key) {
+            return Err(Refusal::ApprovalDrift);
+        }
+    }
+    let prepared_payload = prepared["payload"].as_object().ok_or(Refusal::ApprovalDrift)?;
+    let permit_payload = permit["payload"].as_object().ok_or(Refusal::ApprovalDrift)?;
+    for key in ["candidate_id", "attempt_id", "signed_hash", "request_gross_atoms", "max_cash_atoms",
+        "min_net_shares_atoms", "expires_at", "removal_locked_until"] {
+        if !prepared_payload.contains_key(key) || prepared_payload.get(key) != permit_payload.get(key)
+            || (key != "removal_locked_until" && prepared_payload[key].is_null()) {
+            return Err(Refusal::ApprovalDrift);
+        }
+    }
+    let prepared_seq = prepared["event_seq"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+    let permit_seq = permit["event_seq"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+    if prepared_seq == 0 || prepared_seq >= permit_seq || utc(&prepared["event_time"])? > utc(&permit["event_time"])? {
+        return Err(Refusal::ApprovalDrift);
+    }
+    Ok(())
+}
+
 /// Finite accepted-bound joins and rejected diagnostic reconstruction.
 /// Python still owns the full LiveRelations replay; this is not another state engine.
 pub(in crate::service::predict_fun::account) fn derive_recovery_constraints(
@@ -848,9 +1375,10 @@ pub(in crate::service::predict_fun::account) fn derive_recovery_constraints(
         if closed.contains(&attempt) { continue; }
         let prepared = *prepared.get(&attempt).ok_or(Refusal::ApprovalDrift)?;
         let permit = *permits.get(&attempt).ok_or(Refusal::ApprovalDrift)?;
-        if latest["payload"]["signed_hash"] != permit["payload"]["signed_hash"]
-            || prepared["payload"]["signed_hash"] != permit["payload"]["signed_hash"]
-            || bound_keys.iter().any(|key| prepared["payload"][*key] != permit["payload"][*key]) { return Err(Refusal::ApprovalDrift); }
+        check_prepared_permit(prepared, permit)?;
+        if latest["payload"]["signed_hash"] != permit["payload"]["signed_hash"] {
+            return Err(Refusal::ApprovalDrift);
+        }
         let mut row = json!({"candidate_id":permit["payload"]["candidate_id"],"attempt_id":permit["payload"]["attempt_id"],
             "signed_hash":permit["payload"]["signed_hash"],"market_id":permit["market_id"],"token":permit["token"],
             "prepared_seq":prepared["event_seq"],"send_permit_seq":permit["event_seq"],

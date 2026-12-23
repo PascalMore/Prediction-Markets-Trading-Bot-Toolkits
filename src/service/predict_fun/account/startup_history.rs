@@ -4,6 +4,8 @@ use crate::models::Side;
 use crate::service::predict_fun::{decimal_to_wei_exact, ApiMatch, ApiOrderData};
 use crate::service::venue::{AttemptRecord, ExecutionSnapshot, OrderIdentity, Submission};
 use super::manual_restart_1d6a::current_takeover::{RecoveryConstraints, check_recovery_bound, check_recovery_execution};
+use super::manual_restart_1d6a::current_takeover::{IncidentHistory, recovery_sha};
+use super::runtime_claims::current_takeover::{context_request, verified_sources};
 
 /// Slot-local verified records, never a serializable permit or cross-slot cache.
 pub(in crate::service::predict_fun::account) struct RecoveryOrder {
@@ -17,6 +19,7 @@ pub(in crate::service::predict_fun::account) struct RecoveryOrder {
 #[derive(Default)]
 pub(in crate::service::predict_fun) struct StartupHistory {
     scope: Option<HistoryScope>,
+    incident_input: Option<String>,
     pending: Option<ClearedHistory>,
     committed: Option<ClearedHistory>,
     conflict: bool,
@@ -78,6 +81,7 @@ impl MarketBinding {
 /// Account-owned leg only; exact numbers and absent fees stay distinct.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct EconomicLeg {
+    counterparties: Vec<String>,
     market: MarketBinding,
     hash: String,
     signer: String,
@@ -92,10 +96,37 @@ struct EconomicLeg {
 }
 #[derive(Default)]
 pub(super) struct HistoryRead {
+    pub(super) incident: Option<IncidentHistory>,
     pub(super) totals: HashMap<String, U256>,
     legs: HashMap<String, Vec<EconomicLeg>>,
     pub(in crate::service::predict_fun::account) recovery_orders: Vec<RecoveryOrder>,
 }
+impl HistoryRead {
+    pub(super) fn matches_market(&self, trader: &PredictFunTrader, market: &ApiMarket) -> bool {
+        let binding = MarketBinding::new(trader, market);
+        self.legs.values().flatten().all(|leg| leg.market.id != market.id || leg.market == binding)
+    }
+
+    /// Preserve empty rows, multiplicity, payer and maker/taker role, not page order.
+    pub(super) fn visible_sha(&self) -> anyhow::Result<String> {
+        use serde_json::json;
+        let proof = self.incident.as_ref().ok_or_else(history_conflict)?;
+        if !self.recovery_orders.is_empty() { return Err(history_conflict()); }
+        let mut visible = Vec::new();
+        for hash in proof.batch["D"].as_array().ok_or_else(history_conflict)? {
+            let rows = self.legs.get(hash.as_str().ok_or_else(history_conflict)?).ok_or_else(history_conflict)?;
+            let values: Vec<_> = rows.iter().map(|leg|json!([
+                leg.market.id,leg.market.condition,leg.market.pair,leg.market.neg,leg.market.yield_bearing,
+                leg.market.exchange,leg.market.assets,leg.signer,leg.token,leg.quote,leg.amount.to_string(),
+                leg.price.to_string(),leg.fee.as_ref().map(|(kind,amount)|(kind,amount.to_string())),
+                leg.transaction,leg.executed,leg.maker,leg.counterparties
+            ])).collect();
+            visible.push(json!([hash,values]));
+        }
+        Ok(recovery_sha(&json!(visible))?)
+    }
+}
+
 #[derive(Clone)]
 struct ClearedToken {
     amount: U256,
@@ -104,10 +135,112 @@ struct ClearedToken {
 }
 #[derive(Clone)]
 struct ClearedHistory {
+    incident: Option<(IncidentHistory, HashMap<String, Vec<EconomicLeg>>)>,
     snapshot: AccountSnapshot,
     tokens: HashMap<String, ClearedToken>,
     orders: HashMap<String, (ProvenHistoryOrder, Vec<EconomicLeg>)>,
 }
+fn incident_error(reason: &'static str) -> VenueError {
+    VenueError::new(VenueErrorCode::ReconciliationRequired, "MATCHES", reason)
+}
+
+/// Necessary LEGACY checks only. A valid quote is not a settlement receipt.
+fn check_incident_fee(leg: &super::super::ApiLeg, maker: bool) -> anyhow::Result<()> {
+    let invalid = || incident_error("R28_LEG_FEE");
+    let fee = leg.fee.as_ref().ok_or_else(invalid)?;
+    let atoms = |raw: &str| {
+        if raw.is_empty() || !raw.bytes().all(|c| c.is_ascii_digit()) { return Err(invalid()); }
+        decimal_to_wei_exact(raw).map_err(|_| invalid())
+    };
+    let paid = atoms(&fee.amount)?;
+    let quantity = atoms(&leg.amount)?;
+    let price = atoms(&leg.price)?;
+    let unit = U256::from(crate::service::predict_fun::WEI);
+    if quantity.is_zero() || price.is_zero() || price > unit
+        || !matches!(leg.quote_type.as_str(), "Bid" | "Ask")
+        || !matches!(fee.fee_type.as_str(), "SHARES" | "COLLATERAL") {
+        return Err(invalid().into());
+    }
+    let valid = if maker {
+        paid.is_zero()
+    } else if leg.quote_type == "Bid" {
+        fee.fee_type == "SHARES" && paid <= quantity
+    } else {
+        use alloy_primitives::U512;
+        fee.fee_type == "COLLATERAL"
+            && U512::from(paid) <= U512::from(quantity) * U512::from(price) / U512::from(unit)
+    };
+    if !valid { return Err(invalid().into()); }
+    Ok(())
+}
+
+/// Project Q1 once. Visible matches are evidence, never an additional balance.
+fn incident_totals(proof: &IncidentHistory, legs: &HashMap<String,Vec<EconomicLeg>>)
+    -> anyhow::Result<HashMap<String,U256>> {
+    let batch = &proof.batch;
+    let mut totals = HashMap::new();
+    let mut markets = HashMap::new();
+    for group in ["settled_zero","retired_history_claims"] {
+        for row in batch["contributions"][group].as_array().ok_or_else(history_conflict)? {
+            let token = row["token"].as_str().ok_or_else(history_conflict)?;
+            let quantity = decimal_to_wei_exact(row["inventory_atoms"].as_str().ok_or_else(history_conflict)?)?;
+            if totals.insert(token.to_owned(),quantity).is_some() { return Err(history_conflict()); }
+            markets.insert(token,row);
+        }
+    }
+    let time = |value: &serde_json::Value| -> anyhow::Result<_> {
+        Ok(chrono::DateTime::parse_from_rfc3339(value.as_str().ok_or_else(history_conflict)?)?)
+    };
+    let first_end = time(&batch["reads"][0]["finished_at"])?;
+    let second_start = time(&batch["reads"][1]["started_at"])?;
+    let second_end = time(&batch["cut"]["read_finished_at"])?;
+    let accepted = time(&batch["cut"]["event_time"])?;
+    let mut visible = HashMap::new();
+    if legs.len()!=51 { return Err(history_conflict()); }
+    for hash in batch["D"].as_array().ok_or_else(history_conflict)? {
+        let rows = legs.get(hash.as_str().ok_or_else(history_conflict)?).ok_or_else(history_conflict)?;
+        if &batch["A"]["signed_hash"] == hash && !rows.is_empty() { return Err(history_conflict()); }
+        for leg in rows {
+            let row = markets.get(leg.token.as_str()).ok_or_else(history_conflict)?;
+            let tx = leg.transaction.as_deref().ok_or_else(history_conflict)?;
+            validate_order_hash(tx)?;
+            if rows[0].token != leg.token || rows[0].market != leg.market || rows[0].quote != leg.quote
+                || row["market_id"]!=leg.market.id || leg.market.pair.len()!=2
+                || row["yes_token"]!=leg.market.pair[0] || row["no_token"]!=leg.market.pair[1]
+                || leg.market.condition.is_none_or(|id| row["condition_id"]!=format!("{id:#x}"))
+            {
+                return Err(history_conflict());
+            }
+            // Neither read is a per-leg disclosure watermark. In particular, the
+            // later accounting event cannot extend the scope of either read.
+            let executed = chrono::DateTime::parse_from_rfc3339(&leg.executed)?;
+            if executed >= first_end {
+                let reason = if executed >= accepted { "R28_AT_OR_AFTER_ACCEPTED" }
+                    else if executed >= second_end { "R28_AFTER_DUAL_READ" }
+                    else if executed >= second_start { "R28_SECOND_READ_OVERLAP" }
+                    else if executed > first_end { "R28_BETWEEN_READS" }
+                    else { "R28_FIRST_READ_OVERLAP" };
+                return Err(incident_error(reason).into());
+            }
+            let (_, fee) = leg.fee.as_ref().ok_or_else(history_conflict)?;
+            let (side, inventory) = if leg.quote == "Bid" {
+                (Side::Buy, leg.amount.checked_sub(*fee).ok_or_else(history_conflict)?)
+            } else {
+                (Side::Sell, leg.amount)
+            };
+            add_history_total(&mut visible, &leg.token, side, inventory)?;
+        }
+    }
+    // Compare only represented tokens. Missing visibility is not evidence of zero;
+    // equality here cannot discharge the separate receipt/coverage gate.
+    for (token, (bought, sold)) in visible {
+        if bought.checked_sub(sold).as_ref() != totals.get(&token) {
+            return Err(incident_error("R28_VISIBLE_NET_DRIFT").into());
+        }
+    }
+    Ok(totals)
+}
+
 fn history_conflict() -> anyhow::Error {
     VenueError::new(
         VenueErrorCode::ReconciliationRequired,
@@ -117,6 +250,21 @@ fn history_conflict() -> anyhow::Error {
     .into()
 }
 impl PredictFunTrader {
+    fn incident_input(&self) -> anyhow::Result<Option<String>> {
+        let Some(request) = context_request(self).filter(|r| r.safety()["schema_version"] == "btc5m-restart-safety-facts/4") else {
+            return Ok(None);
+        };
+        let binding = request.recovery().ok_or_else(history_conflict)?;
+        Ok(Some(recovery_sha(&binding.input)?))
+    }
+
+    pub(super) fn incident_required(&self) -> anyhow::Result<bool> {
+        let input = self.incident_input()?;
+        let state = self.startup_history.read();
+        if state.incident_input != input { return Err(history_conflict()); }
+        Ok(input.is_some())
+    }
+
     pub(super) fn startup_proof_required(&self, run: &str, window: &str) -> anyhow::Result<bool> {
         self.check_history_scope()?;
         let state = self.startup_history.read();
@@ -157,8 +305,10 @@ impl PredictFunTrader {
             )
             .into());
         }
+        let incident_input = self.incident_input()?;
         *self.startup_history.write() = StartupHistory {
             scope: Some(self.history_scope(run, window)),
+            incident_input,
             ..Default::default()
         };
         self.history_proven.write().clear();
@@ -171,8 +321,11 @@ impl PredictFunTrader {
         snapshot: &AccountSnapshot,
     ) -> anyhow::Result<()> {
         let scope = self.history_scope(run, window);
-        let mut state = self.startup_history.write();
-        if state.conflict {
+        let input = self.incident_input()?;
+        let mut state = if input.is_some() {
+            self.startup_history.try_write().ok_or_else(history_conflict)?
+        } else { self.startup_history.write() };
+        if state.conflict || state.incident_input != input {
             return Err(history_conflict());
         }
         if state.scope.as_ref() != Some(&scope) {
@@ -192,7 +345,8 @@ impl PredictFunTrader {
                 "STARTUP_AUDIT",
             )
         })?;
-        if pending.snapshot != *snapshot || !snapshot.complete || !snapshot.positions_explained {
+        if pending.incident.as_ref().map(|(proof,_)| &proof.input_sha) != input.as_ref()
+            || pending.snapshot != *snapshot || !snapshot.complete || !snapshot.positions_explained {
             return Err(VenueError::new(
                 VenueErrorCode::ReconciliationRequired,
                 "startup_history",
@@ -269,7 +423,7 @@ impl PredictFunTrader {
             return Err(history_conflict());
         }
         if let Some(committed) = &state.committed {
-            if committed
+            if committed.incident.as_ref().is_some_and(|(_,old)| old != legs) || committed
                 .orders
                 .iter()
                 .any(|(hash, (_, old))| legs.get(hash).cloned().unwrap_or_default() != *old)
@@ -287,7 +441,12 @@ impl PredictFunTrader {
         official: HashMap<String, OfficialSettlement>,
     ) -> anyhow::Result<()> {
         self.check_history_scope()?;
+        let input = self.incident_input()?;
         let mut state = self.startup_history.write();
+        if state.incident_input != input || history.incident.as_ref().map(|p| &p.input_sha) != input.as_ref() {
+            state.pending = None;
+            return Err(history_conflict());
+        }
         if state.scope.is_none() || state.committed.is_some() {
             return Ok(());
         }
@@ -334,6 +493,7 @@ impl PredictFunTrader {
             );
         }
         state.pending = Some(ClearedHistory {
+            incident: history.incident.clone().map(|proof| (proof,history.legs.clone())),
             snapshot: snapshot.clone(),
             tokens,
             orders,
@@ -360,6 +520,11 @@ impl PredictFunTrader {
 
     pub(super) fn discard_pending_history(&self) {
         self.startup_history.write().pending = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_staged_history(&self) -> bool {
+        self.startup_history.read().pending.is_some()
     }
     fn cleared_history(
         &self,
@@ -554,10 +719,16 @@ impl PredictFunTrader {
         &self,
         token: &str,
     ) -> anyhow::Result<Option<OfficialSettlement>> {
-        use crate::bot::runtime::paper::{settle_from_facts, settlement_payout, Settlement};
         use crate::service::venue::MarketData;
         let known = self.client.market_for_token(token)?;
         let market = self.client.settlement_market(known.id).await?;
+        Self::settlement_from_market(token, &known, market)
+    }
+
+    pub(super) fn settlement_from_market(
+        token: &str, known: &ApiMarket, market: crate::service::venue::TradableMarket,
+    ) -> anyhow::Result<Option<OfficialSettlement>> {
+        use crate::bot::runtime::paper::{settle_from_facts, settlement_payout, Settlement};
         let known_yes = known
             .outcomes
             .first()
@@ -613,9 +784,17 @@ impl PredictFunTrader {
     /// Read the complete account history; only Final, accounted orders may be remembered.
     pub(super) async fn reconcile_account_history(&self) -> anyhow::Result<HistoryRead> {
         let mut guard = super::runtime_claims::current_takeover::RecoveryGuard::for_context(self);
-        let request = super::runtime_claims::current_takeover::verified_recovery_request(self)?;
-        let history = self.reconcile_recovery_constraints(request.as_ref().and_then(|request|
-            request.recovery().map(|binding| &binding.constraints))).await?;
+        let (request, cold) = verified_sources(self)?;
+        let history = if self.incident_required()? {
+            let incident = cold.or_else(|| self.startup_history.read().committed.as_ref()
+                .and_then(|c| c.incident.as_ref().map(|(proof,_)|proof.clone())))
+                .ok_or_else(history_conflict)?;
+            self.read_partition(None,Some(incident)).await?
+        } else {
+            if cold.is_some() { return Err(history_conflict()); }
+            self.reconcile_recovery_constraints(request.as_ref().and_then(|request|
+                request.recovery().map(|binding| &binding.constraints))).await?
+        };
         guard.disarm();
         Ok(history)
     }
@@ -623,6 +802,12 @@ impl PredictFunTrader {
     pub(in crate::service::predict_fun::account) async fn reconcile_recovery_constraints(
         &self, recovery: Option<&RecoveryConstraints>,
     ) -> anyhow::Result<HistoryRead> {
+        if self.incident_required()? { return Err(history_conflict()); }
+        self.read_partition(recovery,None).await
+    }
+
+    async fn read_partition(&self, recovery: Option<&RecoveryConstraints>, incident: Option<IncidentHistory>)
+        -> anyhow::Result<HistoryRead> {
         let mut guard = super::runtime_claims::current_takeover::RecoveryGuard::new(self, recovery.is_some());
         if let Some(recovery) = recovery {
             if super::runtime_claims::current_takeover::context_request(self)
@@ -642,6 +827,14 @@ impl PredictFunTrader {
             .map(|context| context.reconciled_orders.clone())
             .unwrap_or_default();
         if let Some(recovery) = recovery { recovery.check_declaration(&declared)?; }
+        if let Some(proof) = &incident {
+            if !project || recovery.is_some() || self.incident_input()?.as_ref()!=Some(&proof.input_sha)
+                || proof.batch["D"]!=serde_json::json!(declared) || !self.history_proven.read().is_empty()
+                || declared.iter().any(|hash| self.bound_orders.read().contains_key(hash)) {
+                return Err(history_conflict());
+            }
+            for hash in &declared { legs.insert(hash.clone(),Vec::new()); }
+        }
         let mut recovery_orders = Vec::new();
         let mut recovery_proven = Vec::new();
         let mut hashes = std::collections::HashSet::new();
@@ -673,15 +866,44 @@ impl PredictFunTrader {
                 }
                 self.check_history_market(&event.market)?;
                 self.client.remember_market(&event.market);
+                let mut owned = std::collections::HashSet::new();
+                let mut counterparties = Vec::new();
+                if incident.is_some() {
+                    for (index,leg) in std::iter::once(&event.taker).chain(&event.makers).enumerate() {
+                        check_incident_fee(leg, index != 0)?;
+                        if leg.signer.eq_ignore_ascii_case(&identity.trading_address) { continue; }
+                        validate_order_hash(&leg.hash)?;
+                        let signer = leg.signer.parse::<Address>().map_err(|_|history_conflict())?;
+                        let fee = leg.fee.as_ref().ok_or_else(history_conflict)?;
+                        let amount = decimal_to_wei_exact(&leg.amount)?;
+                        let price = decimal_to_wei_exact(&leg.price)?;
+                        if signer.is_zero() || !event.market.outcomes.iter().any(|o|o.on_chain_id==leg.outcome.on_chain_id) {
+                            return Err(history_conflict());
+                        }
+                        counterparties.push(serde_json::json!([signer,leg.hash,leg.outcome.on_chain_id,leg.quote_type,
+                            amount.to_string(),price.to_string(),
+                            fee.fee_type,decimal_to_wei_exact(&fee.amount)?.to_string(),index!=0]).to_string());
+                    }
+                    counterparties.sort();
+                }
                 for (index, leg) in std::iter::once(&event.taker)
                     .chain(event.makers.iter())
                     .enumerate()
                 {
-                    if leg.signer.eq_ignore_ascii_case(&identity.trading_address) {
+                    let own = leg.signer.eq_ignore_ascii_case(&identity.trading_address);
+                    if incident.is_some() {
+                        if !own && (leg.signer.eq_ignore_ascii_case(&identity.signer_address)
+                            || declared.iter().any(|h|h.eq_ignore_ascii_case(&leg.hash))) {
+                            return Err(history_conflict());
+                        }
+                        if own && !owned.insert(leg.hash.to_ascii_lowercase()) { return Err(history_conflict()); }
+                    }
+                    if own {
                         validate_order_hash(&leg.hash)?;
                         hashes.insert(leg.hash.clone());
                         if project && declared.iter().any(|d| d.eq_ignore_ascii_case(&leg.hash)) {
                             legs.entry(leg.hash.clone()).or_default().push(EconomicLeg {
+                                counterparties: counterparties.clone(),
                                 market: MarketBinding::new(self, &event.market),
                                 hash: leg.hash.clone(),
                                 signer: leg.signer.to_ascii_lowercase(),
@@ -706,6 +928,7 @@ impl PredictFunTrader {
                         }
                     }
                 }
+                if incident.is_some() && owned.is_empty() { return Err(history_conflict()); }
             }
             match page.cursor.filter(|c| !c.is_empty()) {
                 None => {
@@ -734,6 +957,20 @@ impl PredictFunTrader {
             values.sort();
         }
         self.check_history_legs(&legs)?;
+        if let Some(proof) = incident {
+            // D is exactly H+A. Only live bound orders can remain outside D. Never
+            // convert inherited declarations to BoundOrder or history_proven.
+            if hashes.iter().any(|hash| !legs.contains_key(hash) && !self.bound_orders.read().contains_key(hash))
+                || self.incident_input()?.as_ref() != Some(&proof.input_sha) || !self.incident_required()? {
+                return Err(history_conflict());
+            }
+            let totals = incident_totals(&proof,&legs)?;
+            let history = HistoryRead { totals, legs, incident:Some(proof), recovery_orders };
+            if let Some(expected) = history.incident.as_ref().and_then(|p|p.first_visible.as_ref()) {
+                if &history.visible_sha()? != expected { return Err(history_conflict()); }
+            }
+            return Ok(history);
+        }
         let mut totals: HashMap<String, (U256, U256)> = HashMap::new();
         for hash in hashes {
             if recovery.is_none() && self.bound_orders.read().contains_key(&hash) {
@@ -947,6 +1184,6 @@ impl PredictFunTrader {
             self.history_proven.write().extend(recovery_proven);
         }
         guard.disarm();
-        Ok(HistoryRead { totals, legs, recovery_orders })
+        Ok(HistoryRead { totals, legs, recovery_orders, incident:None })
     }
 }

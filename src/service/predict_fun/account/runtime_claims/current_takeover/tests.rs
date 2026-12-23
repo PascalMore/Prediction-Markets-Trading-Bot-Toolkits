@@ -435,6 +435,569 @@ async fn r27_l2_group_fixture() -> (PredictFunTrader, Value, Vec<String>) {
     (trader, rows, declared)
 }
 
+/// Version selection must be independent of source, cash and terminal claims.
+/// These are decoder tests, not evidence that a native slot completed.
+#[test]
+fn r28_private_versions_are_a_closed_tuple() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::check_private_versions;
+    for (kind, safety, recovery) in [
+        ("btc5m-startup-observation/1", "btc5m-restart-safety-facts/2", None),
+        ("btc5m-startup-observation/2", "btc5m-restart-safety-facts/3", None),
+        ("btc5m-startup-observation/3", "btc5m-restart-safety-facts/3", Some("btc5m-unknown-recovery-input/1")),
+        ("btc5m-startup-observation/4", "btc5m-restart-safety-facts/4", Some("btc5m-unknown-recovery-input/2")),
+    ] {
+        assert!(check_private_versions(kind, safety, recovery).is_ok());
+    }
+    for (kind, safety, recovery) in [
+        ("btc5m-startup-observation/4", "btc5m-restart-safety-facts/3", Some("btc5m-unknown-recovery-input/2")),
+        ("btc5m-startup-observation/4", "btc5m-restart-safety-facts/4", Some("btc5m-unknown-recovery-input/1")),
+        ("btc5m-startup-observation/3", "btc5m-restart-safety-facts/4", Some("btc5m-unknown-recovery-input/2")),
+        ("btc5m-startup-observation/2", "btc5m-restart-safety-facts/4", None),
+        ("btc5m-startup-observation/4", "btc5m-restart-safety-facts/4", None),
+        ("btc5m-startup-observation/5", "btc5m-restart-safety-facts/4", Some("btc5m-unknown-recovery-input/2")),
+        ("btc5m-startup-observation/1", "btc5m-restart-safety-facts/2", Some("btc5m-unknown-recovery-input/1")),
+    ] {
+        assert!(check_private_versions(kind, safety, recovery).is_err(), "{kind}/{safety}/{recovery:?}");
+    }
+}
+
+#[tokio::test]
+async fn r28_legacy_frame_does_not_accept_new_input_or_read_approval() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::{RestartObservation, sha256_hex};
+    use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::{recovery_canonical, tests::inputs};
+    let (trader, rows, declared) = r27_l2_group_fixture().await;
+    let request = context_request(&trader).unwrap();
+    let (_, binding, raw, _) = inputs();
+    let safety = request.safety().clone();
+    let input = r27_l2_unverified_input(&request, &rows);
+    let original = json!({"kind":"btc5m-startup-observation/3", "intent_sha256":sha256_hex(raw.as_bytes()),
+        "safety_facts_sha256":recovery_sha(&safety).unwrap(), "safety_facts":safety,
+        "binding":binding, "recovery_input":input});
+    let parse = |frame: &Value| RestartObservation::from_frame(&raw, &recovery_canonical(frame).unwrap(),
+        &declared, std::path::Path::new("synthetic/account-read-config.json"),
+        std::path::Path::new("synthetic/reconciliation-pass-1.json"), Utc::now());
+    assert!(parse(&original).is_ok(), "legal old frame must reach the native decoder");
+    for (pointer, replacement) in [
+        ("/kind", json!("btc5m-startup-observation/4")),
+        ("/recovery_input/schema_version", json!("btc5m-unknown-recovery-input/2")),
+        ("/safety_facts/schema_version", json!("btc5m-restart-safety-facts/4")),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(pointer).unwrap() = replacement;
+        // Recompute caller-owned digests: they cannot make a mixed tuple valid.
+        changed["safety_facts_sha256"] = json!(recovery_sha(&changed["safety_facts"]).unwrap());
+        changed["recovery_input"]["safety_facts_sha256"] = changed["safety_facts_sha256"].clone();
+        assert!(parse(&changed).is_err(), "{pointer}");
+    }
+    let mut changed = original.clone();
+    changed["safety_facts"]["read_approval"] = json!({"scope":"untrusted"});
+    changed["safety_facts_sha256"] = json!(recovery_sha(&changed["safety_facts"]).unwrap());
+    changed["recovery_input"]["safety_facts_sha256"] = changed["safety_facts_sha256"].clone();
+    assert!(parse(&changed).is_err(), "old S3 never receives a new approval key");
+    for key in ["binding", "candidate_identity", "sources", "accepted_seq", "unresolved"] {
+        let mut missing = original.clone();
+        missing["recovery_input"].as_object_mut().unwrap().remove(key);
+        assert!(parse(&missing).is_err(), "missing recovery input {key}");
+    }
+    let mut extra = original.clone();
+    extra["recovery_input"]["batch"] = json!({});
+    assert!(parse(&extra).is_err(), "old I1 never receives a batch key");
+    let canonical = recovery_canonical(&original).unwrap();
+    let mut duplicated = b"{\"kind\":\"btc5m-startup-observation/3\",".to_vec();
+    duplicated.extend_from_slice(&canonical[1..]);
+    assert!(RestartObservation::from_frame(&raw, &duplicated, &declared,
+        std::path::Path::new("synthetic/account-read-config.json"),
+        std::path::Path::new("synthetic/reconciliation-pass-1.json"), Utc::now()).is_err(),
+        "duplicate keys must fail before version selection");
+    assert!(trader.bound_orders.read().is_empty());
+    assert!(trader.history_proven.read().is_empty());
+    assert!(cold_required(&trader).unwrap());
+}
+
+#[test]
+fn r28_prepared_and_send_permit_must_name_the_same_execution() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::check_prepared_permit;
+    let prepared = json!({"run_id":"old-run", "risk_window_id":"old-window", "market_id":"11", "token":"12",
+        "event_seq":4, "event_time":"2026-01-01T00:00:00.000Z",
+        "payload":{"candidate_id":"1", "attempt_id":"2", "signed_hash":format!("0x{:064x}", 9),
+            "request_gross_atoms":"100", "max_cash_atoms":"80", "min_net_shares_atoms":"90",
+            "expires_at":"2026-01-01T00:01:00.000Z", "removal_locked_until":null}});
+    let mut permit = prepared.clone();
+    permit["event_seq"] = json!(5);
+    permit["event_time"] = json!("2026-01-01T00:00:01.000Z");
+    assert!(check_prepared_permit(&prepared, &permit).is_ok());
+    for (pointer, wrong) in [
+        ("/run_id", json!("other-run")), ("/risk_window_id", json!("other-window")),
+        ("/market_id", json!("13")), ("/token", json!("14")),
+        ("/payload/candidate_id", json!("3")), ("/payload/attempt_id", json!("4")),
+        ("/payload/signed_hash", json!(format!("0x{:064x}", 10))),
+        ("/payload/request_gross_atoms", json!("101")), ("/payload/max_cash_atoms", json!("81")),
+        ("/payload/min_net_shares_atoms", json!("91")),
+        ("/payload/expires_at", json!("2026-01-01T00:01:01.000Z")),
+        ("/payload/removal_locked_until", json!("2026-01-01T00:01:00.000Z")),
+        ("/event_seq", json!(4)), ("/event_time", json!("2025-12-31T23:59:59.999Z")),
+    ] {
+        let mut changed = permit.clone();
+        *changed.pointer_mut(pointer).unwrap() = wrong;
+        assert!(check_prepared_permit(&prepared, &changed).is_err(), "{pointer}");
+    }
+    let mut missing = prepared.clone();
+    missing["payload"].as_object_mut().unwrap().remove("removal_locked_until");
+    assert!(check_prepared_permit(&missing, &permit).is_err(), "missing is not explicit null");
+}
+
+/// Entirely synthetic input bytes; no archive, account, filesystem or receipt fixture.
+fn r28_binding_fixture() -> (Value, Value, Value, std::collections::BTreeMap<String, Vec<u8>>) {
+    use crate::service::predict_fun::account::manual_restart_1d6a::{sha256_hex,
+        current_takeover::{old_recovery_source_canonical, recovery_canonical, tests::inputs}};
+    let (mut safety, binding, raw, _) = inputs();
+    safety["schema_version"] = json!("btc5m-restart-safety-facts/4");
+    safety.as_object_mut().unwrap().remove("operator_confirmation");
+    let hash = format!("0x{:064x}", 51);
+    safety["declared_orders"] = json!([hash]);
+    let candidate = json!({"main_head":"a".repeat(40),"bot_head":"b".repeat(40),
+        "binary_sha256":binding["candidate_identity"]["binary_sha256"],
+        "files":{"src/TEST_FIXTURE.rs":"c".repeat(64),"unicode/测试.rs":"e".repeat(64)}});
+    let mut old = json!({});
+    for key in ["old_run_id","old_risk_window_id","old_authorization_ref","old_candidate_digest","old_activation_sha256"] {
+        old[key] = safety[key].clone();
+    }
+    let approval = json!({"subject":"fixture-operator","authority_ref":"fixture-read-authority",
+        "scope":"INCIDENT_ONCE_READ_ONLY_EVIDENCE","binding":binding,"old_target":old,
+        "old_guard_sha256":"d".repeat(64),"account_identity":safety["account_identity"],
+        "deployment_id":safety["deployment_id"],"asset":safety["asset"],"source_root":"fixture/evidence/input",
+        "intent_sha256":sha256_hex(raw.as_bytes()),
+        "pre_read_identity_sha256":sha256_hex(&old_recovery_source_canonical(&candidate).unwrap()),
+        "reader_sha256":"e".repeat(64),"batch_sha256":"f".repeat(64),"budget_atoms":"66872000000000000002",
+        "operations_mode":"supervised","duration_seconds":21600,
+        "not_before":safety["not_before"],"expires_at":safety["expires_at"]});
+    safety["read_approval"] = approval.clone();
+    let activation = b"{\"TEST_FIXTURE\":\"not a production activation\"}\n".to_vec();
+    safety["old_activation_sha256"] = json!(sha256_hex(&activation));
+    safety["read_approval"]["old_target"]["old_activation_sha256"] = safety["old_activation_sha256"].clone();
+    let approval = safety["read_approval"].clone();
+    // A deliberately unverified batch is enough to exercise binding, not historical qualification.
+    let batch = json!({"TEST_FIXTURE":"not independently verified"});
+    safety["read_approval"]["batch_sha256"] = json!(recovery_sha(&batch).unwrap());
+    assert_ne!(recovery_sha(&batch).unwrap(),
+        sha256_hex(&old_recovery_source_canonical(&batch).unwrap()));
+    let operator = recovery_canonical(&json!({"read_approval":safety["read_approval"],"batch":batch})).unwrap();
+    safety["source_evidence_sha256"] = json!([
+        {"path":"old-activation.json","sha256":sha256_hex(&activation)},
+        {"path":"operator.json","sha256":sha256_hex(&operator)}]);
+    let accounting = json!({"cash":"1000000000000000000","available":"0","reserved":"1000000000000000000",
+        "cost":"0","realized":"0","unrealized":"0","nav":"1000000000000000000","net_pnl":"0",
+        "loss_latched":false,"status":"INCOMPLETE","reason":"FACT_INCOMPLETE","mark_time":null,
+        "pending_claim_value":"0","gas_status":"NOT_MEASURED","gas_paid_atoms":null});
+    let row = json!({"candidate_id":"1","attempt_id":"1","signed_hash":hash,"market_id":"11","token":"12",
+        "prepared_seq":1,"send_permit_seq":2,"request_gross_atoms":"1000000000000000000",
+        "max_cash_atoms":"1000000000000000000","min_net_shares_atoms":"980000000000000000",
+        "expires_at":"2026-01-01T00:00:00.000Z","removal_locked_until":null,
+        "accounting":accounting,"known_execution":[]});
+    let mut predecessor = approval["old_target"].clone();
+    predecessor["old_guard_sha256"] = approval["old_guard_sha256"].clone();
+    let root = "fixture/evidence/input";
+    let mut bytes = std::collections::BTreeMap::from([
+        (format!("{root}/old-activation.json"),activation.clone()),
+        (format!("{root}/operator.json"),operator), ("old_activation".to_owned(),activation)]);
+    let sources: Vec<_> = ["started","public_config","live_context","ended","events","stop_output","source_pins","old_activation"]
+        .into_iter().map(|role| {
+            let data = bytes.get(role).cloned().unwrap_or_else(|| b"{}\n".to_vec());
+            let path = if role == "old_activation" { format!("{root}/old-activation.json") }
+                else { format!("fixture/evidence/old/{role}.json") };
+            bytes.insert(role.to_owned(),data.clone());
+            bytes.insert(path.clone(),data.clone());
+            json!({"role":role,"path":path,"sha256":sha256_hex(&data)})
+        }).collect();
+    let input = json!({"schema_version":"btc5m-unknown-recovery-input/2","safety_facts_sha256":recovery_sha(&safety).unwrap(),
+        "binding":binding,"candidate_identity":candidate,"predecessor":predecessor,"source_root":root,
+        "sources":sources,"accepted_seq":2,"unresolved":[row]});
+    (safety,binding,input,bytes)
+}
+
+#[test]
+fn r28_final_binds_one_two_part_confirmation_and_separate_permission() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::bind;
+    let (s,b,input,_) = r28_binding_fixture();
+    let read = &s["read_approval"];
+    let now = Utc::now();
+    let first = "1".repeat(64);
+    let facts = "2".repeat(64);
+    let input_sha = recovery_sha(&input).unwrap();
+    let confirmation = json!({"subject":"operator","authority_ref":"confirm-1","binding":b,
+        "input_sha256":input_sha,"first_read_sha256":first,"facts_sha256":facts,
+        "cash_atoms":"1000000000000000000","budget_atoms":read["budget_atoms"],"loss_policy":"startup_equity_percent_v1",
+        "known_operations":[],"no_known_obligations":true,"confirmed_at":now,"expires_at":s["expires_at"],
+        "accepted_risks":{"account_identity":s["account_identity"],"batch_sha256":read["batch_sha256"],
+            "risk_window_id":b["risk_window_id"],"window_only":true,"not_exhaustive":true,
+            "nonzero_loss_possible":true,"reserve_and_stop_not_loss_caps":true,"stop_and_escalate":true,
+            "available_discrepancy":"REDUCED_SPENDABLE","hidden_freeze_or_settlement":"FUNDS_UNAVAILABLE",
+            "late_h_a_fill_fee_or_settlement":"CASH_OR_INVENTORY_CHANGE"}});
+    let permission = json!({"subject":"approver","authority_ref":"launch-1","binding":b,
+        "input_sha256":input_sha,"first_read_sha256":first,"confirmation_sha256":recovery_sha(&confirmation).unwrap(),
+        "scope":"ONE_FINAL_VERIFY_AND_SINGLE_DISPATCH","not_before":now,"expires_at":s["expires_at"]});
+    // Private binding test only: no projected account, receipt or startup authority.
+    let mut outer = s.clone();
+    outer.as_object_mut().unwrap().extend(b.as_object().unwrap().clone());
+    outer["schema_version"]=json!("btc5m-manual-restart/5");
+    outer["current_takeover_evidence"]=s.clone();
+    outer["recovery_input"]=input.clone();
+    outer["recovery_input_sha256"]=json!(input_sha);
+    outer["recovery_facts_sha256"]=json!(facts);
+    outer["verified_evidence_sha256"]=json!("3".repeat(64));
+    outer["current_takeover_facts_sha256"]=json!("4".repeat(64));
+    outer["started_at"]=json!(now);
+    outer["deadline_at"]=json!(now+chrono::Duration::hours(6));
+    outer["remaining_loss_atoms"]=json!("200000000000000000");
+    outer["max_loss_bps"]=json!(2000);
+    for k in ["budget_atoms","duration_seconds","operations_mode"] { outer[k]=read[k].clone(); }
+    for k in ["cash_atoms","loss_policy"] { outer[k]=confirmation[k].clone(); }
+    let check = |outer:&Value,c:&Value,p:&Value| {
+        let mut outer=outer.clone();
+        let mut p=p.clone();
+        p["confirmation_sha256"]=json!(recovery_sha(c).unwrap());
+        outer["confirmation_sha256"]=p["confirmation_sha256"].clone();
+        outer["launch_permission_sha256"]=json!(recovery_sha(&p).unwrap());
+        bind(&outer,&b,Some(&outer["current_takeover_facts_sha256"]),now)?
+            .bind_recovery(&input,Some(&outer["recovery_facts_sha256"]))?
+            .check_confirmation(c,&p,&first,now,&json!([]),now)
+    };
+    check(&outer,&confirmation,&permission).unwrap();
+    for path in ["/known_operations","/accepted_risks/nonzero_loss_possible","/accepted_risks/batch_sha256",
+        "/no_known_obligations","/first_read_sha256","/facts_sha256","/binding/run_id","/cash_atoms"] {
+        let mut changed=confirmation.clone();
+        *changed.pointer_mut(path).unwrap()=Value::Null;
+        assert!(check(&outer,&changed,&permission).is_err(),"{path}");
+    }
+    let mut changed=permission.clone();
+    changed["scope"]=read["scope"].clone();
+    assert!(check(&outer,&confirmation,&changed).is_err());
+    changed=permission.clone(); changed["expires_at"]=json!(now);
+    assert!(check(&outer,&confirmation,&changed).is_err());
+    outer["schema_version"]=json!("btc5m-manual-restart/4");
+    assert!(check(&outer,&confirmation,&permission).is_err());
+}
+
+#[tokio::test]
+async fn r28_missing_source_rejects_before_any_runtime_transport_or_receipt() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::{RestartObservation, sha256_hex,
+        current_takeover::{recovery_canonical, tests::inputs}};
+    let (trader, transport) = r27_runtime_fixture(false).await;
+    let (mut safety, binding, mut input, _) = r28_binding_fixture();
+    let (_, _, raw, _) = inputs();
+    let identity = trader.identity();
+    safety["account_identity"]["trading_address"] = json!(identity.trading_address);
+    safety["account_identity"]["signer_address"] = json!(identity.signer_address);
+    safety["read_approval"]["account_identity"] = safety["account_identity"].clone();
+    let declared = serde_json::from_value::<Vec<String>>(safety["declared_orders"].clone()).unwrap();
+    input["safety_facts_sha256"] = json!(recovery_sha(&safety).unwrap());
+    let frame = json!({"kind":"btc5m-startup-observation/4", "intent_sha256":sha256_hex(raw.as_bytes()),
+        "safety_facts_sha256":input["safety_facts_sha256"], "safety_facts":safety,
+        "binding":binding, "recovery_input":input});
+    let observation = RestartObservation::from_frame(&raw, &recovery_canonical(&frame).unwrap(), &declared,
+        std::path::Path::new("synthetic/account-read-config.json"),
+        std::path::Path::new("synthetic/reconciliation-pass-1.json"), Utc::now()).unwrap();
+    {
+        let mut context = trader.run_context.write();
+        let context = context.as_mut().unwrap();
+        context.restart_observation = Some(observation);
+        context.restart_approval = None;
+        context.reconciled_orders = declared;
+    }
+    let request = context_request(&trader).unwrap();
+    request.check_identity(&identity, Utc::now()).unwrap();
+    assert!(cold_required(&trader).unwrap());
+    let (result, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+    assert!(result.is_err() && receipt.is_none());
+    assert!(transport.calls.lock().is_empty());
+    assert!(trader.history_proven.read().is_empty() && trader.bound_orders.read().is_empty());
+}
+
+#[test]
+fn r28_reopened_manifest_binds_direct_lengths_but_cannot_replace_the_producer() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::{sha256_hex,
+        current_takeover::{bind, recovery_canonical}};
+    let (mut safety, binding, mut input, mut sources) = r28_binding_fixture();
+    let base = "2026-12-08-btc5m-controlled-paper/evidence";
+    let run = "btc5m-live-20261208-232827";
+    let root = format!("{base}/launch-attempts/{run}");
+    safety["old_run_id"] = json!(run);
+    safety["read_approval"]["old_target"]["old_run_id"] = json!(run);
+    input["predecessor"]["old_run_id"] = json!(run);
+    input["accepted_seq"] = json!(87);
+    let mut old = safety["read_approval"]["old_target"].clone();
+    old.as_object_mut().unwrap().remove("old_activation_sha256");
+    let mut rows = vec![];
+    for (idx, name) in ["started.json", "public-config.json", "live-context.json", "ended.json",
+        "events.jsonl", "stop-output.json", "232827-root-cause-reviewed-source-pins.json"].iter().enumerate() {
+        let path = if idx == 6 { format!("{base}/{name}") } else { format!("{base}/{run}/{name}") };
+        let row = &mut input["sources"][idx];
+        let bytes = sources.remove(row["path"].as_str().unwrap()).unwrap();
+        row["path"] = json!(path);
+        let mut frozen = row.clone();
+        frozen["bytes"] = json!(bytes.len());
+        sources.insert(path, bytes);
+        rows.push(frozen);
+    }
+    rows.extend(r28_reviewed_role_fixture(base, run, &root));
+    // Manifest-only control: none of these empty facts constitutes a historical read.
+    let batch = json!({"old_target":old,"producer":{},"account_identity":safety["account_identity"],
+        "deployment_id":safety["deployment_id"],"asset":safety["asset"],"route":{},"sources":rows,
+        "reads":[],"H":[],"contributions":{},"cut":{},"D":[],"A":{}});
+    safety["read_approval"]["batch_sha256"] = json!(recovery_sha(&batch).unwrap());
+    let bytes = recovery_canonical(&json!({"read_approval":safety["read_approval"],"batch":batch})).unwrap();
+    safety["source_evidence_sha256"][1]["sha256"] = json!(sha256_hex(&bytes));
+    sources.insert("fixture/evidence/input/operator.json".into(), bytes);
+    input["safety_facts_sha256"] = json!(recovery_sha(&safety).unwrap());
+    let request = bind(&safety,&binding,None,Utc::now()).unwrap().bind_recovery(&input,None).unwrap();
+    let reopened = request.check_read_approval_sources(&sources).unwrap();
+    request.check_batch_sources(&reopened, &sources).unwrap();
+    assert!(request.check_recovery_sources(&sources).is_err());
+    for (path, change) in [("/sources/0/bytes",json!(4)), ("/sources/1/role",json!("extra")),
+        ("/sources/12/sha256",json!("a".repeat(64))), ("/sources/13/bytes",json!(131073)),
+        ("/old_target/old_candidate_digest",json!("f".repeat(64)))] {
+        let mut changed = batch.clone();
+        *changed.pointer_mut(path).unwrap() = change;
+        assert!(request.check_batch_sources(&changed,&sources).is_err(), "{path}");
+    }
+    let mut changed = batch.clone();
+    changed["old_target"]["old_activation_sha256"] = safety["old_activation_sha256"].clone();
+    assert!(request.check_batch_sources(&changed,&sources).is_err());
+    let mut changed = batch;
+    changed["sources"].as_array_mut().unwrap().swap(7,8);
+    assert!(request.check_batch_sources(&changed,&sources).is_err());
+}
+
+#[test]
+fn r28_partition_compares_the_entire_ordered_declaration() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::check_incident_partition;
+    let (_, _, input, _) = r28_binding_fixture();
+    let declared: Vec<_> = (1..=51).map(|index| format!("0x{index:064x}")).collect();
+    let history = &declared[..50];
+    let mut incident = input["unresolved"][0].clone();
+    incident["send_permit_seq"] = json!(87);
+    let batch = json!({"H":history,"D":declared,"A":incident});
+    let rows = json!([incident]);
+    let check = |b: &Value, d: &[String], a: &Value| check_incident_partition(b, history, d, a);
+    check(&batch, &declared, &rows).unwrap();
+    for key in ["H", "D"] {
+        let mut changed = batch.clone();
+        changed[key].as_array_mut().unwrap().swap(0, 1);
+        assert!(check(&changed, &declared, &rows).is_err());
+    }
+    for count in [49, 50, 52] {
+        let mut changed = declared.clone();
+        changed.resize(count, format!("0x{:064x}", 52));
+        let mut altered = batch.clone();
+        altered["D"] = json!(changed);
+        assert!(check(&altered, &changed, &rows).is_err());
+    }
+    let mut altered = batch.clone();
+    altered["A"]["max_cash_atoms"] = json!("999999999999999999");
+    assert!(check(&altered, &declared, &rows).is_err());
+    assert!(check(&batch, &declared, &json!([incident, incident])).is_err());
+    let mut duplicate = declared.clone();
+    duplicate[50] = duplicate[0].clone();
+    incident["signed_hash"] = json!(duplicate[0]);
+    assert!(check(&json!({"H":history,"D":duplicate,"A":incident}), &duplicate, &json!([incident])).is_err());
+}
+
+// Synthetic metadata only. The reader must not try to open 09–19.
+fn r28_reviewed_role_fixture(base: &str, run: &str, root: &str) -> Vec<Value> {
+    use crate::service::predict_fun::account::manual_restart_1d6a::sha256_hex;
+    ["account-read-config.json", "reconciliation-pass-1.json", "attempt-reserved.json",
+        "reconciliation-pass-2.json", "reconciliation.json", "monitor", "artifacts", "launch-dispatch.json",
+        "barrier-before-rotation.json", "superseded-activation.json", "barrier-rotation.json"]
+        .into_iter().zip([2415,49501,1155,49416,38107,4253,18720,5835,628,1068,130])
+        .map(|(name, length)| {
+            let (path, sha) = match name {
+                "monitor" => (format!("{base}/{run}-takeover/monitor-153204624408.json"),
+                    "586d46d31b8a1eb20940d6cbb2f528a403c9ba0cd667a2281e1a12736fedbe9d".to_owned()),
+                "artifacts" => ("2026-12-08-btc5m-reusable-restart/evidence/artifacts.json".to_owned(),
+                    "d37bcc7890cf362becd47b45bf11685ce802a3afce96e77a9515b6d0e963ef5d".to_owned()),
+                _ => (format!("{root}/{name}"), sha256_hex(name.as_bytes())),
+            };
+            json!({"role":name,"path":path,"sha256":sha,"bytes":length})
+        }).collect()
+}
+
+fn r28_contributions_fixture() -> Value {
+    let mut zero = Vec::new();
+    let mut retired = Vec::new();
+    for index in 1..=40 {
+        // Disjoint from the older synthetic trader's market 1 (tokens 77/88).
+        let mut row = json!({"market_id":2000+index,"token":index.to_string(),"yes_token":index.to_string(),
+            "no_token":(index+100).to_string(),"condition_id":format!("0x{index:064x}"),
+            "inventory_atoms":"101","chain_inventory_atoms":"0","oracle_status":"RESOLVED",
+            "trading_status":"CLOSED","outcome_status":"LOST","payout_millionths":0});
+        if index == 1 { row["chain_inventory_atoms"] = json!("101"); }
+        if index <= 27 { zero.push(row); } else {
+            row["payout_millionths"] = json!(500000);
+            row["outcome_status"] = json!("WON");
+            row["claim_atoms"] = json!("50");
+            retired.push(row);
+        }
+    }
+    json!({"settled_zero":zero,"retired_history_claims":retired})
+}
+
+#[test]
+fn r28_q1_checks_quantity_claim_order_and_cross_group_uniqueness() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::check_historical_contributions;
+    let contributions = r28_contributions_fixture();
+    check_historical_contributions(&contributions).unwrap();
+    for (path, value) in [("/settled_zero/0/chain_inventory_atoms",json!("100")),
+        ("/settled_zero/0/payout_millionths",json!(1)), ("/retired_history_claims/0/claim_atoms",json!("51")),
+        ("/retired_history_claims/0/chain_inventory_atoms",json!("1")), ("/settled_zero/0/token",json!("01"))] {
+        let mut changed = contributions.clone();
+        *changed.pointer_mut(path).unwrap() = value;
+        assert!(check_historical_contributions(&changed).is_err(), "{path}");
+    }
+    let mut changed = contributions.clone();
+    changed["settled_zero"].as_array_mut().unwrap().swap(0, 1);
+    assert!(check_historical_contributions(&changed).is_err());
+    let mut changed = contributions;
+    for key in ["token", "yes_token"] { changed["retired_history_claims"][0][key] = json!("1"); }
+    assert!(check_historical_contributions(&changed).is_err());
+}
+
+/// Reuse only the fixed seven sources. 08, review metadata, Q1 and 20 are synthetic.
+fn r28_source_fixture() -> (Value,Value,Value,Value,std::path::PathBuf) {
+    let (old, base) = r27_archived_source_request();
+    let reopened = reopen_recovery_sources(&old,&base).unwrap();
+    let (mut safety, binding, mut input, _) = r28_binding_fixture();
+    let original = &old.recovery().unwrap().input;
+    for key in ["source_root","sources","accepted_seq","unresolved"] { input[key]=original[key].clone(); }
+    for key in ["account_identity","deployment_id","asset","declared_orders","source_evidence_sha256"] {
+        safety[key]=old.safety()[key].clone();
+    }
+    for key in ["account_identity","deployment_id","asset"] { safety["read_approval"][key]=safety[key].clone(); }
+    safety["read_approval"]["source_root"]=input["source_root"].clone();
+    let mut target=json!({});
+    for key in ["old_run_id","old_risk_window_id","old_authorization_ref","old_candidate_digest","old_activation_sha256"] {
+        safety[key]=old.safety()[key].clone();
+        input["predecessor"][key]=safety[key].clone();
+        safety["read_approval"]["old_target"][key]=safety[key].clone();
+        if key!="old_activation_sha256" { target[key]=safety[key].clone(); }
+    }
+    let mut rows = input["sources"].as_array().unwrap()[..7].to_vec();
+    for row in &mut rows { row["bytes"]=json!(reopened[row["role"].as_str().unwrap()].len()); }
+    let prefix="2026-12-08-btc5m-controlled-paper/evidence";
+    let run="btc5m-live-20261208-232827";
+    rows.extend(r28_reviewed_role_fixture(prefix,run,&format!("{prefix}/launch-attempts/{run}")));
+    let started:Value=serde_json::from_slice(&reopened["started"]).unwrap();
+    let events:Vec<Value>=std::str::from_utf8(&reopened["events"]).unwrap().lines()
+        .map(|s|serde_json::from_str(s).unwrap()).collect();
+    let contributions=r28_contributions_fixture();
+    let reads = [(8,"2026-12-08T15:28:29.295Z","2026-12-08T15:30:02.080Z"),
+        (10,"2026-12-08T15:30:02.747Z","2026-12-08T15:31:21.810Z")].map(|(idx,start,end): (usize,_,_)|
+        json!({"started_at":start,"finished_at":end,"raw_sha256":rows[idx]["sha256"],
+            "business_facts_sha256":"d".repeat(64),"contributions_sha256":recovery_sha(&contributions).unwrap()}));
+    let batch=json!({"old_target":target,"account_identity":safety["account_identity"],
+        "deployment_id":safety["deployment_id"],"asset":safety["asset"],
+        "producer":{"candidate_identity":started["candidate_identity"],"reader_sha256":"b".repeat(64),
+            "artifacts_sha256":rows[13]["sha256"]},"route":incident_route(&crate::service::predict_fun::MAINNET),
+        "sources":rows,"reads":reads,"contributions":contributions,
+        "cut":{"accepted_seq":82,"event_time":events[81]["event_time"],"accounting":events[81]["accounting"],
+            "read_finished_at":reads[1]["finished_at"]},
+        "D":safety["declared_orders"],"H":&safety["declared_orders"].as_array().unwrap()[..50],"A":input["unresolved"][0]});
+    (safety,binding,input,batch,base)
+}
+
+fn r28_freeze_fixture(mut safety:Value,binding:&Value,mut input:Value,batch:&Value,base:&std::path::Path)
+    -> ValidatedCurrentTakeover {
+    use crate::service::predict_fun::account::manual_restart_1d6a::{sha256_hex,current_takeover::{bind,recovery_canonical}};
+    safety["read_approval"]["batch_sha256"]=json!(recovery_sha(batch).unwrap());
+    let operator=recovery_canonical(&json!({"read_approval":safety["read_approval"],"batch":batch})).unwrap();
+    std::fs::write(base.join(input["source_root"].as_str().unwrap()).join("operator.json"),&operator).unwrap();
+    safety["source_evidence_sha256"].as_array_mut().unwrap().push(json!({"path":"operator.json","sha256":sha256_hex(&operator)}));
+    input["safety_facts_sha256"]=json!(recovery_sha(&safety).unwrap());
+    bind(&safety,binding,None,Utc::now()).unwrap().bind_recovery(&input,None).unwrap()
+}
+
+#[test]
+fn r28_source_consumer_rederives_partition_and_rejects_resigned_drift() {
+    let (s,b,i,batch,base)=r28_source_fixture();
+    let check=|batch:&Value| {
+        let request=r28_freeze_fixture(s.clone(),&b,i.clone(),batch,&base);
+        let sources=reopen_recovery_sources(&request,&base).unwrap();
+        request.check_recovery_sources(&sources)
+    };
+    assert!(check(&batch).unwrap().is_some());
+    for (path,value) in [("/producer/candidate_identity/binary_sha256",json!("a".repeat(64))),
+        ("/reads/0/raw_sha256",json!("a".repeat(64))), ("/reads/1/started_at",batch["reads"][0]["started_at"].clone()),
+        ("/cut/accepted_seq",json!(87)),("/route/chain_id",json!(97)),("/sources/8/role",json!("other")),
+        ("/sources/8/bytes",json!(49500)),
+        ("/A/send_permit_seq",json!(86)),("/H/0",batch["D"][50].clone()),
+        ("/contributions/settled_zero/0/inventory_atoms",json!("102"))] {
+        let mut changed=batch.clone();
+        *changed.pointer_mut(path).unwrap()=value;
+        assert!(check(&changed).is_err(),"{path}");
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn r28_observation_binds_actual_intent_and_read_limits() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::{RestartObservation, sha256_hex,
+        current_takeover::{recovery_canonical, tests::inputs}};
+    let (safety, binding, input, _) = r28_binding_fixture();
+    let (_, _, raw, _) = inputs();
+    let declared: Vec<String> = serde_json::from_value(safety["declared_orders"].clone()).unwrap();
+    let parse = |s: &Value, raw: &str| {
+        let mut recovery = input.clone();
+        recovery["safety_facts_sha256"] = json!(recovery_sha(s).unwrap());
+        let frame = json!({"kind":"btc5m-startup-observation/4", "intent_sha256":sha256_hex(raw.as_bytes()),
+            "safety_facts_sha256":recovery["safety_facts_sha256"], "safety_facts":s,
+            "binding":binding, "recovery_input":recovery});
+        RestartObservation::from_frame(raw, &recovery_canonical(&frame).unwrap(), &declared,
+            std::path::Path::new("synthetic/account-read-config.json"),
+            std::path::Path::new("synthetic/reconciliation-pass-1.json"), Utc::now())
+    };
+    parse(&safety, &raw).unwrap(); // First frame only; no source or slot result.
+    assert!(parse(&safety, &format!("{raw} ")).is_err());
+    for (key, changed) in [("budget_atoms", json!("66872000000000000001")), ("duration_seconds", json!(21599))] {
+        let mut drift = safety.clone();
+        drift["read_approval"][key] = changed;
+        assert!(parse(&drift, &raw).is_err(), "{key}");
+    }
+    let mut intent: Value = serde_json::from_str(&raw).unwrap();
+    intent["controlled_run"]["max_loss_bps"] = json!(1999);
+    let changed = intent.to_string();
+    let mut drift = safety;
+    drift["read_approval"]["intent_sha256"] = json!(sha256_hex(changed.as_bytes()));
+    assert!(parse(&drift, &changed).is_err());
+}
+
+#[test]
+fn r28_s4_input2_native_binding_and_reopened_approval_are_not_source_authority() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::bind;
+    let (safety,binding,input,sources) = r28_binding_fixture();
+    let request = bind(&safety,&binding,None,Utc::now()).unwrap().bind_recovery(&input,None).unwrap();
+    request.check_read_approval_sources(&sources).unwrap();
+    // Real source consumer must still reject a synthetic, unrecognized predecessor.
+    // This is NOT an end-to-end positive control or a successful native read.
+    assert!(request.check_recovery_sources(&sources).is_err());
+    for pointer in ["/candidate_identity/main_head","/candidate_identity/bot_head",
+        "/candidate_identity/files/src~1TEST_FIXTURE.rs","/predecessor/old_guard_sha256","/source_root"] {
+        let mut changed = input.clone();
+        let value = changed.pointer_mut(pointer).unwrap();
+        *value = json!(if pointer.ends_with("head") { "f".repeat(40) } else { "f".repeat(64) });
+        assert!(bind(&safety,&binding,None,Utc::now()).unwrap().bind_recovery(&changed,None).is_err(),"{pointer}");
+    }
+    for key in ["schema_version","read_approval","declared_orders"] {
+        let mut changed = safety.clone();
+        changed.as_object_mut().unwrap().remove(key);
+        assert!(bind(&changed,&binding,None,Utc::now()).is_err(),"{key}");
+    }
+    let mut mixed = input.clone(); mixed["schema_version"] = json!("btc5m-unknown-recovery-input/1");
+    assert!(bind(&safety,&binding,None,Utc::now()).unwrap().bind_recovery(&mixed,None).is_err());
+    for path in ["fixture/evidence/input/operator.json","fixture/evidence/input/old-activation.json"] {
+        let mut changed = sources.clone(); changed.get_mut(path).unwrap().push(b' ');
+        assert!(request.check_read_approval_sources(&changed).is_err(),"raw bytes {path}");
+    }
+}
+
 fn r27_l2_unverified_input(request: &ValidatedCurrentTakeover, rows: &Value) -> Value {
     let facts = request.facts(json!({})).unwrap();
     let mut predecessor = facts["old_target"].clone();
@@ -988,6 +1551,9 @@ async fn rr27_recovery_late_failures_and_cancellation_clear_only_owned_scope() {
 
 /// Count only raw external responses; qualification and state remain production code.
 struct R27RuntimeTransport {
+    incident_fault: parking_lot::Mutex<&'static str>,
+    inventory_reads: parking_lot::Mutex<Vec<u64>>,
+    match_pages: parking_lot::Mutex<Option<[Value;2]>>,
     inner: std::sync::Arc<dyn crate::service::predict_fun::account::SyntheticTransport>,
     calls: parking_lot::Mutex<Vec<String>>,
 }
@@ -995,20 +1561,335 @@ impl crate::service::predict_fun::account::SyntheticTransport for R27RuntimeTran
     fn auth_token(&self) -> String { self.inner.auth_token() }
     fn rpc(&self, method: &str, params: &Value) -> Result<Value, crate::service::venue::VenueError> {
         self.calls.lock().push(method.to_owned());
+        let fault = *self.incident_fault.lock();
+        if method == "eth_getBalance" && fault == "gas" { return Ok(Value::Null); }
+        if method == "eth_call" && self.match_pages.lock().is_some() {
+            use alloy_sol_types::SolCall;
+            use crate::service::predict_fun::account::{CtfRead, ExchangeRead};
+            let data = params[0]["data"].as_str().unwrap();
+            let registry = data.starts_with(&format!("0x{}", hex::encode(ExchangeRead::registryCall::SELECTOR)));
+            let balance = data.starts_with(&format!("0x{}", hex::encode(CtfRead::balanceOfCall::SELECTOR)));
+            if registry || balance {
+                assert_eq!(params[1], "0x123");
+                let token = U256::from_str_radix(&data[data.len()-64..], 16).unwrap();
+                if token <= U256::from(40) {
+                    let id = token.to::<u64>();
+                    if registry {
+                        let other = if fault == "registry" && id == 2 { 77 } else { id + 100 };
+                        return Ok(json!(format!("0x{other:064x}{id:064x}")));
+                    }
+                    self.inventory_reads.lock().push(id);
+                    let amount = match (fault, id) {
+                        ("pending", 28) => 101,
+                        ("last", 40) => 1,
+                        ("atom", 1) => 100,
+                        ("stale", 1) => 0,
+                        (_, 1) => 101,
+                        _ => 0,
+                    };
+                    return Ok(json!(format!("0x{amount:064x}")));
+                }
+            }
+        }
+        if method == "eth_call" && matches!(fault, "allowance" | "short") {
+            use alloy_sol_types::SolCall;
+            use crate::service::predict_fun::account::TokenRead;
+            let selector = format!("0x{}",hex::encode(TokenRead::allowanceCall::SELECTOR));
+            if params[0]["data"].as_str().unwrap().starts_with(&selector) {
+                return Ok(if fault == "short" { json!(format!("0x{:064x}",66_872_000_000_000_000_001u128)) }
+                    else { Value::Null });
+            }
+        }
+        if method == "eth_getBlockByNumber" && self.match_pages.lock().is_some() {
+            return Ok(json!({"number":"0x123","timestamp":format!("{:#x}",Utc::now().timestamp()),
+                "hash":format!("0x{:064x}",42)}));
+        }
         self.inner.rpc(method, params)
     }
     fn rest(&self, method: &reqwest::Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
         assert_eq!(*method, reqwest::Method::GET, "no runtime write");
         self.calls.lock().push(path.to_owned());
+        if path.starts_with("/positions?") && *self.incident_fault.lock()=="cursor" {
+            assert!(path.contains("includeLost=true&includeHidden=true"));
+            return Ok(json!({"data":[],"cursor":"repeat"}).to_string());
+        }
+        if let Some(pages) = self.match_pages.lock().as_ref() {
+            let fault = *self.incident_fault.lock();
+            if path.starts_with("/positions?") {
+                assert_eq!(path, "/positions?first=100&includeLost=true&includeHidden=true");
+                if fault == "empty" { return Ok(json!({"data":[]}).to_string()); }
+                let id = match fault { "foreign" => 88, "claim_position" => 28, _ => 1 };
+                let mut position = json!({"market":r28_market(id),"outcome":{"onChainId":id.to_string()},"amount":"101"});
+                if fault == "position_id" { position["market"]["id"] = json!(9); }
+                if fault == "active" { position["market"]["tradingStatus"] = json!("OPEN"); }
+                if fault == "outcome" { position["market"]["outcomes"][0]["status"] = json!("WON"); }
+                if fault == "duplicate" { return Ok(json!({"data":[position,position]}).to_string()); }
+                return Ok(json!({"data":[position]}).to_string());
+            }
+            if let Some(id) = path.strip_prefix("/markets/").and_then(|s| s.parse::<u64>().ok())
+                .and_then(|id| id.checked_sub(2000)).filter(|id| (1..=40).contains(id)) {
+                let mut market = r28_market(id);
+                if id == 2 {
+                    match fault {
+                        "condition" => market["conditionId"] = json!(format!("0x{:064x}",99)),
+                        "unresolved" => market["status"] = json!("PENDING"),
+                        "pair" => market["outcomes"].as_array_mut().unwrap().swap(0, 1),
+                        _ => (),
+                    }
+                }
+                return Ok(json!({"data":market}).to_string());
+            }
+            if let Some(id) = path.strip_prefix("/categories/q1-").and_then(|s| s.parse::<u64>().ok()) {
+                let end = if id <= 27 { 90 } else if fault == "payout" && id == 28 { 110 } else { 100 };
+                return Ok(json!({"data":{"variantData":{"startPrice":100,"endPrice":end,
+                    "priceFeedProvider":"CHAINLINK","priceFeedSymbol":"BTCUSDT"}}}).to_string());
+            }
+            if path.starts_with("/markets/") || matches!(path,"/account" | "/orders?status=OPEN&first=100" | "/positions?first=100&includeLost=true&includeHidden=true") {
+                return self.inner.rest(method,path,bearer,body);
+            }
+            anyhow::ensure!(path.starts_with("/orders/matches?first=100&signerAddress="));
+            return Ok(pages[usize::from(path.contains("&after=second"))].to_string());
+        }
         self.inner.rest(method, path, bearer, body)
     }
 }
 fn r27_runtime_transport(mut trader: PredictFunTrader) -> (PredictFunTrader, std::sync::Arc<R27RuntimeTransport>) {
     let transport = std::sync::Arc::new(R27RuntimeTransport {
+        inventory_reads: Default::default(),
+        incident_fault: Default::default(),
+        match_pages: Default::default(),
         inner: trader.client.synthetic.as_ref().unwrap().clone(), calls: Default::default(),
     });
     std::sync::Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(transport.clone());
     (trader, transport)
+}
+
+fn r28_market(id: u64) -> Value {
+    let (yes, no) = if id <= 27 { ("LOST", "WON") } else { ("WON", "LOST") };
+    json!({"id":2000+id,"conditionId":format!("0x{id:064x}"),"isNegRisk":false,"isYieldBearing":false,
+        "feeRateBps":0,"tradingStatus":"CLOSED","status":"RESOLVED","marketVariant":"CRYPTO_UP_DOWN",
+        "categorySlug":format!("q1-{id}"),"outcomes":[{"onChainId":id.to_string(),"status":yes},
+            {"onChainId":(id+100).to_string(),"status":no}]})
+}
+
+#[tokio::test]
+async fn r28_native_history_consumes_every_page_without_detail_or_partial_receipt() {
+    use crate::service::predict_fun::account::manual_restart_1d6a::{RestartObservation,sha256_hex,
+        current_takeover::{recovery_canonical,tests::inputs}};
+    use std::path::Path;
+    assert_eq!(std::env::var("RR26_CANONICAL_OVERLAY").as_deref(),Ok("1"));
+    let (mut s,b,mut i,batch,base)=r28_source_fixture();
+    let root="rr27-fixture/evidence/r28-test";
+    let reports=Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5).unwrap().join("data/reports");
+    let destination=reports.join(root);
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    std::fs::copy(base.join(i["sources"][7]["path"].as_str().unwrap()),destination.join("old-activation.json")).unwrap();
+    std::fs::remove_dir_all(base).unwrap();
+    i["sources"][7]["path"]=json!(format!("{root}/old-activation.json"));
+    i["source_root"]=json!(root);
+    s["read_approval"]["source_root"]=json!(root);
+    let request=r28_freeze_fixture(s,&b,i,&batch,&reports);
+    let (trader,hashes,_,_)=PredictFunTrader::r27_archived_fixture("").await;
+    let (trader,transport)=r27_runtime_transport(trader);
+    let (_,_,raw,_)=inputs();
+    let frame=json!({"kind":"btc5m-startup-observation/4","intent_sha256":sha256_hex(raw.as_bytes()),
+        "safety_facts_sha256":recovery_sha(request.safety()).unwrap(),"safety_facts":request.safety(),
+        "binding":b,"recovery_input":request.recovery().unwrap().input});
+    let observation=RestartObservation::from_frame(&raw,&recovery_canonical(&frame).unwrap(),&hashes,
+        Path::new("synthetic/account-read-config.json"),Path::new("synthetic/reconciliation-pass-1.json"),Utc::now()).unwrap();
+    {
+        let mut context=trader.run_context.write();
+        let context=context.as_mut().unwrap();
+        context.restart_approval=None;
+        context.restart_observation=Some(observation);
+    }
+    trader.begin_history(request.run(),request.window()).unwrap();
+    let own=json!({"signer":trader.identity().trading_address,"hash":hashes[0],"quoteType":"Bid",
+        "amount":"101","price":"500000000000000000","outcome":{"onChainId":"1"},"fee":{"type":"SHARES","amount":"0"}});
+    let mut other=own.clone();
+    other["hash"]=json!(format!("0x{:064x}",999));
+    other["signer"]=json!(format!("0x{:040x}",999));
+    other["quoteType"]=json!("Ask");
+    other["fee"]["type"]=json!("COLLATERAL");
+    let event=json!({"market":r28_market(1),
+        "taker":other,"makers":[own],"transactionHash":format!("0x{:064x}",444),"executedAt":"2026-12-08T15:00:00Z"});
+    let pages=[json!({"data":[],"cursor":"second"}),json!({"data":[event],"cursor":null})];
+    let install=|pages| {
+        *transport.match_pages.lock()=Some(pages);
+        transport.calls.lock().clear();
+        transport.inventory_reads.lock().clear();
+    };
+    let verify_calls=|| {
+        let calls=transport.calls.lock();
+        assert_eq!(calls.len(),2);
+        assert!(calls.iter().all(|p|p.starts_with("/orders/matches?first=100&signerAddress=")&&!p.contains("orderHashes")));
+        assert!(!calls[0].contains("after=") && calls[1].ends_with("&after=second"));
+        assert!(trader.history_proven.read().is_empty() && trader.bound_orders.read().is_empty());
+    };
+    install(pages.clone());
+    let history=trader.reconcile_account_history().await.unwrap();
+    verify_calls();
+    assert_eq!(history.totals.len(),40);
+    assert!(history.totals.values().all(|q|*q==U256::from(101)) && history.recovery_orders.is_empty());
+    let visible=history.visible_sha().unwrap();
+    let proof=history.incident.as_ref().unwrap();
+    let expiry=proof.batch["A"]["expires_at"].as_str().unwrap().parse::<chrono::DateTime<Utc>>().unwrap();
+    let boundary=U256::from(expiry.timestamp() as u64);
+    assert!(proof.check_execution_boundary(boundary,Utc::now()).is_err());
+    proof.check_execution_boundary(boundary+U256::from(1),Utc::now()).unwrap();
+    for key in ["removal_locked_until","expires_at"] {
+        let mut changed=proof.clone();
+        changed.batch["A"][key]=json!("2026-12-08T15:00:00.001Z");
+        assert!(changed.check_execution_boundary(boundary+U256::from(1),Utc::now()).is_err());
+    }
+    let mut moved=pages.clone();
+    moved[0]["data"]=moved[1]["data"].take(); moved[1]["data"]=json!([]);
+    install(moved);
+    assert_eq!(trader.reconcile_account_history().await.unwrap().visible_sha().unwrap(),visible);
+    verify_calls();
+    for (path,value) in [("/data/0/makers/0/hash",json!(hashes[50])),("/data/0/makers/0/fee",Value::Null),
+        ("/data/0/makers/0/outcome/onChainId",json!("888")),("/cursor",json!("second")),
+        ("/data/0/makers/0/hash",json!(format!("0x{:064x}",4444))), ("/data/0/executedAt",json!("2026-12-09T00:00:00Z"))] {
+        let mut changed=pages.clone();
+        *changed[1].pointer_mut(path).unwrap()=value;
+        install(changed);
+        assert!(trader.reconcile_account_history().await.is_err(),"{path}");
+        verify_calls();
+    }
+    // The same net shares can come from a paid taker buy or a free maker fill.
+    // Counterparty fees must never be subtracted from this account's Q1.
+    let mut paid = pages.clone();
+    let trade = &mut paid[1]["data"][0];
+    trade["taker"] = own.clone();
+    trade["taker"]["amount"] = json!("103");
+    trade["taker"]["fee"]["amount"] = json!("2");
+    trade["makers"][0] = other.clone();
+    trade["makers"][0]["amount"] = json!("103");
+    install(paid.clone());
+    let paid_history = trader.reconcile_account_history().await.unwrap();
+    assert_eq!(paid_history.totals, history.totals);
+    assert_ne!(paid_history.visible_sha().unwrap(), visible);
+    verify_calls();
+    let mut seller = pages.clone();
+    seller[1]["data"][0]["taker"]["fee"]["amount"] = json!("1");
+    install(seller.clone());
+    let counter_fee = trader.reconcile_account_history().await.unwrap();
+    assert_eq!(counter_fee.totals, history.totals);
+    assert_ne!(counter_fee.visible_sha().unwrap(), visible);
+    verify_calls();
+    for (source, path, value, reason) in [
+        (&paid, "/taker/fee/amount", json!("3"), "R28_VISIBLE_NET_DRIFT"),
+        (&paid, "/taker/amount", json!("104"), "R28_VISIBLE_NET_DRIFT"),
+        (&paid, "/taker/fee/type", json!("COLLATERAL"), "R28_LEG_FEE"),
+        (&paid, "/taker/quoteType", json!("Ask"), "R28_LEG_FEE"),
+        (&paid, "/makers/0/fee/amount", json!("1"), "R28_LEG_FEE"),
+        (&pages, "/makers/0/fee/amount", json!("1"), "R28_LEG_FEE"),
+        (&pages, "/makers/0/quoteType", json!("Ask"), "R28_VISIBLE_NET_DRIFT"),
+        (&seller, "/taker/fee/type", json!("SHARES"), "R28_LEG_FEE"),
+        (&seller, "/taker/fee/amount", json!("51"), "R28_LEG_FEE"),
+        (&pages, "/makers/0/signer", other["signer"].clone(), "STARTUP_HISTORY_CONFLICT"),
+        (&pages, "/executedAt", batch["reads"][0]["finished_at"].clone(), "R28_FIRST_READ_OVERLAP"),
+        (&pages, "/executedAt", json!("2026-12-08T15:30:02.081Z"), "R28_BETWEEN_READS"),
+        (&pages, "/executedAt", batch["reads"][1]["started_at"].clone(), "R28_SECOND_READ_OVERLAP"),
+        (&pages, "/executedAt", batch["cut"]["read_finished_at"].clone(), "R28_AFTER_DUAL_READ"),
+        (&pages, "/executedAt", batch["cut"]["event_time"].clone(), "R28_AT_OR_AFTER_ACCEPTED"),
+    ] {
+        let mut changed = source.clone();
+        *changed[1]["data"][0].pointer_mut(path).unwrap() = value;
+        install(changed);
+        let (result, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+        let error = result.err().unwrap();
+        assert_eq!(error.downcast_ref::<crate::service::venue::VenueError>().unwrap().reason, reason, "{path}");
+        assert!(receipt.is_none() && cold_required(&trader).unwrap());
+        verify_calls(); // Exactly the two match pages, not a later coverage refusal.
+        assert!(!trader.has_staged_history());
+    }
+    for fault in ["gas","allowance","short","cursor"] {
+        *transport.incident_fault.lock()=fault;
+        install(pages.clone());
+        let (result,receipt)=capture(true,trader.read_runtime_account_observation(None),json!({})).await;
+        let error=result.err().unwrap();
+        assert!(!error.downcast_ref::<crate::service::venue::VenueError>().is_some_and(|e|e.reason=="R28_SLOT_MATCHES_FEES_ASOF_COVERAGE_UNKNOWN"));
+        assert!(receipt.is_none() && cold_required(&trader).unwrap());
+        let calls=transport.calls.lock();
+        assert_eq!(calls.iter().filter(|p|p.starts_with("/orders/matches?")).count(),2);
+        assert!(!calls.iter().any(|p|p.starts_with("/orders/")&&!p.starts_with("/orders/matches?")));
+        assert_eq!(calls.iter().filter(|p|p.starts_with("/positions?")).count(),if fault=="cursor" {2} else {0});
+    }
+    for (fault, reason, balances) in [
+        ("atom", "R28_ZERO_INVENTORY", 1),
+        ("stale", "R28_POSITION_BALANCE", 1),
+        ("empty", "R28_RETIRED_POSITION_EXCLUSION_UNKNOWN", 1),
+        ("position_id", "R28_POSITION_MARKET", 0),
+        ("active", "R28_POSITION_MARKET", 0),
+        ("outcome", "R28_POSITION_MARKET", 0),
+        ("foreign", "R28_UNEXPLAINED_INVENTORY", 0),
+        ("claim_position", "R28_CLAIM_POSITION", 0),
+        ("condition", "R28_RETIREMENT_MARKET", 1),
+        ("registry", "CONDITION_TOKEN_MISMATCH", 1),
+        ("unresolved", "R28_UNSETTLED", 1),
+        ("payout", "R28_SETTLEMENT_DRIFT", 27),
+        ("pending", "R28_PENDING_CLAIM", 28),
+        ("last", "R28_PENDING_CLAIM", 40),
+    ] {
+        *transport.incident_fault.lock() = fault;
+        install(pages.clone());
+        let (result, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+        let error = result.err().unwrap();
+        assert!(transport.calls.lock().iter().any(|p| p.starts_with("/positions?")));
+        if balances > 0 {
+            assert!(transport.calls.lock().iter().any(|p| p == "/markets/2001"));
+            assert!(transport.calls.lock().iter().any(|p| p == "/categories/q1-1"));
+        }
+        assert!(!trader.has_staged_history());
+        assert_eq!(*transport.inventory_reads.lock(), (1..=balances).collect::<Vec<_>>());
+        let venue = error.downcast_ref::<crate::service::venue::VenueError>().unwrap();
+        assert_eq!(venue.reason, reason, "{fault}");
+        assert!(receipt.is_none() && cold_required(&trader).unwrap());
+        let calls = transport.calls.lock();
+        assert_eq!(calls.iter().filter(|p|p.starts_with("/orders/matches?")).count(), 2);
+        assert!(!calls.iter().any(|p|p.starts_with("/orders/")&&!p.starts_with("/orders/matches?")));
+        assert!(trader.history_proven.read().is_empty() && trader.bound_orders.read().is_empty());
+    }
+    for (fault, reason) in [("duplicate", "FACT_INCOMPLETE:DUPLICATE_POSITION"),
+        ("pair", "FACT_INCOMPLETE:MARKET_TOKEN_IDENTITY")] {
+        *transport.incident_fault.lock() = fault;
+        install(pages.clone());
+        let (result, receipt) = capture(true, trader.read_runtime_account_observation(None), json!({})).await;
+        assert_eq!(result.err().unwrap().to_string(), reason);
+        assert!(receipt.is_none() && cold_required(&trader).unwrap());
+    }
+    *transport.incident_fault.lock()="";
+    install(pages.clone());
+    let chain = trader.chain_read().await.unwrap();
+    let positions = trader.position_pages(true).await.unwrap();
+    check_incident_retirements(&chain, &history, positions).await.unwrap();
+    assert_eq!(*transport.inventory_reads.lock(), (1..=40).collect::<Vec<_>>());
+    assert!(!trader.has_staged_history() && cold_required(&trader).unwrap());
+    install(pages);
+    let (result,receipt)=capture(true,trader.read_runtime_account_observation(None),json!({})).await;
+    let error=result.err().unwrap();
+    assert!(error.downcast_ref::<crate::service::venue::VenueError>().is_some_and(|e|e.reason=="R28_SLOT_MATCHES_FEES_ASOF_COVERAGE_UNKNOWN"));
+    assert!(receipt.is_none() && cold_required(&trader).unwrap());
+    let mut rpc=transport.calls.lock().split_off(2);
+    assert!(!trader.has_staged_history());
+    assert_eq!(*transport.inventory_reads.lock(), (1..=40).collect::<Vec<_>>());
+    for id in (1..=40).rev() {
+        assert_eq!(rpc.pop().unwrap(), "eth_call");
+        assert_eq!(rpc.pop().unwrap(), "eth_call");
+        assert_eq!(rpc.pop().unwrap(), format!("/categories/q1-{id}"));
+        assert_eq!(rpc.pop().unwrap(), format!("/markets/{}", 2000+id));
+    }
+    let market_path=format!("/markets/{}",proof.batch["A"]["market_id"].as_str().unwrap().parse::<u64>().unwrap());
+    assert_eq!(rpc.iter().filter(|p|**p==market_path).count(),1);
+    rpc.retain(|p|p!=&market_path);
+    rpc.sort();
+    assert_eq!(rpc,["/account","/orders?status=OPEN&first=100","/positions?first=100&includeLost=true&includeHidden=true",
+        "eth_call","eth_call","eth_call","eth_call",
+        "eth_call","eth_call","eth_call","eth_call","eth_chainId","eth_getBalance","eth_getBlockByNumber"]);
+    verify_calls();
+    std::fs::remove_dir_all(destination).unwrap();
 }
 
 /// Full runtime fixture: archive bytes and raw DTO/RPC, never a qualified HistoryRead.

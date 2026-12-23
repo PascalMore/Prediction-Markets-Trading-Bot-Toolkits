@@ -367,14 +367,22 @@ impl PredictFunTrader {
 
     /// Read all position pages; duplicate tokens and cursor loops are ambiguous.
     pub(super) async fn read_positions(&self) -> anyhow::Result<Vec<(String, U256)>> {
+        Ok(self.position_pages(false).await?.into_iter()
+            .map(|(token, amount, _)| (token, amount)).collect())
+    }
+
+    async fn position_pages(&self, include_retired: bool) -> anyhow::Result<Vec<(String, U256, ApiMarket)>> {
         let mut cursor: Option<String> = None;
         let mut seen = std::collections::HashSet::new();
-        let mut out: Vec<(String, U256)> = Vec::new();
+        let mut out: Vec<(String, U256, ApiMarket)> = Vec::new();
         for _ in 0..super::fills::MAX_PAGES {
             let mut url = url::Url::parse("https://synthetic.invalid/positions").unwrap();
             {
                 let mut query = url.query_pairs_mut();
                 query.append_pair("first", "100");
+                if include_retired {
+                    query.append_pair("includeLost", "true").append_pair("includeHidden", "true");
+                }
                 if let Some(cursor) = &cursor {
                     query.append_pair("after", cursor);
                 }
@@ -388,16 +396,18 @@ impl PredictFunTrader {
                 .await.map_err(|error| super::request::account_read_error(error, "POSITIONS"))?;
             for position in page.data {
                 self.check_history_market(&position.market)?;
-                self.client.remember_market(&position.market);
+                // Keep the actual position binding until the independent Q1 market read.
+                if !include_retired { self.client.remember_market(&position.market); }
                 if out
                     .iter()
-                    .any(|(token, _)| token == &position.outcome.on_chain_id)
+                    .any(|(token, _, _)| token == &position.outcome.on_chain_id)
                 {
                     anyhow::bail!("FACT_INCOMPLETE:DUPLICATE_POSITION");
                 }
                 out.push((
                     position.outcome.on_chain_id,
                     super::decimal_to_wei_exact(&position.amount)?,
+                    position.market,
                 ));
             }
             match page.cursor.filter(|cursor| !cursor.is_empty()) {

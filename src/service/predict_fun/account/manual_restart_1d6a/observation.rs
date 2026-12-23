@@ -35,10 +35,15 @@ impl RestartObservation {
             || config.parent() != output.parent() {
             return Err(Refusal::ApprovalDrift);
         }
-        RestartReadSettings::from_raw(raw).map_err(|_| Refusal::ApprovalDrift)?;
+        let settings = RestartReadSettings::from_raw(raw).map_err(|_| Refusal::ApprovalDrift)?;
         let text = std::str::from_utf8(frame).map_err(|_| Refusal::ApprovalDrift)?;
         let value = crate::config::run_parameters::strict_value(text).map_err(|_| Refusal::ApprovalDrift)?;
-        let recovery = value["kind"] == "btc5m-startup-observation/3";
+        let kind = value["kind"].as_str().ok_or(Refusal::ApprovalDrift)?;
+        let safety_version = value["safety_facts"]["schema_version"].as_str().ok_or(Refusal::ApprovalDrift)?;
+        let recovery_version = value.get("recovery_input").map(|input|
+            input["schema_version"].as_str().ok_or(Refusal::ApprovalDrift)).transpose()?;
+        super::current_takeover::check_private_versions(kind, safety_version, recovery_version)?;
+        let recovery = matches!(kind, "btc5m-startup-observation/3" | "btc5m-startup-observation/4");
 
         if recovery {
             exact(&value, &["kind", "intent_sha256", "safety_facts_sha256", "safety_facts", "binding", "recovery_input"])?;
@@ -56,9 +61,21 @@ impl RestartObservation {
             let request = super::current_takeover::bind(safety, &value["binding"], None, now)?;
 
             let request = if recovery { request.bind_recovery(&value["recovery_input"], None)? } else { request };
-
+            if kind == "btc5m-startup-observation/4" {
+                let approval = &safety["read_approval"];
+                let intent = settings.intent();
+                if approval["intent_sha256"] != sha256_hex(raw.as_bytes())
+                    || approval["budget_atoms"] != intent.budget.to_string()
+                    || approval["operations_mode"] != intent.operations_mode.as_str()
+                    || approval["duration_seconds"].as_u64() != Some(intent.duration_seconds)
+                    || intent.bps != 2000 {
+                    return Err(Refusal::ApprovalDrift);
+                }
+            }
             request.check_declaration(declared)?;
-            let safety_sha = sha256_hex(&startup_settlement::canonical_lf(safety)?);
+            let safety_sha = if kind == "btc5m-startup-observation/4" {
+                super::current_takeover::recovery_sha(safety)?
+            } else { sha256_hex(&startup_settlement::canonical_lf(safety)?) };
             if value["safety_facts_sha256"] != safety_sha { return Err(Refusal::ApprovalDrift); }
             return Ok(Self { request: Qualification::Current(request), intent_sha: sha256_hex(raw.as_bytes()),
                 context_sha: sha256_hex(frame), safety_sha, declared: declared.to_vec() });

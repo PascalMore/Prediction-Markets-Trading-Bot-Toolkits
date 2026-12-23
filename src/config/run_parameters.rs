@@ -76,6 +76,16 @@ pub fn public_run_phase(raw: &str) -> Result<PublicRunPhase> {
     let policy = settings.and_then(|s| s.get("loss_policy"));
     let bps = settings.and_then(|s| s.get("max_loss_bps"));
     let approval = value.get("manual_restart_1d6a");
+    if let Some(approval) = approval {
+        let incident = approval["schema_version"] == "btc5m-manual-restart/5";
+        if incident != (approval["current_takeover_evidence"]["schema_version"] == "btc5m-restart-safety-facts/4")
+            || incident != (approval["recovery_input"]["schema_version"] == "btc5m-unknown-recovery-input/2")
+            || incident != approval.get("confirmation_sha256").is_some()
+            || incident != approval.get("launch_permission_sha256").is_some()
+            || (incident && (bps.and_then(|b| b.as_u64()) != Some(2000) || raw.len() > 131072)) {
+            bail!("RESTART_APPROVAL_DRIFT");
+        }
+    }
     if policy.is_none() && bps.is_none() {
         if approval.is_some_and(|a| a.get("schema_version").is_some()) {
             bail!("RESTART_APPROVAL_DRIFT");
@@ -90,7 +100,7 @@ pub fn public_run_phase(raw: &str) -> Result<PublicRunPhase> {
     match (loss.is_some(), approval.is_some()) {
         (false, false) => Ok(PublicRunPhase::StartupEquityIntent),
         (true, true) if matches!(approval.and_then(|a| a.get("schema_version")).and_then(|s| s.as_str()),
-            Some("btc5m-manual-restart/2" | "btc5m-manual-restart/3" | "btc5m-manual-restart/4")) => Ok(PublicRunPhase::StartupEquityFinal),
+            Some("btc5m-manual-restart/2" | "btc5m-manual-restart/3" | "btc5m-manual-restart/4" | "btc5m-manual-restart/5")) => Ok(PublicRunPhase::StartupEquityFinal),
         _ => bail!("RESTART_APPROVAL_DRIFT"),
     }
 }
@@ -166,7 +176,7 @@ pub fn check_percent_parameters(raw: &str, params: &RunParameters) -> Result<()>
     let cash = atom("cash_atoms")?;
     let loss = startup_equity_loss(cash, intent.bps)?;
     if approval.get("old_risk_atoms").is_some()
-        || !matches!(approval["schema_version"].as_str(), Some("btc5m-manual-restart/2" | "btc5m-manual-restart/3" | "btc5m-manual-restart/4"))
+        || !matches!(approval["schema_version"].as_str(), Some("btc5m-manual-restart/2" | "btc5m-manual-restart/3" | "btc5m-manual-restart/4" | "btc5m-manual-restart/5"))
         || approval["loss_policy"] != "startup_equity_percent_v1"
         || integer_token(raw, "/manual_restart_1d6a/max_loss_bps")? != intent.bps
         || integer_token(raw, "/manual_restart_1d6a/duration_seconds")? != intent.duration_seconds
