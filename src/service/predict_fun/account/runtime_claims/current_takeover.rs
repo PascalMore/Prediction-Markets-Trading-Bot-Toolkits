@@ -22,6 +22,7 @@ pub(in crate::service::predict_fun::account) fn cold_required(trader: &PredictFu
 }
 
 tokio::task_local! { static RECEIPT: RefCell<Option<Value>>; }
+tokio::task_local! { static CAPTURE_FIELDS: Value; }
 
 /// Borrow only the trader and scope value, never a lock across an await.
 /// Each successful layer disarms itself; an outer late failure still cleans up.
@@ -54,6 +55,11 @@ type RecoverySlot<'a> = (&'a RecoveryConstraints, &'a [RecoveryOrder], &'a str, 
 /// Open only the bounded relative source and compare descriptor/path identity.
 /// No cache, environment path fallback, subprocess, or network read is used.
 fn read_recovery_source(base: &std::path::Path, relative: &str, expected: &str, limit: usize) -> anyhow::Result<Vec<u8>> {
+    Ok(open_recovery_source(base,relative,expected,limit)?.0)
+}
+
+fn open_recovery_source(base: &std::path::Path, relative: &str, expected: &str, limit: usize)
+    -> anyhow::Result<(Vec<u8>,std::fs::File)> {
     use std::io::Read;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     unsafe extern "C" { fn geteuid() -> u32; }
@@ -93,7 +99,7 @@ fn read_recovery_source(base: &std::path::Path, relative: &str, expected: &str, 
         || super::super::manual_restart_1d6a::sha256_hex(&bytes) != expected {
         return Err(Refusal::ApprovalDrift.into());
     }
-    Ok(bytes)
+    Ok((bytes,file))
 }
 
 /// Reopen the I and S3 union once in this slot, preserving original bytes.
@@ -144,6 +150,54 @@ fn reopen_recovery_sources(request: &ValidatedCurrentTakeover, reports: &std::pa
         result.insert(role, read.get(&path).ok_or(Refusal::ApprovalDrift)?.clone());
     }
     Ok(result)
+}
+
+// Only synthetic parent files live on the test's private tmpfs. The source
+// union and its eight role checks always use the original reports root.
+#[cfg(test)]
+tokio::task_local! { static TEST_PARENT_FILES: std::path::PathBuf; }
+
+/// Reopen the immutable machine attempt and both authorizations, outside State.
+/// The returned descriptor is independent of the parent's open file description.
+pub(in crate::service::predict_fun::account) fn incident_control(request: &ValidatedCurrentTakeover)
+    -> anyhow::Result<(std::fs::File, chrono::DateTime<Utc>, chrono::DateTime<Utc>)> {
+    use chrono::DateTime;
+    use std::os::unix::fs::MetadataExt;
+    let reports = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5)
+        .ok_or(Refusal::ApprovalDrift)?.join("data/reports");
+    #[cfg(test)]
+    let reports = TEST_PARENT_FILES.try_with(Clone::clone).unwrap_or(reports);
+    let outer = request.incident_final().ok_or(Refusal::ApprovalDrift)?;
+    let read = &request.safety()["read_approval"];
+    let root = read["source_root"].as_str().ok_or(Refusal::ApprovalDrift)?;
+    let time = |v:&Value| -> anyhow::Result<DateTime<Utc>> {
+        Ok(v.as_str().ok_or(Refusal::ApprovalDrift)?.parse()?)
+    };
+    let start = time(&outer["started_at"])?;
+    let day = start.checked_add_signed(chrono::Duration::hours(8)).ok_or(Refusal::ApprovalDrift)?;
+    let directory = format!("{}-btc5m-controlled-paper/evidence/launch-attempts/{}",day.format("%Y-%m-%d"),request.run());
+    let load = |base:&str,name:&str,key:&str,limit| -> anyhow::Result<_> {
+        let (bytes,file) = open_recovery_source(&reports,&format!("{base}/{name}.json"),
+            outer[key].as_str().ok_or(Refusal::ApprovalDrift)?,limit)?;
+        Ok((crate::config::run_parameters::strict_value(std::str::from_utf8(&bytes)?)?,file))
+    };
+    let (attempt,_) = load(&directory,"attempt-reserved","verified_evidence_sha256",65536)?;
+    let (confirmation,file) = load(root,"confirmation","confirmation_sha256",1048576)?;
+    let (permission,_) = load(root,"launch-permission","launch_permission_sha256",1048576)?;
+    let record = &attempt["restart_preparation"];
+    let meta = file.metadata()?;
+    if record["confirmation_file"] != json!({"dev":meta.dev(),"ino":meta.ino()})
+        || record["confirmation_sha256"] != outer["confirmation_sha256"]
+        || record["launch_permission_sha256"] != outer["launch_permission_sha256"] {
+        return Err(Refusal::ApprovalDrift.into());
+    }
+    let first_sha = record["first_read_sha256"].as_str().ok_or(Refusal::ApprovalDrift)?;
+    let first = read_recovery_source(&reports,&format!("{directory}/reconciliation-pass-1.json"),first_sha,1048576)?;
+    let first = crate::config::run_parameters::strict_value(std::str::from_utf8(&first)?)?;
+    request.check_confirmation(&confirmation,&permission,first_sha,time(&first["observation"]["finished_at"])?,
+        &first["restart_preparation"]["business_facts"]["changes"],Utc::now())?;
+    Ok((file,start,time(&confirmation["expires_at"])?.min(time(&permission["expires_at"])? )
+        .min(time(&read["expires_at"])?).min(time(&outer["deadline_at"])?)))
 }
 
 /// FINAL and seed independently reopen the parent's bound inputs before transport.
@@ -205,6 +259,8 @@ fn reopen_incident_final(request: &ValidatedCurrentTakeover, proof: &mut Inciden
     request.check_first_preparation(&first,&attempt,proof)?;
     request.check_confirmation(&confirmation,&permission,first_sha.as_str().ok_or(Refusal::ApprovalDrift)?,
         time(&first["observation"]["finished_at"])?,&first["restart_preparation"]["business_facts"]["changes"],Utc::now())?;
+    proof.first_changes = Some(first["restart_preparation"]["business_facts"]["changes"].clone());
+    proof.first_coverage = Some(first["restart_preparation"]["business_facts"]["coverage"].clone());
     proof.first_visible = Some(first["restart_preparation"]["business_facts"]["visible_sha256"]
         .as_str().ok_or(Refusal::ApprovalDrift)?.to_owned());
     Ok(())
@@ -235,29 +291,30 @@ pub(in crate::service::predict_fun::account) fn verified_sources(
     if incident.as_ref().is_some_and(|proof| proof.batch["route"] != incident_route(trader.client.deployment)) {
         return Err(Refusal::ApprovalDrift.into());
     }
+    #[cfg(test)]
+    let reports = TEST_PARENT_FILES.try_with(Clone::clone).unwrap_or(reports);
     if let Some(proof) = &mut incident { reopen_incident_final(&request,proof,&reports,&sources)?; }
     guard.disarm();
     Ok((Some(request),incident))
 }
 
 /// Check the incident's actual BUY route at the approved budget, never a zero probe.
-pub(super) async fn check_incident_route(chain: &ChainRead<'_>, proof: &IncidentHistory,
-    request: &ValidatedCurrentTakeover) -> anyhow::Result<()> {
+pub(super) async fn check_incident_route(chain: &ChainRead<'_>, history: &startup_history::HistoryRead,
+    request: &ValidatedCurrentTakeover) -> anyhow::Result<Value> {
+    let proof = history.incident.as_ref().ok_or(Refusal::ApprovalDrift)?;
     let order = &proof.batch["A"];
     let id = order["market_id"].as_str().ok_or(Refusal::ApprovalDrift)?.parse::<u64>()?;
     let token = order["token"].as_str().ok_or(Refusal::ApprovalDrift)?;
     let required = request.safety()["read_approval"]["budget_atoms"].as_str()
         .ok_or(Refusal::ApprovalDrift)?.parse::<U256>()?;
     if required.is_zero() { return Err(Refusal::ApprovalDrift.into()); }
-    let market = chain.trader.client.get::<super::super::ApiMarket>(&format!("/markets/{id}")).await
-        .map_err(|error| crate::service::predict_fun::request::account_read_error(error,"MARKET"))?.data;
+    let (market, _, _) = history.markets.get(&id).ok_or(Refusal::ApprovalDrift)?;
     if market.id != id || market.outcomes.len()!=2 || !market.outcomes.iter().any(|o|o.on_chain_id==token) {
         return Err(Refusal::ApprovalDrift.into());
     }
-    chain.trader.check_history_market(&market)?;
-    chain.authorize(&market,token.parse()?,crate::models::Side::Buy,required).await?;
-    chain.trader.client.remember_market(&market);
-    Ok(())
+    chain.trader.check_history_market(market)?;
+    chain.authorization_read(market, token.parse()?, crate::models::Side::Buy, required).await?
+        .ok_or_else(|| Refusal::ApprovalDrift.into())
 }
 
 fn incident_market_matches(row: &Value, market: &ApiMarket) -> bool {
@@ -272,8 +329,9 @@ fn incident_market_matches(row: &Value, market: &ApiMarket) -> bool {
 pub(super) async fn check_incident_retirements(
     chain: &ChainRead<'_>, history: &startup_history::HistoryRead,
     positions: Vec<(String, U256, ApiMarket)>,
-) -> anyhow::Result<()> {
-    use crate::service::venue::MarketData;
+) -> anyhow::Result<(ExplainedPositions, Value)> {
+    let mut explanation = ExplainedPositions::default();
+    let mut current = json!({"settled_zero":[],"retired_history_claims":[]});
     let refuse = |reason: &'static str| VenueError::new(VenueErrorCode::ReconciliationRequired, "POSITIONS", reason);
     let proof = history.incident.as_ref().ok_or(Refusal::ApprovalDrift)?;
     let groups = &proof.batch["contributions"];
@@ -303,15 +361,12 @@ pub(super) async fn check_incident_retirements(
         let token = row["token"].as_str().ok_or(Refusal::ApprovalDrift)?;
         let id = row["market_id"].as_u64().ok_or(Refusal::ApprovalDrift)?;
         let quantity = *history.totals.get(token).ok_or(Refusal::ApprovalDrift)?;
-        // Use the exact response behind settlement_market, not an earlier cache hit.
-        let (read, native) = capture_native_market(trader.client.settlement_market(id)).await;
-        let market = read?;
-        let binding = native.ok_or_else(|| refuse("R28_RETIREMENT_MARKET"))?;
-        let route = trader.client.market_for_token(token).map_err(|_| refuse("R28_RETIREMENT_MARKET"))?;
-        if !incident_market_matches(row, &route) || binding.id != id || binding.condition != route.condition_id
+        // Use the very response whose category determined the protocol before matches.
+        let (route, market, binding) = history.markets.get(&id).ok_or_else(|| refuse("R28_RETIREMENT_MARKET"))?;
+        if !incident_market_matches(row, route) || binding.id != id || binding.condition != route.condition_id
             || binding.tokens[0] != route.outcomes[0].on_chain_id || binding.tokens[1] != route.outcomes[1].on_chain_id
             || binding.neg_risk != route.is_neg_risk || binding.yield_bearing != route.is_yield_bearing
-            || !history.matches_market(trader, &route) {
+            || !history.matches_market(trader, route) {
             return Err(refuse("R28_RETIREMENT_MARKET").into());
         }
         let position = observed.get(token);
@@ -319,7 +374,7 @@ pub(super) async fn check_incident_retirements(
             || held.is_yield_bearing != binding.yield_bearing) {
             return Err(refuse("R28_POSITION_MARKET").into());
         }
-        let official = PredictFunTrader::settlement_from_market(token, &route, market)?
+        let official = PredictFunTrader::settlement_from_market(token, route, market.clone())?
             .ok_or_else(|| refuse("R28_UNSETTLED"))?;
         let status = official.settled_zero(token);
         let claimed = row["payout_millionths"] != 0;
@@ -329,8 +384,8 @@ pub(super) async fn check_incident_retirements(
                 row["payout_millionths"] != claim.payout_millionths || row["claim_atoms"] != claim.claim_atoms.to_string())) {
             return Err(refuse("R28_SETTLEMENT_DRIFT").into());
         }
-        chain.token_identity(&route, token.parse()?).await?;
-        let inventory = chain.position_balance(&route, token).await?;
+        chain.token_identity(route, token.parse()?).await?;
+        let inventory = chain.position_balance(route, token).await?;
         if !inventory.is_zero() {
             if claimed { return Err(refuse("R28_PENDING_CLAIM").into()); }
             if inventory != quantity { return Err(refuse("R28_ZERO_INVENTORY").into()); }
@@ -343,8 +398,111 @@ pub(super) async fn check_incident_retirements(
             return Err(VenueError::new(VenueErrorCode::FactIncomplete, "POSITIONS",
                 "R28_RETIRED_POSITION_EXCLUSION_UNKNOWN").into());
         }
+        if row["chain_inventory_atoms"] != inventory.to_string() {
+            return Err(refuse("R28_UNEXPLAINED_INVENTORY_CHANGE").into());
+        }
+        let group = if claimed {
+            explanation.claimed_win.push(official.claimed_win(token, quantity).ok_or(Refusal::ApprovalDrift)?);
+            "retired_history_claims"
+        } else {
+            explanation.settled_zero.push(status);
+            "settled_zero"
+        };
+        let mut checked = row.clone();
+        checked["chain_inventory_atoms"] = json!(inventory.to_string());
+        current[group].as_array_mut().ok_or(Refusal::ApprovalDrift)?.push(checked);
+        explanation.official.insert(token.to_owned(), official);
     }
-    Ok(())
+    explanation.explained = true;
+    Ok((explanation, current))
+}
+
+/// Bind this cold slot without converting the incident to an order FINAL.
+pub(super) fn qualify_incident(
+    request: &ValidatedCurrentTakeover, chain: &ChainRead<'_>, history: &startup_history::HistoryRead,
+    snapshot: &AccountSnapshot, mut retired: Value, allowance: Value, changes: Value,
+    activity: (Value,Value), started: i64,
+) -> anyhow::Result<bool> {
+    use super::super::manual_restart_1d6a::current_takeover::recovery_canonical;
+    let trader = chain.trader;
+    let proof = history.incident.as_ref().ok_or(Refusal::ApprovalDrift)?;
+    let binding = request.recovery().ok_or(Refusal::ApprovalDrift)?;
+    let cash = snapshot.collateral_atoms.ok_or(Refusal::OpeningCash)?;
+    let gas = snapshot.gas_atoms.ok_or(Refusal::ApprovalDrift)?;
+    if context_request(trader).as_ref()!=Some(request) || !cold_required(trader)?
+        || !snapshot.positions_explained || !snapshot.complete || !snapshot.positions.is_empty()
+        || !snapshot.open_orders.is_empty() || retired != proof.batch["contributions"]
+        || proof.input_sha != recovery_sha(&binding.input)? {
+        return Err(Refusal::ApprovalDrift.into());
+    }
+    let context = trader.run_context.read();
+    let context = context.as_ref().ok_or(Refusal::ApprovalRequired)?;
+    request.check_declaration(&context.reconciled_orders)?;
+    binding.constraints.check_declaration(&context.reconciled_orders)?;
+    let phase = if let Some(observation) = &context.restart_observation {
+        observation.check(&snapshot.identity,context)?;
+        "OBSERVATION"
+    } else {
+        context.restart_approval.as_ref().ok_or(Refusal::ApprovalRequired)?.bind(
+            &super::super::manual_restart_1d6a::Opening { identity:&snapshot.identity,
+                budget:context.budget_atoms.ok_or(Refusal::ApprovalDrift)?, collateral:cash,
+                now:super::super::manual_restart_1d6a::restart_utc_now() })?;
+        if RECEIPT.try_with(|_| ()).is_ok() { "FINAL" } else { "SEED" }
+    };
+    if phase != "SEED" && !CAPTURE_FIELDS.try_with(|fields| fields["phase"]==phase
+        && fields["approval_cash_checked"]==(phase=="FINAL")).unwrap_or(false) {
+        return Err(Refusal::ApprovalDrift.into());
+    }
+    retired["collateral_atoms"] = json!(cash.to_string());
+    retired["gas_atoms"] = json!(gas.to_string());
+    retired["positions_explained"] = json!(snapshot.positions_explained);
+    retired["open_orders"] = json!(snapshot.open_orders);
+    retired["positions"] = json!([]);
+    let facts = request.facts(retired)?;
+    let facts_sha = recovery_sha(&facts)?;
+    let partition: Vec<_> = context.reconciled_orders.iter().enumerate()
+        .map(|(index,hash)| json!([hash,if index<50 {"H"} else {"A"}])).collect();
+    let pages = PAGES.with(|slot| slot.take());
+    let mut markets = Vec::new();
+    for (id,(market,_,_)) in &history.markets {
+        let slug = market.category_slug.as_ref().ok_or(Refusal::ApprovalDrift)?;
+        let category = pages.categories.get(slug).ok_or(Refusal::ApprovalDrift)?;
+        markets.push(json!([id,category,slug,market.is_neg_risk,market.is_yield_bearing]));
+    }
+    let visible = history.visible_sha()?;
+    let coverage = json!({"scope":request.incident_scope(&proof.batch["route"],&Value::Array(markets)),
+        "measured":{"account_facts_sha256":facts_sha,"activity":activity.1,"fees":history.incident_fees()?,"allowance":allowance,
+            "open_orders":snapshot.open_orders,"visible_sha256":visible},
+        "unknown":request.incident_unknown()});
+    let business = json!({"schema_version":"btc5m-unknown-recovery-business/2","input_sha256":proof.input_sha,
+        "current_takeover_facts_sha256":facts_sha,"partition_sha256":recovery_sha(&json!(partition))?,
+        "contributions_sha256":recovery_sha(&proof.batch["contributions"])?,"visible_sha256":visible,
+        "incident":{"constraints_sha256":recovery_sha(&binding.input["unresolved"][0])?,"status":"UNKNOWN",
+            "execution_boundary_passed":true,"historical_writeoff":true},"coverage":coverage,"changes":changes});
+    request.check_recovery_facts(&business)?;
+    let business_sha = recovery_sha(&business)?;
+    let block = u64::from_str_radix(chain.block.trim_start_matches("0x"),16)?;
+    let evidence = json!({"schema_version":"btc5m-unknown-recovery-observation/2","phase":phase,
+        "input_sha256":proof.input_sha,"business_facts_sha256":business_sha,
+        "interval":{"start_ms":started,"end_ms":Utc::now().timestamp_millis()},
+        "block":{"number":block,"hash":chain.hash,"timestamp":u64::try_from(chain.timestamp)?},
+        "requests":pages.requests,"sources":pages.sources,
+        "watermarks":{"activity_query":activity.0,"rest":"NO_DISCLOSED_FINAL_WATERMARK","chain":block,
+            "rpc":{"calls":pages.calls,"params_sha256":recovery_sha(&json!(pages.params))?,
+                "results_sha256":recovery_sha(&json!(pages.results))?}}});
+    request.check_incident_evidence(&evidence,&business,proof)?;
+    proof.check_cash_changes(&business["changes"],cash)?;
+    let result = json!({"schema_version":"btc5m-unknown-recovery-result/2","input_sha256":proof.input_sha,
+        "business_facts_sha256":business_sha,"current_takeover_facts_sha256":facts_sha,
+        "observation_evidence_sha256":recovery_sha(&evidence)?});
+    if recovery_canonical(&business)?.len()>32768 || recovery_canonical(&evidence)?.len()>32768
+        || recovery_canonical(&result)?.len()>4096 { return Err(Refusal::ApprovalDrift.into()); }
+    request.check_identity(&snapshot.identity,Utc::now())?;
+    if phase != "SEED" {
+        RECEIPT.with(|slot| *slot.borrow_mut()=Some(json!({"facts":facts,"recovery":result,
+            "business_facts":business,"observation_evidence":evidence})));
+    }
+    Ok(phase=="SEED")
 }
 
 pub(super) async fn qualify(
@@ -454,7 +612,7 @@ pub(in crate::service::predict_fun::account) async fn capture<T>(
         return (result, receipt.map(|receipt| receipt.preparation(fields)));
     }
     RECEIPT.scope(RefCell::new(None), async {
-        let result = read.await;
+        let result = CAPTURE_FIELDS.scope(fields.clone(), Box::pin(read)).await;
         let receipt = RECEIPT.with(|slot| slot.borrow_mut().take());
         let preparation = receipt.and_then(|receipt| {
             let facts = &receipt["facts"];
@@ -465,6 +623,14 @@ pub(in crate::service::predict_fun::account) async fn capture<T>(
                 fields["schema_version"] = json!("btc5m-unknown-recovery-preparation/1");
                 fields["recovery_result_sha256"] = json!(recovery_sha(&receipt["recovery"]).ok()?);
                 fields["recovery_result"] = receipt["recovery"].clone();
+                if receipt["recovery"]["schema_version"] == "btc5m-unknown-recovery-result/2" {
+                    use super::super::manual_restart_1d6a::current_takeover::recovery_canonical;
+                    fields["schema_version"] = json!("btc5m-unknown-recovery-preparation/2");
+                    fields["business_facts"] = receipt["business_facts"].clone();
+                    fields["observation_evidence"] = receipt["observation_evidence"].clone();
+                    if fields["current_takeover_facts_sha256"] != receipt["recovery"]["current_takeover_facts_sha256"]
+                        || recovery_canonical(&fields).ok()?.len()>65536 { return None; }
+                }
             }
             Some(fields)
         });

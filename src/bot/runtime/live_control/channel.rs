@@ -130,6 +130,8 @@ pub struct PendingAck {
 /// critical order at a time, and a second one is a protocol failure.
 #[derive(Debug, Default)]
 pub struct ControlChannel {
+    reader: std::sync::OnceLock<i32>,
+    disconnected: std::sync::atomic::AtomicBool,
     pending: Mutex<Option<PendingAck>>,
     confirmed: Mutex<Vec<PendingAck>>,
     #[cfg(test)]
@@ -137,6 +139,22 @@ pub struct ControlChannel {
 }
 
 impl ControlChannel {
+    pub(super) fn connected(&self) -> bool {
+        #[repr(C)]
+        struct PollFd { fd: i32, events: i16, revents: i16 }
+        unsafe extern "C" { fn poll(fds: *mut PollFd, count: usize, timeout: i32) -> i32; }
+        let Some(&fd) = self.reader.get() else { return false; };
+        // No POLLIN: a buffered ACK must neither hide HUP nor be consumed here.
+        let mut pipe = PollFd { fd, events: 0, revents: 0 };
+        // SAFETY: one live Linux pollfd, zero timeout, no retained pointer.
+        let result = unsafe { poll(&mut pipe, 1, 0) };
+        result == 0 && pipe.revents == 0 && !self.disconnected.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn start_reader(&self, fd: i32) -> bool {
+        self.reader.set(fd).is_ok() && self.connected()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -327,10 +345,14 @@ impl ControlWatcher for crate::bot::runtime::Broker {
 /// the deadline frame is one byte, and an acknowledgement frame is a line.
 /// A frame that isn't one of the two is a channel failure.
 pub fn watch_control_channel(channel: Arc<ControlChannel>, watcher: Arc<dyn ControlWatcher>) {
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    let failed = watcher.clone();
     std::thread::spawn(move || {
         let mut stdin = std::io::stdin();
+        if !channel.start_reader(0) || ready.send(()).is_err() { return; }
         read_control_channel(&mut stdin, channel, watcher);
     });
+    if started.recv_timeout(std::time::Duration::from_secs(1)).is_err() { failed.parent_lost(); }
 }
 
 /// Read the production protocol from one owned stream (pipe in production).
@@ -338,6 +360,11 @@ pub fn watch_control_channel(channel: Arc<ControlChannel>, watcher: Arc<dyn Cont
 pub(crate) fn read_control_channel(
     reader: &mut dyn Read, channel: Arc<ControlChannel>, watcher: Arc<dyn ControlWatcher>,
 ) {
+        struct Disconnect<'a>(&'a ControlChannel);
+        impl Drop for Disconnect<'_> {
+            fn drop(&mut self) { self.0.disconnected.store(true,std::sync::atomic::Ordering::Release); }
+        }
+        let _disconnect = Disconnect(&channel);
         let mut buffer = Vec::new();
         let mut chunk = [0u8; 1];
         loop {

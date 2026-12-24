@@ -494,6 +494,11 @@ fn read_public_file(path: &std::path::Path) -> Result<String> {
 
 /// Read only the fixed public startup files, never credentials or arbitrary paths.
 pub fn read_live_context(run: &mut ControlledRun, path: &std::path::Path) -> Result<()> {
+    let (activation, context) = live_documents(run, path)?;
+    install_context(run, activation, context)
+}
+
+fn live_documents(run: &ControlledRun, path: &std::path::Path) -> Result<(LiveActivation, LiveContext)> {
     if run.live.is_none() || path != live_manifest_path(run) {
         bail!("CONTROLLED_MODE: LIVE_CONTEXT_PATH");
     }
@@ -502,6 +507,67 @@ pub fn read_live_context(run: &mut ControlledRun, path: &std::path::Path) -> Res
         .join("tools/predictfun/btc5m-live-activation.json");
     let activation = LiveActivation::parse(&read_public_file(&activation_path)?)?;
     let context = LiveContext::parse(&read_public_file(path)?, run, &activation)?;
+    Ok((activation, context))
+}
+
+pub(super) fn bind_live_context(run: &mut ControlledRun, path: &std::path::Path,
+    public: &serde_json::Value) -> Result<()> {
+    let (activation, context) = live_documents(run, path)?;
+    let incident = public["manual_restart_1d6a"]["schema_version"] == "btc5m-manual-restart/5";
+    if incident != run.live.as_ref().and_then(|live| live.restart_approval.as_ref())
+        .is_some_and(|approval| approval.incident_seed()) {
+        bail!("CONTROLLED_MODE: LIVE_CONTEXT_MISMATCH");
+    }
+    if incident {
+        // Follow the kernel's executing image, never a replaceable argv path.
+        let image = std::fs::read("/proc/self/exe")
+            .map_err(|_| anyhow::anyhow!("CONTROLLED_MODE: LIVE_CONTEXT_MISMATCH"))?;
+        let binary_sha = crate::service::predict_fun::account::manual_restart_1d6a::live_image_digest(&image);
+        check_final_identity(public, &binary_sha, &activation.candidate_digest, &context.candidate_digest)?;
+    }
+    install_context(run, activation, context)
+}
+
+fn check_final_identity(public: &serde_json::Value, binary_sha: &str, activation: &str, context: &str) -> Result<()> {
+    use crate::service::predict_fun::account::manual_restart_1d6a::live_identity_digest;
+    use serde_json::json;
+    let outer = &public["manual_restart_1d6a"];
+    let input = &outer["recovery_input"];
+    let candidate = &input["candidate_identity"];
+    let public_sha = live_identity_digest(public)?;
+
+    let pre_read = live_identity_digest(candidate)?;
+    if candidate["binary_sha256"] != binary_sha || outer["candidate_identity"]["binary_sha256"] != binary_sha
+        || input["binding"]["candidate_identity"] != outer["candidate_identity"]
+        || outer["current_takeover_evidence"]["read_approval"]["pre_read_identity_sha256"] != pre_read {
+        bail!("CONTROLLED_MODE: LIVE_CONTEXT_MISMATCH");
+    }
+    let limits = &public["strategies"]["limits"];
+    let identity = json!({"candidate_identity": candidate, "public_config_identity": {
+        "sha256":public_sha, "initial_cash":public["controlled_run"]["budget_usdt"],
+        "max_order_usd":limits["max_order_usd"], "max_market_usd":limits["max_market_usd"],
+        "max_total_usd":limits["max_total_usd"], "max_loss_usd":limits["max_loss_usd"]}});
+    let digest = live_identity_digest(&identity)?;
+    if activation != digest || context != digest { bail!("CONTROLLED_MODE: LIVE_CONTEXT_MISMATCH"); }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_incident_digests(public: &serde_json::Value, digest: &str) {
+    // The production loader has just compared this value to /proc/self/exe.
+    let image = public["manual_restart_1d6a"]["candidate_identity"]["binary_sha256"].as_str().unwrap();
+    check_final_identity(public,image,digest,digest).unwrap();
+    let other = "0".repeat(64);
+    for (left,right) in [(&other[..],digest),(digest,&other[..]),(&other[..],&other[..])] {
+        assert!(check_final_identity(public,&image,left,right).is_err());
+    }
+    assert!(check_final_identity(public,&other,digest,digest).is_err());
+    let mut swapped = public.clone();
+    swapped["manual_restart_1d6a"]["confirmation_sha256"] = serde_json::json!(other);
+    assert!(check_final_identity(&swapped,&image,digest,digest).is_err());
+}
+
+fn install_context(run: &mut ControlledRun, activation: LiveActivation, context: LiveContext) -> Result<()> {
     let options = run.live.as_mut().expect("the explicit live domain");
     options.gas_policy = activation.gas_policy()?;
     options.account_identity = Some(context.account_identity);

@@ -84,8 +84,9 @@ impl PredictFunTrader {
             assert!(["", "owner", "page", "receipt", "gas", "post-response-lost"].contains(&fault));
             (2, "zero")
         };
-        let (_, history, originals) = crate::service::predict_fun::account::startup_history_tests::history_fixture("history_claimed_win").await;
-        let (mut trader, _rpc, trace, facts) = r16_fixture::trader();
+        let (prior, history, originals) = crate::service::predict_fun::account::startup_history_tests::rr_history_fixture().await;
+        let (mut trader, _rpc, trace, facts) = r16_fixture::rr_trader();
+        assert_eq!(prior.identity(), trader.identity());
         let live = trader.client.synthetic.as_ref().unwrap().clone();
         let history = Arc::new(CapacityTransport {
             history, live: live.clone(), originals, declared, tokens: declared,

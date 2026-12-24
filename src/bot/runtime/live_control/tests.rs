@@ -3115,6 +3115,145 @@ fn a_valuation_gap_stops_with_its_existing_code_only_after_the_read_budget() {
     assert!(run.must_end());
 }
 
+pub(super) struct Interruption {
+    pub(super) at: Boundary,
+    pub(super) cause: &'static str,
+    pub(super) writer: Mutex<Option<std::io::PipeWriter>>,
+    pub(super) pin: std::fs::File,
+    pub(super) reached: AtomicBool,
+}
+
+tokio::task_local! {
+    pub(super) static INTERRUPT: Arc<Interruption>;
+}
+
+pub(super) fn interrupt_at(at: Boundary, run: &ControlledLiveState, mut gate: Crossing) -> Crossing {
+    use std::io::Write;
+    use std::os::unix::fs::MetadataExt;
+    let _ = INTERRUPT.try_with(|stop| {
+        if stop.at != at { return; }
+        assert!(!stop.reached.swap(true, Ordering::SeqCst));
+        let identity = |file: &std::fs::File| {
+            let meta = file.metadata().unwrap();
+            (meta.dev(), meta.ino())
+        };
+        assert_eq!(identity(&gate.file), identity(&stop.pin));
+        match stop.cause {
+            "withdraw" => stop.pin.try_lock().unwrap(),
+            "expired" => gate.expiry = run.phase1.clock.now().unwrap().utc,
+            "hup" => {
+                let mut writer = stop.writer.lock().take().unwrap();
+                let frame = format!("A 1 0x{}\n", "a".repeat(64));
+                channel::parse_frame(&frame).unwrap();
+                writer.write_all(frame.as_bytes()).unwrap();
+                drop(writer);
+                assert!(!run.channel.connected());
+            }
+            _ => panic!("unexpected interruption"),
+        }
+    });
+    gate
+}
+
+pub(super) fn interruption(broker: &Broker, at: Boundary, cause: &'static str)
+    -> (std::io::PipeReader, Arc<Interruption>) {
+    use std::os::fd::AsRawFd;
+    let (reader, writer) = std::io::pipe().unwrap();
+    let (channel, approval) = {
+        let state = broker.state.lock();
+        let run = state.live.controlled.as_ref().unwrap();
+        (run.channel.clone(), run.options.restart_approval.clone().unwrap())
+    };
+    assert!(channel.start_reader(reader.as_raw_fd()));
+    assert!(!channel.start_reader(reader.as_raw_fd()));
+    let (pin, _, _) = approval.incident_control().unwrap();
+    (reader, Arc::new(Interruption { at, cause, pin, writer: Mutex::new(Some(writer)),
+        reached: AtomicBool::new(false) }))
+}
+
+pub(super) async fn incident_send_boundaries(
+    approval: &crate::service::predict_fun::account::manual_restart_1d6a::RestartApproval,
+) {
+    // Exercise the reservation decision independently of the loss latch. Each
+    // shortage is one atom; restoring just that atom must unblock the gate.
+    for (spent, short_cash) in [(0, true), (0, false), (SCALE, false)] {
+        let (broker, _) = risk_fixture();
+        if spent != 0 {
+            apply_risk_fill(&broker, 1, spent, true);
+        }
+        let mut state = broker.state.lock();
+        let before = state.live.next_attempt_id;
+        for shortage in [1, 0] {
+            let run = state.live.controlled.as_mut().unwrap();
+            run.options.restart_approval = Some(approval.clone());
+            if short_cash {
+                run.account_read.as_mut().unwrap().snapshot.collateral_atoms =
+                    Some(U256::from(SCALE - shortage));
+            } else {
+                run.options.params.budget = U256::from(spent + SCALE - shortage);
+            }
+            assert_eq!(broker.check_live_entry(&mut state, 2, U256::from(SCALE)),
+                (shortage != 0).then_some(Blocked::InsufficientCash));
+            assert!(!state.live.controlled.as_ref().unwrap().loss_latched);
+            assert_eq!(state.live.next_attempt_id, before);
+        }
+    }
+    for at in [Boundary::Reserve, Boundary::Sign, Boundary::Permit, Boundary::Poll] {
+        for cause in ["hup", "withdraw", "expired"] {
+            let (broker, _, market, book, candidate, transport, _) = sending_fixture_with_trace("abort").await;
+            broker.state.lock().live.controlled.as_mut().unwrap().options.restart_approval = Some(approval.clone());
+            let (_reader, stop) = interruption(&broker, at, cause);
+            let signed = matches!(at, Boundary::Permit | Boundary::Poll);
+            let ack = signed.then(|| ack_next(broker.clone(), false));
+            let operation = broker.take_live_candidate(taker::LiveCandidateRequest {
+                market: &market, yes_book: &book, candidate: &candidate });
+            let _ = Box::pin(INTERRUPT.scope(stop.clone(), operation)).await;
+            assert!(stop.reached.load(Ordering::SeqCst), "{at:?}/{cause}");
+            if let Some(ack) = ack { ack.join().unwrap(); }
+            assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+            assert_eq!(transport.signs.load(Ordering::SeqCst), usize::from(signed));
+            let state = broker.state.lock();
+            assert!(state.live.controlled.as_ref().unwrap().must_end());
+            if at == Boundary::Reserve {
+                assert_eq!(state.live.next_attempt_id, 0);
+                assert!(state.live.attempts.is_empty() && state.live.reservations.is_empty());
+            }
+        }
+    }
+    let (broker, _, market, book, candidate, transport, trace) = sending_fixture_with_trace("abort").await;
+    broker.state.lock().live.controlled.as_mut().unwrap().options.restart_approval = Some(approval.clone());
+    let (_reader, parent) = interruption(&broker, Boundary::Poll, "withdraw");
+    let contender = parent.clone();
+    let state = broker.state.clone();
+    *trace.first_post.lock().unwrap() = Some(Box::new(move || {
+        assert!(state.try_lock().is_none());
+        assert!(matches!(contender.pin.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+        contender.reached.store(true, Ordering::SeqCst);
+    }));
+    let ack = ack_next(broker.clone(), false);
+    let mut operation = Box::pin(broker.take_live_candidate(taker::LiveCandidateRequest {
+        market: &market, yes_book: &book, candidate: &candidate }));
+    assert!(futures_util::poll!(&mut operation).is_pending());
+    assert!(parent.reached.load(Ordering::SeqCst));
+    ack.join().unwrap();
+    parent.pin.try_lock().unwrap();
+    drop(parent.writer.lock().take());
+    channel::ControlWatcher::parent_lost(broker.as_ref());
+    parent.pin.unlock().unwrap();
+    assert!(futures_util::poll!(&mut operation).is_pending());
+    drop(operation);
+    let data = ShutdownData { broker: broker.clone(), market, fault: "unused",
+        reads: Default::default(), dropped_reads: Default::default(), release: Default::default() };
+    Box::pin(broker.finish_controlled(&data)).await;
+    let state = broker.state.lock();
+    let record = state.live.attempts[&1].lock();
+    assert_eq!(record.submission, Submission::Unknown);
+    assert_eq!(record.phase, AttemptPhase::MayHaveSubmitted);
+    assert_eq!(state.live.reservations[&1], record.r0);
+    assert!(!state.live.controlled.as_ref().unwrap().may_add_risk());
+    assert_eq!(transport.posts.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn original_first_poll_holds_state_and_handle_against_a_concurrent_parent_stop() {
     use std::sync::mpsc;

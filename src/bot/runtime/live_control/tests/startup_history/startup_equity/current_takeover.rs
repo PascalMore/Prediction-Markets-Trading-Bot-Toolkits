@@ -3,6 +3,403 @@ use super::*;
 
 use restart::n25_fault_trader;
 
+// Start after acceptance, before any execution read. No submission path is exercised here.
+async fn r28_claim_replay(broker: &Broker, source: &PredictFunTrader, wrong: bool,
+    observe: impl FnOnce(&PredictFunTrader, crate::service::venue::AttemptHandle) -> Box<dyn FnOnce(bool)>,
+    counts: impl Fn() -> (usize, usize)) {
+    use crate::bot::runtime::{live_accounting, live_events};
+    use crate::service::venue::{AttemptPhase, AttemptRecord, OrderIdentity, Submission, VenueError};
+    use crate::models::Side;
+    Box::pin(live::seed_predict(broker)).await.unwrap();
+    let gross = U256::from(1_000_000_000_000_000_000u64);
+    let inventory = gross - U256::from(1);
+    let cost = U256::from(490_000_000_000_000_000u64);
+    let mut market = crate::bot::runtime::test_support::market(2041);
+    market.yes_token = "41".into();
+    market.no_token = "141".into();
+    market.feed_symbol = Some("BTCUSDT".into());
+    market.start_price = Some(100.0);
+    market.ends_at = Some(chrono::Utc::now());
+    market.starts_at = Some(market.ends_at.unwrap() - chrono::Duration::seconds(300));
+    let (id, handle, budget, opening) = {
+        let mut state = broker.state.lock();
+        let opening = state.live.baseline.as_ref().unwrap().collateral_atoms.unwrap();
+        let id = live::next_attempt_id(&mut state.live);
+        let handle = live::reserve_attempt(&mut state.live, AttemptRecord {
+            identity: OrderIdentity { local_attempt_id: id, account: source.identity(),
+                signed_hash: Some(format!("0x{}", "57".repeat(32))), venue_order_id: Some("live-1".into()),
+                market_id: market.id, token_id: market.yes_token.clone(), side: Side::Buy },
+            request_gross_atoms: gross * U256::from(2), r0: gross, reserved_sell: U256::ZERO,
+            phase: AttemptPhase::Submitted, submission: Submission::Accepted, last_reason: None,
+        });
+        state.live.tombstones.insert(live::taker_key(market.id, "41", Side::Buy), id);
+        assert_eq!(state.live.reservations[&id], gross);
+        assert!(state.live.generation.is_empty() && state.live.net_cash.is_empty());
+        assert!(state.live.claims.is_empty() && state.live.pending_claims.is_empty());
+        state.marks.insert("41".into(), 0.49);
+        let run = state.live.controlled.as_mut().unwrap();
+        run.mark_receipts.insert("41".into(), run.phase1.clock.now().unwrap());
+        run.traded.insert(market.id, market.clone());
+        run.attempt_candidates.insert(id, id.to_string());
+        (id, handle, run.options.params.budget, opening)
+    };
+    broker.gate.as_ref().unwrap().reserve(&source.identity(), id).unwrap();
+    let pay = observe(source, handle.clone());
+    for reads in [2, 4] {
+        Box::pin(live::sync_predict(broker)).await.unwrap();
+        assert_eq!(counts(), (reads, 0));
+        let state = broker.state.lock();
+        assert_eq!(handle.lock().phase, AttemptPhase::Closed);
+        assert_eq!(state.live.reservations[&id], U256::ZERO);
+        assert_eq!(state.live.applied_q[&id], gross);
+        assert_eq!(state.live.net_inventory[&id], inventory);
+        assert_eq!(state.live.net_cash[&id], cost);
+        assert_eq!(live_events::state_accounting(&state).cash, Some(budget - cost));
+        assert!(state.live.claims.is_empty());
+    }
+    let mut result = super::super::resolved(market);
+    result.end_price = Some(110.0);
+    let lane = broker.live_operation_lane().unwrap();
+    let operation = lane.lock().await;
+    let events = live_accounting::apply_official_result(&mut broker.state.lock(), &result, false, false)
+        .unwrap().unwrap();
+    live_events::flush_events(events).unwrap();
+    drop(operation);
+    let (anchor, checked) = {
+        let state = broker.state.lock();
+        let run = state.live.controlled.as_ref().unwrap();
+        assert_eq!(run.attempt_outcomes.len(), 1);
+        assert_eq!(run.attempt_outcomes[&id].claim_value_atoms, Some(inventory));
+        assert!(!run.attempt_outcomes[&id].cash_confirmed && state.live.claims.is_empty());
+        (run.cash_anchor.clone(), run.account_read.as_ref().map(|read| read.checked))
+    };
+    pay(wrong);
+    for _ in 0..2 {
+        let read = Box::pin(live::check_runtime_account(broker, false)).await;
+        let state = broker.state.lock();
+        let run = state.live.controlled.as_ref().unwrap();
+        assert_eq!(counts(), (4, 0));
+        assert_eq!(run.attempt_outcomes.len(), 1);
+        assert_eq!(run.attempt_outcomes[&id].claim_value_atoms, Some(inventory));
+        assert_eq!(state.live.net_cash[&id], cost);
+        assert!(state.live.pending_claims.is_empty());
+        if wrong {
+            assert_eq!(read.unwrap_err().downcast::<VenueError>().unwrap().reason, "R28_LIVE_CASH");
+            assert!(run.must_end() && state.live.claims.is_empty());
+            assert!(!run.attempt_outcomes[&id].cash_confirmed);
+            assert!(run.account_read.as_ref().is_none_or(|read| Some(read.checked) == checked));
+            assert_eq!(run.cash_anchor, anchor);
+            break;
+        }
+        read.unwrap();
+        assert_eq!(state.live.claims.len(), 1);
+        assert_eq!(state.live.claims[&id], (inventory, inventory));
+        assert!(run.attempt_outcomes[&id].cash_confirmed);
+        assert_eq!(live_events::state_accounting(&state).cash, Some(budget - cost + inventory));
+        assert_eq!(run.account_read.as_ref().unwrap().snapshot.collateral_atoms, Some(opening - cost + inventory));
+    }
+}
+
+#[tokio::test]
+#[ignore = "only the isolated R28 synthetic controller may supply the public child input"]
+async fn r28_broker_probe() {
+    use crate::config::{AppConfig,ControlledRun,controlled_live::{ControlledLiveOptions,LIVE_CONTRACT,live_manifest_path}};
+    assert_eq!(std::env::var("RR26_CANONICAL_OVERLAY").unwrap(),"1");
+    let config = std::path::PathBuf::from(std::env::var("R28_TEST_CONFIG").unwrap());
+    let case = std::env::var("R28_TEST_CASE").unwrap();
+    let raw = std::fs::read_to_string(&config).unwrap();
+    let public = crate::config::run_parameters::strict_value(&raw).unwrap();
+    let outer = &public["manual_restart_1d6a"];
+    let first_path = config.parent().unwrap().parent().unwrap().join("launch-attempts")
+        .join(outer["run_id"].as_str().unwrap()).join("reconciliation-pass-1.json");
+    let first: Value = serde_json::from_slice(&std::fs::read(first_path).unwrap()).unwrap();
+    let stamp = first["restart_preparation"]["observation_evidence"]["block"]["timestamp"].as_i64().unwrap();
+    let run_id = outer["run_id"].as_str().unwrap();
+    let (trader, hashes, probe) = PredictFunTrader::r28_seed_fixture(stamp,case=="r28-transfer",0).await;
+    let params = crate::config::RunParameters::from_raw(&raw).unwrap();
+    let approval = restart::for_live(&raw,&hashes,run_id,outer["risk_window_id"].as_str().unwrap(),
+        outer["authorization_ref"].as_str().unwrap()).unwrap().unwrap();
+    let mut options = ControlledLiveOptions::from_arguments(Some(LIVE_CONTRACT),Some("supervised"),
+        outer["risk_window_id"].as_str(),outer["authorization_ref"].as_str(),outer["deadline_at"].as_str(),
+        outer["started_at"].as_str().unwrap()).unwrap().unwrap();
+    options.restart_approval = Some(approval.clone());
+    options.params = params.clone();
+    let mut run = ControlledRun::from_live_arguments(Some("signed-future-live"),Some(run_id),
+        outer["started_at"].as_str(),outer["deadline_at"].as_str(),options).unwrap();
+    let manifest = live_manifest_path(&run);
+    AppConfig::load_controlled_live(&raw,&mut run,&manifest).unwrap();
+    let context: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    crate::config::controlled_live::assert_incident_digests(&public,context["candidate_digest"].as_str().unwrap());
+    if let Ok(action) = std::env::var("R28_TEST_ACK") {
+        // A distinct synthetic sender exercises the real supervisor/reader ACK loop.
+        // No opening history or settlement result is inferred from this component.
+        use crate::bot::runtime::{live_control, taker};
+        use std::sync::atomic::Ordering;
+        let (mut sender, clock) = candidate_tests::risk_fixture();
+        let mut core = crate::bot::arbitrage::DecisionCore::phase1(Default::default());
+        let (market, book, evaluation) = candidate_tests::evaluate_live_round_with_core(&clock, true, 1, &mut core);
+        let candidate = evaluation.candidate.unwrap();
+        let (adapter, transport, _) = crate::service::predict_fun::controlled::synthetic_controlled_trader_with_trace(
+            candidate.fee_rate_bps(), "terminal");
+        let account = adapter.identity();
+        let baseline = adapter.account_snapshot().await.unwrap();
+        sender.gate = Some(adapter.gate.clone());
+        sender.identity = Some(account.clone());
+        sender.taker = Some(Arc::new(adapter));
+        sender.controlled = Some(run.clone());
+        {
+            let mut state = sender.state.lock();
+            let mut options = run.live.clone().unwrap();
+            // Use the sender fixture's gas units, not the cold reader's synthetic balance.
+            options.gas_policy = state.live.controlled.as_ref().unwrap().options.gas_policy.clone();
+            options.gas_policy.payer_address = account.signer_address.clone();
+            let phase = crate::bot::runtime::phase1_control::Phase1Run::new(clock,
+                crate::bot::arbitrage::phase1::StrategyContract::Phase1NetShares, 0.03, 30.0);
+            state.live.controlled = Some(live_control::ControlledLiveState::new(run_id.into(), phase, options, account));
+            state.live.baseline = Some(baseline.clone());
+            let receipt = live_control::account_receipt(&state).unwrap();
+            live_control::record_account_read(&mut state, &baseline, receipt).unwrap();
+        }
+        let sender = Arc::new(sender);
+        live_control::watch_broker(sender.clone());
+        assert!(sender.emit_phase1_evaluation(&market, &evaluation.diagnostic, Some(&candidate)));
+        let outcome = Box::pin(sender.take_live_candidate(taker::LiveCandidateRequest {
+            market: &market, yes_book: &book, candidate: &candidate })).await;
+        if transport.signs.load(Ordering::SeqCst) == 0 {
+            let state = sender.state.lock();
+            assert!(!state.live.controlled.as_ref().unwrap().output_failed.load(Ordering::SeqCst));
+            assert!(!state.live.attempts.is_empty());
+            assert!(outcome.is_ok());
+        }
+        let channel = sender.state.lock().live.controlled.as_ref().unwrap().channel.clone();
+        assert_eq!(transport.signs.load(Ordering::SeqCst), 1);
+        assert_eq!(channel.confirmed().len(), usize::from(action == "allow"));
+        assert_eq!(transport.posts.load(Ordering::SeqCst), usize::from(action == "allow"));
+        println!("R28_ACK_COMPLETE");
+        return;
+    }
+    let fixture = |trader| {
+        install_restart_entry_context(&trader,params.budget,approval.clone(),&hashes);
+        let (mut broker,trader) = r25_seed_broker(trader,&params,approval.clone(),outer,run_id);
+        broker.state.lock().live.controlled.as_mut().unwrap().options = run.live.clone().unwrap();
+        broker.controlled = Some(run.clone());
+        (Arc::new(broker),trader)
+    };
+    if case == "r28-empty" {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::bot::runtime::live_control::{Boundary, candidate_tests::{interruption, INTERRUPT, incident_send_boundaries}};
+        for wrong in [false, true] {
+            let (source, observe, counts) = PredictFunTrader::r28_order_source(stamp).await;
+            let (broker, source) = fixture(source);
+            let (_reader, _pin) = interruption(&broker, Boundary::Commit, "withdraw");
+            Box::pin(r28_claim_replay(&broker, &source, wrong, observe, counts)).await;
+        }
+        Box::pin(incident_send_boundaries(&approval)).await;
+        for loss in [params.loss - U256::from(1), params.loss, params.loss + U256::from(1)] {
+            let (sender, _, market, book, candidate, transport, _) =
+                candidate_tests::sending_fixture_with_trace("terminal").await;
+            {
+                let mut state = sender.state.lock();
+                let active = state.live.controlled.as_mut().unwrap();
+                active.options.params = params;
+                active.options.restart_approval = Some(approval.clone());
+            }
+            let (_reader, _pin) = interruption(&sender, Boundary::Poll, "withdraw");
+            super::super::r24_apply_loss_fill(&sender, loss.to::<u128>() + 2_450_000_000_000_000_000, 0.5);
+            {
+                let mut state = sender.state.lock();
+                assert_eq!(crate::bot::runtime::live_events::state_accounting(&state).net_pnl,
+                    Some(crate::bot::runtime::live_accounting::SignedAtoms::negative(loss)));
+                assert_eq!(state.live.controlled.as_ref().unwrap().loss_latched, loss >= params.loss);
+                if loss >= params.loss {
+                    state.marks.insert("1".into(), 0.9);
+                    refresh_live_risk(&mut state);
+                    assert!(state.live.controlled.as_ref().unwrap().loss_latched);
+                }
+            }
+            // A passed loss check alone does not reopen this already traded market.
+            let _ = Box::pin(sender.take_live_candidate(crate::bot::runtime::taker::LiveCandidateRequest {
+                market: &market, yes_book: &book, candidate: &candidate })).await;
+            assert_eq!(transport.signs.load(Ordering::SeqCst), 0);
+            assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+        }
+        for fault in ["advance", "offset"] {
+            let (source, _, calls) = PredictFunTrader::r28_seed_fixture(stamp, false, 0).await;
+            let (broker, _) = fixture(source);
+            let (_reader, _pin) = interruption(&broker, Boundary::Commit, "withdraw");
+            Box::pin(live::seed_predict(&broker)).await.unwrap();
+            calls(fault);
+            let result = Box::pin(live::check_runtime_account(&broker, false)).await;
+            let state = broker.state.lock();
+            let active = state.live.controlled.as_ref().unwrap();
+            assert_eq!(active.seed_anchor.as_ref().unwrap().number, 0x123);
+            if fault == "advance" {
+                result.unwrap();
+                assert_eq!(active.cash_anchor.as_ref().unwrap().0.number, 0x124);
+            } else {
+                assert!(result.is_err() && active.must_end() && active.cash_anchor.is_none());
+                assert!(active.attempt_outcomes.is_empty() && state.live.claims.is_empty());
+            }
+        }
+        for fault in ["leg_removed", "leg_added", "leg_changed", "leg_unknown", "leg_late",
+                      "pending", "last", "transfer", "offset", "two_unattributed"] {
+            let (source, _, calls) = PredictFunTrader::r28_seed_fixture(stamp, false, 0).await;
+            let (failed, source) = fixture(source);
+            let (_reader, _pin) = interruption(&failed, Boundary::Commit, "withdraw");
+            Box::pin(live::seed_predict(&failed)).await.unwrap();
+            Box::pin(live::check_runtime_account(&failed, false)).await.unwrap();
+            let (checked, anchor) = {
+                let state = failed.state.lock();
+                let active = state.live.controlled.as_ref().unwrap();
+                (active.account_read.as_ref().unwrap().checked, active.cash_anchor.clone())
+            };
+            if fault == "offset" { assert!(anchor.is_some()); }
+            let count = calls(fault).0;
+            let result = Box::pin(live::check_runtime_account(&failed, false)).await;
+            if result.is_ok() {
+                match fault {
+                    "offset" => {
+                        let state = failed.state.lock();
+                        let active = state.live.controlled.as_ref().unwrap();
+                        assert!(active.account_read.is_some());
+                        assert_eq!(anchor.unwrap().0.number, 0x123);
+                        assert_eq!(active.cash_anchor.as_ref().unwrap().0.number, 0x124);
+                        panic!("offset accepted and anchor advanced");
+                    },
+                    "transfer" => panic!("transfer accepted"),
+                    "leg_removed" => panic!("removed accepted"),
+                    "leg_changed" => panic!("changed accepted"),
+                    "leg_unknown" => panic!("fee accepted"),
+                    "leg_late" => panic!("late accepted"),
+                    "leg_added" => panic!("added accepted"),
+                    _ => panic!("unexpected success"),
+                }
+            }
+            let error = result.unwrap_err();
+            assert!(!error.to_string().contains("LOCAL_ACCOUNTING_UNPROVEN"));
+            let state = failed.state.lock();
+            let active = state.live.controlled.as_ref().unwrap();
+            assert!(active.must_end() && source.seed_history_status().2);
+            assert!(active.account_read.as_ref().is_none_or(|r| r.checked == checked));
+            assert!(active.cash_anchor.is_none() || active.cash_anchor == anchor);
+            assert!(active.attempt_outcomes.is_empty() && state.live.claims.is_empty());
+            assert!(state.live.attempts.is_empty() && state.live.pending_claims.is_empty());
+            let after = calls("");
+            assert_eq!((after.0 - count, after.1, after.2), (2, 0, 0));
+        }
+        for at in [Boundary::Read, Boundary::Install, Boundary::Commit] {
+            for cause in ["hup", "expired", "withdraw"] {
+                let (source, _, calls) = PredictFunTrader::r28_seed_fixture(stamp, false, 0).await;
+                let (failed, source) = fixture(source);
+                let (_reader, stop) = interruption(&failed, at, cause);
+                if at == Boundary::Commit {
+                    Box::pin(live::seed_predict(&failed)).await.unwrap();
+                    let checked = failed.state.lock().live.controlled.as_ref().unwrap().account_read.as_ref().unwrap().checked;
+                    assert!(Box::pin(INTERRUPT.scope(stop.clone(), live::check_runtime_account(&failed, false))).await.is_err());
+                    let state = failed.state.lock();
+                    let active = state.live.controlled.as_ref().unwrap();
+                    assert!(active.account_read.as_ref().is_none_or(|r| r.checked == checked));
+                    assert!(active.cash_anchor.is_none() && state.live.claims.is_empty());
+                    assert!(source.seed_history_status().2);
+                } else {
+                    assert!(Box::pin(INTERRUPT.scope(stop.clone(), live::seed_predict(&failed))).await.is_err());
+                    let state = failed.state.lock();
+                    assert!(state.live.baseline.is_none() && state.live.controlled.as_ref().unwrap().account_read.is_none());
+                    assert_eq!(calls("").0 == 0, at == Boundary::Read);
+                    if at == Boundary::Install { assert_eq!(source.seed_history_status(), (false, 0, false, true)); }
+                }
+                assert!(stop.reached.load(Ordering::SeqCst));
+                assert!(failed.state.lock().live.controlled.as_ref().unwrap().must_end());
+                assert_eq!(calls("").2, 0);
+            }
+        }
+        for cause in ["flush", "commit", "generation"] {
+            let (source, _, calls) = PredictFunTrader::r28_seed_fixture(stamp, false, 0).await;
+            let (failed, source) = fixture(source);
+            let (_reader, _parent) = interruption(&failed, Boundary::Install, cause);
+            if cause == "generation" {
+                let pause = Arc::new(tokio::sync::Notify::new());
+                let seed = Box::pin(live::SEED_PAUSE.scope(pause.clone(), live::seed_predict(&failed)));
+                let mut seed = seed;
+                tokio::select! {
+                    _ = pause.notified() => {},
+                    _ = &mut seed => panic!("positions boundary missed"),
+                }
+                let before = source.seed_history_status();
+                assert!(before.0 && !before.2);
+                assert!(source.begin_startup_history(run_id, outer["risk_window_id"].as_str().unwrap()).is_err());
+                assert_eq!(source.seed_history_status(), before);
+                failed.state.lock().live.controlled.as_mut().unwrap().operation_lane = Arc::new(tokio::sync::Mutex::new(()));
+                drop(seed);
+                assert_eq!(source.seed_history_status(), (true, before.1, false, true));
+            } else {
+                let hit = Arc::new(AtomicBool::new(false));
+                assert!(Box::pin(live::SEED_FAILURE.scope((cause, hit.clone()), live::seed_predict(&failed))).await.is_err());
+                assert!(hit.load(Ordering::SeqCst));
+                assert_eq!(source.seed_history_status(), (false, 0, false, true));
+            }
+            let state = failed.state.lock();
+            assert!(state.live.baseline.is_none() && state.live.controlled.as_ref().unwrap().account_read.is_none());
+            assert!(state.live.attempts.is_empty() && state.live.reservations.is_empty());
+            assert_eq!(calls("").2, 0);
+        }
+        for drift in [-1,0,1] {
+            let (source,_,calls) = PredictFunTrader::r28_seed_fixture(stamp,false,drift).await;
+            let (failed,source) = fixture(source);
+            let (read,_write) = std::io::pipe().unwrap();
+            let channel = failed.state.lock().live.controlled.as_ref().unwrap().channel.clone();
+            assert!(channel.start_reader(read.as_raw_fd()));
+            if drift == 0 {
+                let pause = Arc::new(tokio::sync::Notify::new());
+                tokio::select! {
+                    _ = pause.notified() => {},
+                    _ = Box::pin(live::SEED_PAUSE.scope(pause.clone(),live::seed_predict(&failed))) => panic!("did not reach positions"),
+                }
+                assert_eq!(source.seed_history_status(),(false,0,false,true));
+                assert!(source.begin_startup_history(run_id,outer["risk_window_id"].as_str().unwrap()).is_err());
+            } else {
+                assert!(Box::pin(live::seed_predict(&failed)).await.is_err());
+            }
+            let state = failed.state.lock();
+            assert!(state.live.baseline.is_none() && state.live.controlled.as_ref().unwrap().account_read.is_none());
+            assert!(state.live.attempts.is_empty() && state.live.reservations.is_empty());
+            assert_eq!(calls("").2,0);
+        }
+    }
+    let (broker,trader) = fixture(trader);
+    crate::bot::runtime::live_control::watch_broker(broker.clone());
+    Box::pin(live::seed_predict(&broker)).await.unwrap();
+    let (pending,_,committed,conflict) = trader.seed_history_status();
+    assert!(!pending && committed && !conflict);
+    {
+        let state = broker.state.lock();
+        let active = state.live.controlled.as_ref().unwrap();
+        let baseline = state.live.baseline.as_ref().unwrap();
+        assert_eq!(baseline.collateral_atoms.unwrap().to_string(),outer["cash_atoms"]);
+        assert_ne!(baseline.collateral_atoms,Some(params.budget));
+        assert_eq!(&active.account_read.as_ref().unwrap().snapshot,baseline);
+        assert!(active.opening_claim_cash.is_zero() && state.live.claims.is_empty());
+        assert!(state.live.attempts.is_empty() && state.live.reservations.is_empty());
+        assert_eq!(crate::bot::runtime::live_events::state_accounting(&state).net_pnl,
+            Some(crate::bot::runtime::live_accounting::SignedAtoms::zero()));
+    }
+    let before = probe("");
+    assert!(before.0 >= 2 && before.1 == 0 && before.2 == 0);
+    Box::pin(live::check_runtime_account(&broker,false)).await.unwrap();
+    let after = probe("");
+    assert!(after.0 > before.0 && after.1 == 0 && after.2 == 0);
+    assert!(broker.state.lock().live.claims.is_empty());
+    let prior = broker.state.lock().live.controlled.as_ref().unwrap().account_read.as_ref().unwrap().checked;
+    probe("foreign");
+    assert!(Box::pin(live::check_runtime_account(&broker,false)).await.is_err());
+    let state = broker.state.lock();
+    let active = state.live.controlled.as_ref().unwrap();
+    assert!(active.must_end() && active.account_read.as_ref().is_none_or(|read| read.checked==prior));
+    assert!(state.live.claims.is_empty() && state.live.attempts.is_empty() && probe("").2==0);
+    println!("R28_BROKER_COMPLETE");
+}
+
 #[tokio::test]
 #[ignore = "isolated Python original-entry test"]
 async fn n25_entry_native_probe() {
@@ -10,6 +407,7 @@ async fn n25_entry_native_probe() {
     let ready_permit = case.starts_with("current-ready-");
     let case = case.replacen("current-ready-", "current-", 1);
     let reusable = case.starts_with("current-reusable");
+    let replay = std::env::var("RR26_REPLAY_TEST_HISTORY").as_deref() == Ok("1");
     let recovery = case == "current-recovery";
     let runtime = !recovery && ((case != "current" && !reusable) || case == "current-reusable-runtime");
     let capacity = case.strip_prefix("current-capacity-").map(|count| count.parse::<usize>().unwrap());
@@ -24,10 +422,12 @@ async fn n25_entry_native_probe() {
         let (source, _, facts) = restart::current_group_fixture().await;
         (source, Value::Null, facts, (10000..10022).map(|index| format!("0x{index:064x}")).collect())
     } else {
-        let (source, entry, facts, hashes) = crate::service::predict_fun::account::runtime_claims::b25_entry_fixture().await;
+        let (source, entry, facts, hashes) = if reusable || replay {
+            crate::service::predict_fun::PredictFunTrader::rr26_batch_entry().await
+        } else { crate::service::predict_fun::account::runtime_claims::b25_entry_fixture().await };
         (source, entry, facts, hashes.to_vec())
     };
-    if reusable || std::env::var("RR26_REPLAY_TEST_HISTORY").as_deref() == Ok("1") {
+    if reusable || replay {
         (source, hashes) = restart::tests::rr26_history_transport(source, hashes);
     }
     let identity = source.identity();
@@ -55,9 +455,13 @@ async fn n25_entry_native_probe() {
         } else if reusable {
             let delta = request["cash_delta_atoms"].as_i64().unwrap_or(0);
             crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(
-                &source, &hashes, i8::try_from(delta).unwrap())
+                &source, &hashes, i8::try_from(delta).unwrap()).rr_cold_owner(&source)
         } else { n25_fault_trader(&source, &hashes, fault) };
-        let trader = if reusable && !fault.is_empty() { n25_fault_trader(&trader, &hashes, fault) } else { trader };
+        let trader = if reusable && !fault.is_empty() {
+            n25_fault_trader(&trader, &hashes, fault).rr_cold_owner(&source)
+        } else if replay && !runtime && !recovery && capacity.is_none() {
+            trader.rr_cold_owner(&source)
+        } else { trader };
         let signs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let trader = if reusable { restart::n25_on_block(trader, Arc::new(|| {}), signs.clone()) } else { trader };
         let before = cash_facts.rpc_calls.lock().unwrap().len();
@@ -87,6 +491,7 @@ async fn n25_entry_native_probe() {
             install_restart_entry_context(&trader, params.budget, approval.clone(), &hashes);
             for delta in if capacity.is_none() && !reusable && !recovery { vec![-1, 1] } else { vec![] } {
                 let broken = crate::service::predict_fun::account::startup_history_tests::r25_cash_drift_trader(&source, &hashes, delta);
+                let broken = if replay && !runtime { broken.rr_cold_owner(&source) } else { broken };
                 install_restart_entry_context(&broken, params.budget, approval.clone(), &hashes);
                 if operation == "verify" {
                     assert!(approval.read_for_reconcile(&broken).await.is_err(), "read2 ±1 atom");

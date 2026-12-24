@@ -220,8 +220,8 @@ impl PredictFunTrader {
         // together, then validate in the same order, so the proof keeps its
         // fail-closed reasons without paying two round trips for one snapshot.
         let (chain, block) = tokio::join!(
-            self.rpc("eth_chainId", json!([])),
-            self.rpc("eth_getBlockByNumber", json!(["latest", false]))
+            self.evidence_rpc("eth_chainId", json!([])),
+            self.evidence_rpc("eth_getBlockByNumber", json!(["latest", false]))
         );
         let chain = rpc_quantity(&chain?)?;
         if chain != U256::from(self.identity().chain_id) {
@@ -245,7 +245,7 @@ impl PredictFunTrader {
 
 impl ChainRead<'_> {
     async fn call<C: SolCall>(&self, to: Address, call: C) -> Result<C::Return, VenueError> {
-        let result = self.trader.rpc("eth_call", json!([{"to":to, "data":format!("0x{}", hex::encode(call.abi_encode()))}, self.block])).await?;
+        let result = self.trader.evidence_rpc("eth_call", json!([{"to":to, "data":format!("0x{}", hex::encode(call.abi_encode()))}, self.block])).await?;
         let raw = result
             .as_str()
             .and_then(|s| s.strip_prefix("0x"))
@@ -283,7 +283,7 @@ impl ChainRead<'_> {
             validator,
             self.call(usdt, TokenRead::decimalsCall {}),
             self.call(usdt, TokenRead::balanceOfCall { owner }),
-            self.trader.rpc("eth_getBalance", json!([signer, self.block]))
+            self.trader.evidence_rpc("eth_getBalance", json!([signer, self.block]))
         );
         let (initialized, observed) = validator?;
         if identity.mode == AccountMode::PredictAccount {
@@ -316,6 +316,10 @@ impl PredictFunTrader {
 
     /// Read every page of the account's open orders; duplicates are ambiguous.
     async fn read_open_orders(&self) -> anyhow::Result<Vec<String>> {
+        self.open_order_pages(None).await
+    }
+
+    async fn open_order_pages(&self, live: Option<&startup_history::HistoryRead>) -> anyhow::Result<Vec<String>> {
         use super::ApiOrderData;
         use reqwest::Method;
         let mut open_orders = Vec::new();
@@ -333,16 +337,41 @@ impl PredictFunTrader {
                     query.append_pair("after", cursor);
                 }
             }
-            let page = self
-                .authed::<Vec<ApiOrderData>>(
-                    Method::GET,
-                    &format!("{}?{}", url.path(), url.query().unwrap()),
-                    None,
-                )
-                .await.map_err(|error| super::request::account_read_error(error, "OPEN_ORDERS"))?;
+            let path = format!("{}?{}", url.path(), url.query().unwrap());
+            let page = if self.incident_required()? { self.incident_get::<Vec<ApiOrderData>>(&path).await }
+                else { self.authed::<Vec<ApiOrderData>>(Method::GET, &path, None).await }
+                .map_err(|error| super::request::account_read_error(error, "OPEN_ORDERS"))?;
             for order in page.data {
                 if open_orders.contains(&order.id) {
                     anyhow::bail!("FACT_INCOMPLETE:DUPLICATE_ORDER");
+                }
+                if let Some(history)=live {
+                    // Only the existing OPEN page is authoritative here. Do not
+                    // query order details or accept an id-only lookalike.
+                    let invalid=||mismatch("R28_OPEN_ORDER");
+                    let contract=order.order.as_ref().ok_or_else(invalid)?;
+                    let hash=contract.hash.as_ref().ok_or_else(invalid)?;
+                    let legs=history.live.get(hash).ok_or_else(invalid)?;
+                    let filled=super::fills::cumulative(legs,U256::ZERO)?.gross_q_atoms;
+                    let bound=self.bound_orders.read().get(hash).cloned().ok_or_else(invalid)?;
+                    let record=bound.handle.lock();
+                    let identity=&record.identity;
+                    let account=self.identity();
+                    if order.id.is_empty() || order.status!="OPEN" || identity.venue_order_id.as_ref()!=Some(&order.id)
+                        || record.phase!=AttemptPhase::Submitted || identity.signed_hash.as_ref()!=Some(hash)
+                        || record.submission!=crate::service::venue::Submission::Accepted || account!=identity.account
+                        || order.market_id!=identity.market_id || order.market_id!=bound.market.id
+                        || history.markets.get(&order.market_id).is_none_or(|(m,_,_)|m.trading_status!="OPEN")
+                        || filled>=bound.requested || order.amount_filled!=filled.to_string()
+                        || order.amount.as_ref()!=Some(&bound.requested.to_string())
+                        || contract.token_id.as_ref()!=Some(&identity.token_id) || contract.expiration!=Some(bound.expiration)
+                        || contract.side!=Some(i32::from(identity.side.as_u8()))
+                        || contract.maker_amount.as_ref()!=Some(&bound.maker_amount.to_string())
+                        || contract.taker_amount.as_ref()!=Some(&bound.taker_amount.to_string())
+                        || [&contract.maker,&contract.signer].iter().any(|a|a.as_deref()
+                            .is_none_or(|s|!s.eq_ignore_ascii_case(&account.trading_address))) {
+                        return Err(invalid().into());
+                    }
                 }
                 open_orders.push(order.id);
             }
@@ -367,6 +396,9 @@ impl PredictFunTrader {
 
     /// Read all position pages; duplicate tokens and cursor loops are ambiguous.
     pub(super) async fn read_positions(&self) -> anyhow::Result<Vec<(String, U256)>> {
+        if self.incident_required()? {
+            return Box::pin(self.recheck_incident_positions()).await;
+        }
         Ok(self.position_pages(false).await?.into_iter()
             .map(|(token, amount, _)| (token, amount)).collect())
     }
@@ -387,13 +419,13 @@ impl PredictFunTrader {
                     query.append_pair("after", cursor);
                 }
             }
-            let page = self
-                .authed::<Vec<super::ApiHeldPosition>>(
-                    reqwest::Method::GET,
-                    &format!("{}?{}", url.path(), url.query().unwrap()),
-                    None,
-                )
-                .await.map_err(|error| super::request::account_read_error(error, "POSITIONS"))?;
+            let path = format!("{}?{}", url.path(), url.query().unwrap());
+            let page = if include_retired { self.incident_get::<Vec<super::ApiHeldPosition>>(&path).await }
+                else { self.authed::<Vec<super::ApiHeldPosition>>(reqwest::Method::GET, &path, None).await }
+                .map_err(|error| super::request::account_read_error(error, "POSITIONS"))?;
+            if include_retired && (page.data.len()>100 || page.cursor.as_ref().is_some_and(|c|c.is_empty() || c.len()>1024)) {
+                anyhow::bail!("FACT_INCOMPLETE:R28_POSITION_PAGE");
+            }
             for position in page.data {
                 self.check_history_market(&position.market)?;
                 // Keep the actual position binding until the independent Q1 market read.
@@ -458,6 +490,11 @@ impl ChainRead<'_> {
         side: crate::models::Side,
         required: U256,
     ) -> Result<(), VenueError> {
+        self.authorization_read(market, token, side, required).await.map(|_| ())
+    }
+
+    async fn authorization_read(&self, market: &ApiMarket, token: U256, side: crate::models::Side,
+        required: U256) -> Result<Option<Value>, VenueError> {
         let identity = self.trader.identity();
         let owner = self.trader.trading_address();
         let exchange = self
@@ -516,7 +553,7 @@ impl ChainRead<'_> {
         }
         match side {
             crate::models::Side::Buy => {
-                if self
+                let allowance = self
                     .call(
                         usdt,
                         TokenRead::allowanceCall {
@@ -525,11 +562,12 @@ impl ChainRead<'_> {
                         },
                     )
                     .await?
-                    ._0
-                    < required
-                {
+                    ._0;
+                if allowance < required {
                     return Err(read_error("INSUFFICIENT_ALLOWANCE"));
                 }
+                return Ok(Some(json!({"owner":owner,"asset":usdt,"spender":exchange,
+                    "allowance_atoms":allowance.to_string(),"required_atoms":required.to_string()})));
             }
             crate::models::Side::Sell => {
                 if self
@@ -555,7 +593,7 @@ impl ChainRead<'_> {
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) async fn closed(

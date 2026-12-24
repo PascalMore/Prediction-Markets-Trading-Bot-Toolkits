@@ -456,8 +456,19 @@ async fn entry_fixture(
     Arc<r16_fixture::Facts>,
     [String; 2],
 ) {
+    batch_entry(fault, false).await
+}
+
+impl PredictFunTrader {
+    pub(crate) async fn rr26_batch_entry() -> (Self, Value, Arc<r16_fixture::Facts>, [String; 2]) {
+        batch_entry("", true).await
+    }
+}
+
+async fn batch_entry(fault: &'static str, reusable: bool)
+    -> (PredictFunTrader, Value, Arc<r16_fixture::Facts>, [String; 2]) {
     let (mut trader, mut entry, facts, hashes) =
-        startup_history_tests::r25_paid_entry_fixture().await;
+        startup_history_tests::paid_entry_for_restart(reusable).await;
     let owner = trader.trading_address();
     let token = entry["token"].as_str().unwrap().parse().unwrap();
     let quantity = entry["inventory_atoms"].as_str().unwrap().parse().unwrap();

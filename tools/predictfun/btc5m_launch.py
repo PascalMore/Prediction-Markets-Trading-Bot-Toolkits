@@ -296,10 +296,12 @@ def preflight(config_path: Path, reconciliation_path: Path, *,
         raise Refused("STALE_RECONCILIATION")
     approval = _restart_approval(data, now)
     if approval is not None:
-        if approval.get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3", "btc5m-manual-restart/4"):
+        if approval.get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3", "btc5m-manual-restart/4", "btc5m-manual-restart/5"):
             import btc5m_startup_equity as equity
             try:
-                equity.verify_preparation(reconciliation.get("restart_preparation"), "FINAL", approval=approval)
+                verified = equity.verify_preparation(reconciliation.get("restart_preparation"), "FINAL", approval=approval)
+                if approval['schema_version']==equity.FINAL_SCHEMAS[3]:
+                    _bind_zero(reconciliation,verified)
             except (ValueError, KeyError, TypeError):
                 raise Refused("RESTART_APPROVAL_DRIFT") from None
         observed_identity = reconciliation.get("account_identity")
@@ -399,8 +401,10 @@ def launch(args: argparse.Namespace, *, now: dt.datetime | None = None,
                         declared_orders=args.declared_order)
     params = checked["params"]
     args.params = params
-    if checked["data"].get(RESTART_KEY, {}).get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3", "btc5m-manual-restart/4"):
+    if checked["data"].get(RESTART_KEY, {}).get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3", "btc5m-manual-restart/4", "btc5m-manual-restart/5"):
         args.startup_equity_approval = checked["data"][RESTART_KEY]
+        if args.startup_equity_approval['schema_version']=='btc5m-manual-restart/5' and not hasattr(args,'incident_recheck'):
+            raise Refused('RESTART_APPROVAL_REQUIRED')
     if args.operations_mode != params["operations_mode"]:
         raise Refused("LIVE_CONTEXT")
     account = fetch_account()
@@ -1103,6 +1107,11 @@ def _reusable_exit_window(previous: Path, metadata: dict[str, bytes], existing: 
             raw = live._read_file(control.BOT / path, 4194304 - total)
             total += len(raw)
             measured[name] = hashlib.sha256(raw).hexdigest()
+        if digest == reusable._R28_PAIR:
+            if (reusable._r28_pair_inputs()["polymarket-toolkits"] != measured
+                    or measured != inputs
+                    or reusable._release_selector(digest) != (release_path, release_sha)):
+                raise Refused("HISTORY_IDENTITY")
         if digest == reusable._V6_PAIR:
             if (reusable._v6_pair_inputs(reusable._v6_group())["polymarket-toolkits"] != measured
                     or measured != inputs
@@ -1163,6 +1172,8 @@ def _stopped_window(existing: dict, account: dict, *, old_bytes: bytes | None = 
             guard.validate_activation(live.strict_json(old_bytes), context, _parse_time(started["started_at"]))
         except guard.GuardRefused:
             raise Refused("HISTORY_IDENTITY") from None
+    if not isinstance(ended, dict):
+        raise Refused("RESTART_OCCUPANCY_UNKNOWN")
     if (started.get("run_id") != run or ended.get("run_id") != run
             or started.get("account_identity") != account
             or any(started.get(key) != existing.get(key) for key in
@@ -1593,7 +1604,7 @@ def _read_startup_safety(root: Path, args, existing: dict, old_bytes: bytes,
     try:
         equity.validate_safety(safety, now)
     except ValueError as error:
-        if safety.get("schema_version") != "btc5m-restart-safety-facts/3":
+        if safety.get("schema_version") not in ("btc5m-restart-safety-facts/3", equity.INCIDENT_SAFETY):
             raise
         reason = str(error)
         raise Refused(reason if reason in ("RESTART_APPROVAL_EXPIRED", "RESTART_OCCUPANCY_UNKNOWN",
@@ -1621,6 +1632,8 @@ def _read_startup_safety(root: Path, args, existing: dict, old_bytes: bytes,
         if len(unique) > 16:
             raise Refused("RESTART_APPROVAL_DRIFT")
         target = source_root / path
+        if safety['schema_version'] == equity.INCIDENT_SAFETY and not target.is_file():
+            raise Refused('RESTART_APPROVAL_DRIFT')
         data = live._read_file(target, 1048576)
         metadata = target.stat(follow_symlinks=False)
         if metadata.st_uid != os.getuid() or not stat.S_ISREG(metadata.st_mode):
@@ -1634,6 +1647,266 @@ def _read_startup_safety(root: Path, args, existing: dict, old_bytes: bytes,
     args.startup_candidate_identity = control.public_identity({}, live=True)
     args.startup_source_root = root
     return safety
+
+
+def _incident_terminal() -> tuple[int, int]:
+    """Only the original foreground terminal may continue the supervised intake."""
+    import sys
+    if not (sys.stdin.isatty() and sys.stdout.isatty() and os.ttyname(0) == os.ttyname(1)
+            and os.tcgetpgrp(0) == os.getpgrp()):
+        raise Refused('RESTART_APPROVAL_REQUIRED')
+    info = os.fstat(0)
+    return info.st_dev, info.st_ino
+
+
+def _incident_delivery(stage: str, count: int, presentation: dict | None = None) -> tuple[str, ...]:
+    """Accept only foreground, in-session out-of-band approval fingerprints."""
+    _incident_terminal()
+    if presentation is not None:
+        print(json.dumps(presentation,ensure_ascii=True,allow_nan=False,indent=2),flush=True)
+    values = tuple(input(f'{stage}: enter {count} independently approved SHA256 values: ').split())
+    if len(values) != count or any(not re.fullmatch('[0-9a-f]{64}', value) for value in values):
+        raise Refused('RESTART_APPROVAL_DRIFT')
+    return values
+
+
+def _incident_snapshot(path: Path, limit: int) -> tuple[bytes, tuple]:
+    """Freeze bytes and object identity together; never follow links or reopen to pin."""
+    import stat
+    def identity(info):
+        return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    try:
+        if any(parent.is_symlink() for parent in path.parents):
+            raise Refused('RESTART_APPROVAL_DRIFT')
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+            before = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or before.st_nlink != 1 or before.st_size > limit):
+                raise Refused('RESTART_APPROVAL_DRIFT')
+            raw = stream.read(limit + 1)
+            if (len(raw) != before.st_size or identity(before) != identity(os.fstat(stream.fileno()))
+                    or identity(before) != identity(path.lstat())):
+                raise Refused('RESTART_APPROVAL_DRIFT')
+            return raw, identity(before)
+    except OSError:
+        raise Refused('RESTART_APPROVAL_DRIFT') from None
+
+
+class _IncidentControl:
+    """One foreground attempt. Only the launching thread performs transitions."""
+
+    def __init__(self, lock, source):
+        self.lock, self.source = lock, source
+        self.fd = lock.descriptor
+        self.identity = os.fstat(self.fd)
+        self.handlers = {}
+        self.requested = None
+        self.taken = False
+        self.recheck: Any = None
+        self.pin = None
+        self.files = ()
+        self.terminal = None
+
+    def start(self):
+        import signal
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            self.handlers[sig] = signal.signal(sig, self.request)
+        self.terminal = _incident_terminal()
+        self.check()
+
+    def request(self, signum, _frame):
+        if self.requested is None:
+            self.requested = signum
+
+    def bind(self, approved, confirmation, permission):
+        self.files = tuple(approved)
+        self.expiry = min(_parse_time(item['expires_at']) for item in (confirmation, permission))
+        self.check()
+        try:
+            self.pin = os.open(self.source/'confirmation.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            info = os.fstat(self.pin)
+        except OSError as exc:
+            raise Refused('RESTART_APPROVAL_DRIFT') from exc
+        if (info.st_dev, info.st_ino) != self.files[0][2][:2]:
+            raise Refused('RESTART_APPROVAL_DRIFT')
+        self.check()
+
+    def check(self):
+        import btc5m_live_guard as guard
+        import btc5m_live_events as live
+        path = guard.LOCK_DIRECTORY / f'predict_fun-56-{live.TRADING_ADDRESS}-predict-account.lock'
+        if (self.requested or self.lock.descriptor != self.fd or self.lock.unsigned
+                or not os.path.samestat(self.identity, os.fstat(self.fd))
+                or not os.path.samestat(self.identity, path.lstat())
+                or os.fstat(self.fd).st_nlink != 1 or self.terminal != _incident_terminal()):
+            raise Refused('RESTART_APPROVAL_DRIFT')
+        # fdinfo proves this open description still holds the original lock;
+        # attempting another flock could silently reacquire a lost lock.
+        info = Path(f'/proc/self/fdinfo/{self.fd}').read_text()
+        if not re.search(r'^lock:\s+\d+: FLOCK\s+ADVISORY\s+WRITE\s+', info, re.M):
+            raise Refused('RESTART_APPROVAL_DRIFT')
+        for name, raw, identity in self.files:
+            if _incident_snapshot(name, 1048576) != (raw, identity):
+                raise Refused('RESTART_APPROVAL_DRIFT')
+        if self.files and dt.datetime.now(dt.timezone.utc) >= self.expiry:
+            raise Refused('RESTART_APPROVAL_EXPIRED')
+        if self.requested:
+            raise Refused('RESTART_APPROVAL_DRIFT')
+
+    def __call__(self, expected=None, store_files=None):
+        self.check()
+        self.recheck(expected, store_files)
+        self.check()
+
+    def finish(self):
+        import signal
+        if self.pin is not None:
+            os.close(self.pin)
+        for sig, old in self.handlers.items():
+            signal.signal(sig, old)
+
+
+def _incident_unused(source: Path, safety: dict, own_context=None) -> None:
+    """Reject competing U or previously used identifiers, even on another Shanghai date."""
+    import btc5m_live_events as live
+    binding = safety['read_approval']['binding']
+    reports = ROOT/'data/reports'
+    for name in ('attempt-reserved.json', 'live-context.json'):
+        # Only direct input containers and run contexts; do not open old launch-attempts.
+        for index, path in enumerate(reports.glob(f'*/evidence/*/{name}')):
+            if index >= 4096:
+                raise Refused('RESTART_OCCUPANCY_UNKNOWN')
+            if path.parent == source:
+                continue
+            snapshot = _incident_snapshot(path, 65536)
+            if own_context == (path, snapshot):
+                continue
+            item = live.strict_json(snapshot[0])
+            if name == 'attempt-reserved.json':
+                if item.get('old_run_id') == safety['old_run_id']:
+                    raise Refused('RESTART_APPROVAL_REPLAYED')
+                item = item.get('read_approval', {}).get('binding', item)
+            if any(item.get(key) == binding[key] for key in ('run_id','risk_window_id','authorization_ref')):
+                raise Refused('RESTART_APPROVAL_REPLAYED')
+
+
+def _incident_read_gate(args, frozen, now) -> tuple:
+    """Recheck the independent intake against the physical reader and original INTENT."""
+    import btc5m_control as control
+    import btc5m_live_events as live
+    import btc5m_startup_equity as equity
+    safety = frozen['safety']
+    read = safety['read_approval']
+    request = frozen['recovery_request']
+    source = request['source_root']
+    reader = control.local_signer.RECONCILE_BINARY
+    intent_path = frozen['intent_path']
+    raw, intent_id = _incident_snapshot(intent_path, 131072)
+    if reader.resolve(strict=True) != reader or not reader.is_file():
+        raise Refused('RESTART_APPROVAL_DRIFT')
+    reader_sha = hashlib.sha256(reader.read_bytes()).hexdigest()
+    container = source/'attempt-reserved.json'
+    content, container_id = _incident_snapshot(container, 49152)
+    if (args.operations_mode != 'supervised' or _incident_terminal() != frozen['terminal']
+            or content != equity.canonical(safety)+b'\n'
+            or not os.access(reader, os.X_OK) or reader_sha != control.local_signer.RECONCILE_SHA256
+            or read['reader_sha256'] != reader_sha or read['intent_sha256'] != hashlib.sha256(raw).hexdigest()
+            or frozen['read_pins'] != (equity._sha(safety), hashlib.sha256(live._read_file(
+                source/'operator.json',1048576)).hexdigest(),read['batch_sha256'])):
+        raise Refused('RESTART_APPROVAL_DRIFT')
+    protection = _read_predecessor_protection(frozen['guard'], frozen['activation'], safety, now, recovery=request)
+    if protection[1] is None:
+        raise Refused('RESTART_OCCUPANCY_UNKNOWN')
+    try:
+        equity.bind_observation(control.read_public_config(intent_path), safety, request['binding'],
+                                raw, dt.datetime.now(dt.timezone.utc), recovery_input=protection[1])
+    except ValueError as error:
+        if str(error) == 'RESTART_APPROVAL_EXPIRED':
+            raise Refused('RESTART_APPROVAL_EXPIRED') from None
+        raise Refused('RESTART_APPROVAL_DRIFT') from None
+    return (*protection, intent_id, container_id)
+
+
+def _incident_route() -> dict:
+    """Match MAINNET.exchange and account::assets, including the route order."""
+    rows = [
+        (False, False, '8bc070bedab741406f4b1eb65a72bee27894b689', '22da1810b194ca018378464a58f6ac2b10c9d244', None),
+        (True, False, '365fb81bd4a24d6303cd2f19c349de6894d8d58a', '22da1810b194ca018378464a58f6ac2b10c9d244', '0xc3cf7c252f65e0d8d88537df96569ae94a7f1a6e'),
+        (False, True, '6beb5a40c032afc305961162d8204cda16decfa5', '9400f8ad57e9e0f352345935d6d3175975eb1d9f', None),
+        (True, True, '8a289d458f5a134ba40015085a8f50ffb681b41d', 'f64b0b318aaf83bd9071110af24d24445719a07f', '0x41dce1a4b8fb5e6327701750af6231b7cd0b2a40'),
+    ]
+    return dict(chain_id=56, api_base='https://api.predict.fun/v1', routes=[
+        dict(neg_risk=neg, yield_bearing=yielding, exchange='0x'+exchange, ctf='0x'+ctf,
+             collateral='0x55d398326f99059ff775485246999027b3197955', adapter=adapter)
+        for neg, yielding, exchange, ctf, adapter in rows])
+
+
+def _check_incident_batch(batch, safety, request, started, public, events, snapshots) -> None:
+    """Check the reviewed manifest against the direct originals, never open roles 09–19."""
+    import btc5m_live_events as live
+    import btc5m_startup_equity as equity
+    live.exact(batch, 'old_target producer account_identity deployment_id asset route sources reads H contributions cut D A')
+    live.require(batch['old_target'] == {k:safety[k] for k in equity.OLD_KEYS if k != 'old_activation_sha256'})
+    live.require(all(equity.canonical(batch[k]) == equity.canonical(safety[k]) for k in ('asset','deployment_id','account_identity')))
+    live.require(equity.canonical(batch['route']) == equity.canonical(_incident_route()))
+    live.require(batch['H'] == public[equity.APPROVAL]['declared_orders'] == safety['declared_orders'][:-1]
+                 and batch['D'] == safety['declared_orders'] and len(set(h.lower() for h in batch['D'])) == 51
+                 and equity.canonical([batch['A']]) == equity.canonical(request['unresolved'])
+                 and batch['A']['send_permit_seq'] == 87 and batch['A']['known_execution'] == [])
+    sources = batch['sources']
+    live.require(type(sources) is list and len(sources) == 18)
+    for row in sources:
+        live.exact(row, 'role path bytes sha256')
+        equity._digest(row['sha256'])
+        equity._reports_path(row['path'])
+        equity._integer(row['bytes'], 1, 1048576)
+    # Fixed direct originals (Design 481–487), independent of the reviewer's batch.
+    pins = {
+        'started':'53f50322cfd9872e553419f268d1bd5d4a76c92bd0ebb2e47fcefe616274b76b',
+        'live_context':'2c1141a02376940584b118a3a1649cb2e9805577118672bbd3e0f931a773d9aa',
+        'public_config':'87f6fc727b63ea622b00106d922d7551122812c6a80a1bc9e1c6ad6b2af58a89',
+        'ended':'1fe065e0db2d3565029a43a8376cdc5d0c9e1c0f31b9ea89247b4cfea310381b',
+        'events':'d730e7f254462826f0099d7044ac6ca09df99fc027528b49e70f773e8ee7ddde',
+        'stop_output':'0e47ad4795d2c0924c41aff4a03b557ea92e5546ee509eda4bab50bea740f8ff',
+        'source_pins':'b46296c8f1745b0528fb00eb3b9a24de32fff98f0705a1e7dd4428cf4c0bffe6',
+    }
+    for row, source, snapshot in zip(sources[:7], request['sources'][:7], snapshots[:7], strict=True):
+        live.require(row == dict(source, bytes=len(snapshot[1])) and row['sha256'] == pins[row['role']])
+    base = '2026-12-08-btc5m-controlled-paper/evidence'
+    run = equity.INCIDENT_RUN
+    names = ('account-read-config.json','reconciliation-pass-1.json','attempt-reserved.json',
+             'reconciliation-pass-2.json','reconciliation.json','monitor','artifacts','launch-dispatch.json',
+             'barrier-before-rotation.json','superseded-activation.json','barrier-rotation.json')
+    lengths = (2415,49501,1155,49416,38107,4253,18720,5835,628,1068,130)
+    for row, name, length in zip(sources[7:], names, lengths):
+        path = f'{base}/launch-attempts/{run}/{name}'
+        if name == 'monitor':
+            path = f'{base}/{run}-takeover/monitor-153204624408.json'
+            live.require(row['sha256'] == '586d46d31b8a1eb20940d6cbb2f528a403c9ba0cd667a2281e1a12736fedbe9d')
+        if name == 'artifacts':
+            path = '2026-12-08-btc5m-reusable-restart/evidence/artifacts.json'
+            live.require(row['sha256'] == 'd37bcc7890cf362becd47b45bf11685ce802a3afce96e77a9515b6d0e963ef5d')
+        live.require((row['role'],row['path'],row['bytes']) == (name,path,length))
+    live.require(sum(r['bytes'] for r in sources)+sum(len(r[1]) for r in snapshots[7:]) <= 4194304)
+    producer = batch['producer']
+    live.exact(producer, 'candidate_identity reader_sha256 artifacts_sha256')
+    equity._digest(producer['reader_sha256'])
+    live.require(producer['candidate_identity'] == started['candidate_identity'] and producer['artifacts_sha256'] == sources[13]['sha256'])
+    groups = batch['contributions']
+    live.exact(groups, 'settled_zero retired_history_claims')
+    equity._validate_contributions(groups, 50)
+    live.require(len(groups['settled_zero']) == 27 and len(groups['retired_history_claims']) == 13)
+    reads = batch['reads']
+    live.require(type(reads) is list and len(reads) == 2)
+    for row, index, start, end in zip(reads, (8,10), ('15:28:29.295','15:30:02.747'), ('15:30:02.080','15:31:21.810')):
+        live.exact(row, 'started_at finished_at raw_sha256 business_facts_sha256 contributions_sha256')
+        equity._digest(row['business_facts_sha256'])
+        live.require(row['started_at'] == f'2026-12-08T{start}Z' and row['finished_at'] == f'2026-12-08T{end}Z'
+                     and row['raw_sha256'] == sources[index]['sha256'] and row['contributions_sha256'] == equity._sha(groups))
+    live.require(reads[0]['business_facts_sha256'] == reads[1]['business_facts_sha256'])
+    live.require(equity.canonical(batch['cut']) == equity.canonical(dict(accepted_seq=82,
+        event_time=events[81]['event_time'], accounting=events[81]['accounting'], read_finished_at=reads[1]['finished_at'])))
 
 
 def _read_predecessor_protection(existing: dict, old_bytes: bytes, safety: dict,
@@ -1747,7 +2020,8 @@ def _read_predecessor_protection(existing: dict, old_bytes: bytes, safety: dict,
         if recovery is not None and exit_facts["stop_reason"] == "OUTPUT_INVALID":
             import btc5m_startup_equity as equity
             import btc5m_control as control
-            live.require(safety["schema_version"] == "btc5m-restart-safety-facts/3")
+            incident = safety["schema_version"] == equity.INCIDENT_SAFETY
+            live.require(incident or safety["schema_version"] == "btc5m-restart-safety-facts/3")
             params = control.parameters(public)
             if params is None:
                 raise Refused("RESTART_OCCUPANCY_UNKNOWN")
@@ -1776,7 +2050,18 @@ def _read_predecessor_protection(existing: dict, old_bytes: bytes, safety: dict,
                 "source_root":str(source_root.relative_to(reports)), "sources":[{"role":role, "path":str(path.relative_to(reports)),
                     "sha256":next(row[2] for row in snapshots if row[0] == str(path))} for role, path in roles.items()],
                 "accepted_seq":len(events), "unresolved":unresolved}
-            equity.validate_recovery_input(recovery_input, safety, recovery["binding"])
+            if incident:
+                recovery_input['schema_version'] = equity.INCIDENT_INPUT
+                operator_raw = next(row[1] for row in snapshots if row[0] == str(source_root/'operator.json'))
+                operator = live.strict_json(operator_raw)
+                live.exact(operator, 'read_approval batch')
+                live.require(operator_raw == equity.canonical(operator)+b'\n'
+                             and equity.canonical(operator['read_approval']) == equity.canonical(safety['read_approval'])
+                             and equity._sha(operator['batch']) == safety['read_approval']['batch_sha256'])
+                equity.validate_recovery_input(recovery_input, safety, recovery['binding'])
+                _check_incident_batch(operator['batch'], safety, recovery_input, started, public, events, snapshots)
+            else:
+                equity.validate_recovery_input(recovery_input, safety, recovery["binding"])
             return tuple(snapshots), recovery_input
         allowed = {"NONE", "DEADLINE", "MANUAL_STOP", "PROCESS_FAILED", "CASH_PENDING", "NOT_APPLICABLE"}
         if (any(reason not in allowed or (reason == "MANUAL_STOP" and detail is not None) for reason, detail in reasons)
@@ -1802,9 +2087,31 @@ def _recheck_manual_inputs(args, frozen: dict, read_guard, expected_guard: dict 
         raise Refused("RESTART_APPROVAL_DRIFT")
     if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != expected_activation:
         raise Refused("ACTIVATION_DRIFT")
-    if _read_predecessor_protection(frozen["guard"], frozen["activation"], frozen["safety"], now,
-            recovery=frozen.get("recovery_request")) != frozen["protection"]:
+    protection = (_incident_read_gate(args, frozen, now) if 'read_pins' in frozen else
+                  _read_predecessor_protection(frozen["guard"], frozen["activation"], frozen["safety"], now,
+                                               recovery=frozen.get("recovery_request")))
+    if protection != frozen["protection"]:
         raise Refused("RESTART_APPROVAL_DRIFT")
+    if 'read_pins' in frozen:
+        own = frozen.get('own_context')
+        _incident_unused(frozen['recovery_request']['source_root'], safety, own)
+        reports = ROOT/'data/reports'
+        if (any(not own or path != own[0].parent for path in reports.glob(f'*/evidence/{args.run_id}'))
+                or any(path != getattr(args, 'incident_attempt', None)
+                       for path in reports.glob(f'*/evidence/launch-attempts/{args.run_id}'))):
+            raise Refused('DUPLICATE_RUN')
+        if (args.startup_recovery_input != protection[1] or args.startup_safety != safety
+                or args.startup_candidate_identity != frozen['candidate']):
+            raise Refused('RESTART_APPROVAL_DRIFT')
+        for path, limit, snapshot in getattr(args, 'incident_files', ()):
+            if _incident_snapshot(path, limit) != snapshot:
+                raise Refused('RESTART_APPROVAL_DRIFT')
+        if hasattr(args,'incident_recheck'):
+            args.incident_recheck()
+        if hasattr(args, 'incident_deadline') and dt.datetime.now(dt.timezone.utc) >= args.incident_deadline:
+            raise Refused('RESTART_APPROVAL_EXPIRED')
+        args.incident_control.check()
+
     if "direct" in frozen:
         direct = _qualify_predecessor(frozen["guard"], frozen["safety"]["account_identity"],
                                      frozen["activation"], now)
@@ -1814,6 +2121,78 @@ def _recheck_manual_inputs(args, frozen: dict, read_guard, expected_guard: dict 
     for path, limit, original in getattr(args, "startup_verified_files", ()):
         if live._read_file(path, limit) != original:
             raise Refused("RESTART_APPROVAL_DRIFT")
+
+
+def _incident_confirm(args, source, first, raw, safety, record) -> tuple:
+    """Keep the account lock; receive 21 then 22 from the independent foreground handoff."""
+    import btc5m_live_events as live
+    import btc5m_startup_equity as equity
+    prep=first['restart_preparation']
+    business=prep['business_facts']
+    batch=live.strict_json(live._read_file(source/'operator.json',1048576))['batch']
+    live.require(equity._sha(batch)==safety['read_approval']['batch_sha256']
+                 and equity._sha(batch['contributions'])==business['contributions_sha256']
+                 and _canonical(batch['route'])==_canonical(business['coverage']['scope']['deployment']))
+    original = ROOT/'data/reports'
+    public = live.strict_json(live._read_file(original/batch['sources'][1]['path'],1048576))
+    incoming = _atoms(public[RESTART_KEY]['cash_atoms'])
+    outgoing = _atoms(first['account']['collateral_atoms'])
+    for change in business['changes']:
+        if change['direction']=='IN':
+            incoming+=_atoms(change['amount'])
+        else:
+            outgoing+=_atoms(change['amount'])
+    if not incoming == outgoing < 2**256:
+        raise Refused('RECONCILIATION_FACTS')
+    first_sha=hashlib.sha256(raw).hexdigest()
+    finished=_parse_time(first['observation']['finished_at'])
+    confirmation=source/'confirmation.json'
+    permission=source/'launch-permission.json'
+    approved=[]
+    def receive(path, presentation=None):
+        if os.path.lexists(path) or os.path.lexists(permission):
+            raise Refused('RESTART_APPROVAL_REPLAYED')
+        expected, = _incident_delivery(path.name,1,presentation)
+        content, info = _incident_snapshot(path,1048576)
+        try:
+            value = live.strict_json(content)
+        except ValueError:
+            raise Refused('RESTART_APPROVAL_DRIFT') from None
+        if (type(value) is not dict or content != equity.canonical(value)+b'\n'
+                or hashlib.sha256(content).hexdigest() != expected):
+            raise Refused('RESTART_APPROVAL_DRIFT')
+        approved.append((path,content,info))
+        return value
+    confirmed=receive(confirmation,dict(first_read_sha256=first_sha,account=first['account'],
+        facts=business,evidence=prep['observation_evidence'],input_sha256=prep['recovery_result']['input_sha256'],
+        budget_atoms=safety['read_approval']['budget_atoms'],max_loss_bps=2000))
+    def permissions(items):
+        try:
+            return equity._incident_permissions(safety,prep,items,dt.datetime.now(dt.timezone.utc))
+        except (ValueError, KeyError, TypeError):
+            raise Refused('RESTART_APPROVAL_DRIFT') from None
+    permissions((confirmed,None,first_sha,finished))
+    args.recheck_manual()
+    if _incident_snapshot(confirmation,1048576) != approved[0][1:]:
+        raise Refused('RESTART_APPROVAL_DRIFT')
+    permitted=receive(permission)
+    deliveries=(confirmed,permitted,first_sha,finished)
+    def recheck():
+        now=dt.datetime.now(dt.timezone.utc)
+        if not 0 <= (now-finished).total_seconds() <= MAX_RECONCILIATION_AGE_SECONDS:
+            raise Refused('STALE_RECONCILIATION')
+        for path,content,info in approved:
+            if _incident_snapshot(path,1048576) != (content,info):
+                raise Refused('RESTART_APPROVAL_DRIFT')
+        return permissions(deliveries)
+    args.incident_control.bind(approved, confirmed, permitted)
+    args.incident_recheck=recheck
+    args.recheck_manual()
+    info=approved[0][2]
+    record.update(recheck(),confirmation_file=dict(dev=info[0],ino=info[1]))
+    live.require(sum(row['bytes'] for row in batch['sources'])+sum(len(item[1]) for item in approved)
+                 +sum((source/name).stat().st_size for name in ('operator.json','old-activation.json'))<=4194304)
+    return deliveries
 
 
 def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict) -> None:
@@ -1836,12 +2215,30 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
                                      recovery_input=getattr(args, "startup_recovery_input", None))
     first_directory = args.startup_source_root / args.takeover_ref
     first_config, first_path = first_directory / "account-read-config.json", first_directory / "reconciliation-pass-1.json"
+    incident = safety['schema_version'] == equity.INCIDENT_SAFETY
+    def freeze(path, limit, raw):
+        snapshot = _incident_snapshot(path, limit)
+        if snapshot[0] != raw:
+            raise Refused('RESTART_APPROVAL_DRIFT')
+        args.incident_files.append((path, limit, snapshot))
+    if incident:
+        args.incident_files = []
+        args.recheck_manual()
+        if {p.name for p in first_directory.iterdir()} != {'old-activation.json','operator.json','attempt-reserved.json'}:
+            raise Refused('RESTART_APPROVAL_REPLAYED')
     live._create_file(first_config, intent_bytes)
+    if incident:
+        freeze(first_config, 131072, intent_bytes)
+        args.recheck_manual()
     first_start = dt.datetime.now(dt.timezone.utc)
     first = control.local_signer.reconcile_account(first_config, args.rpc_url, args.declared_order,
         first_path, environment=environment, observation_intent=request)
     first_value = _restart_fresh(first, first_path, first_config, args.declared_order, first_start, request)
     first_bytes = live._read_file(first_path, 1048576)
+    if incident:
+        if _canonical(live.strict_json(first_bytes)) != _canonical(first_value):
+            raise Refused('RECONCILIATION_DRIFT')
+        freeze(first_path, 1048576, first_bytes)
     if hasattr(args, "recheck_manual"):
         args.recheck_manual()
     elif equity.canonical(_read_startup_safety(args.startup_source_root, args, args.startup_old_guard,
@@ -1869,12 +2266,26 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
             recovery_input_sha256=prepared["recovery_result"]["input_sha256"],
             recovery_facts_sha256=prepared["recovery_result"]["business_facts_sha256"],
             recovery_result_sha256=prepared["recovery_result_sha256"])
+    cash = _atoms(first_value['account']['collateral_atoms'])
+    deliveries=None
+    if incident:
+        if cash < equity.parse_intent(data)['budget']:
+            raise Refused('CASH_BUDGET_MISMATCH')
+        deliveries=_incident_confirm(args,first_directory,first_value,first_bytes,safety,record['restart_preparation'])
+        # FINAL timestamps are milliseconds; never round a later permission into this slot.
+        record['reserved_utc']=dt.datetime.now(dt.timezone.utc).isoformat(timespec='milliseconds')
+        if _parse_time(record['reserved_utc']) < _parse_time(deliveries[1]['not_before']):
+            raise Refused('RESTART_APPROVAL_DRIFT')
     reserved = equity.canonical(record) + b"\n"
+    if len(reserved)>65536:
+        raise Refused('RESTART_APPROVAL_DRIFT')
     frozen = dt.datetime.now(dt.timezone.utc)
-    final = equity.materialize_final(data, safety, binding, _atoms(first_value["account"]["collateral_atoms"]),
-        prepared, hashlib.sha256(reserved).hexdigest(), frozen, recovery_input=recovery_input)
+    final = equity.materialize_final(data, safety, binding, cash,
+        prepared, hashlib.sha256(reserved).hexdigest(), frozen, recovery_input=recovery_input, deliveries=deliveries)
     import btc5m_pre_send_exit_recovery as reusable
     approval = final[RESTART_KEY]
+    if incident:
+        args.incident_deadline = _parse_time(approval['deadline_at'])
     try:
         _, final_root, _ = reusable.live_paths(ROOT, _parse_time(approval["started_at"]),
             args.run_id, Path(args.evidence_root) if args.evidence_root else None)
@@ -1889,19 +2300,38 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
         raise Refused("LIVE_CONTEXT_PATH")
     if live._read_file(first_path, 1048576) != first_bytes:
         raise Refused("RESTART_APPROVAL_DRIFT")
+    if deliveries is not None:
+        args.recheck_manual()
     descriptor = guard._directory(directory.parent)
     os.close(descriptor)
+    if deliveries is not None:
+        args.recheck_manual()
     directory.mkdir(mode=0o700, exist_ok=False)
+    if incident:
+        args.incident_attempt = directory
     args.final_evidence_root = final_root
-    live._create_file(directory / "attempt-reserved.json", reserved)
-    live._create_file(directory / "account-read-config.json", intent_bytes)
-    live._create_file(directory / "reconciliation-pass-1.json", first_bytes)
+    for name, content in (("attempt-reserved.json", reserved), ("account-read-config.json", intent_bytes),
+                          ("reconciliation-pass-1.json", first_bytes)):
+        if deliveries is not None:
+            args.recheck_manual()
+        live._create_file(directory / name, content)
+        if incident:
+            freeze(directory / name, len(content), content)
     final_bytes = equity.canonical(final) + b"\n"
+    if deliveries is not None:
+        args.incident_digest=_candidate_digest(frozen_identity,public_config_identity(final,equity.validate_final(final)))
+        args.recheck_manual()
     live._create_file(config, final_bytes)
+    if incident:
+        freeze(config, 131072, final_bytes)
     if live._read_file(config, 131072) != final_bytes or live._read_file(directory / "attempt-reserved.json", 65536) != reserved:
         raise Refused("RESTART_APPROVAL_DRIFT")
+    if deliveries is not None:
+        args.recheck_manual()
     second_start = dt.datetime.now(dt.timezone.utc)
     second = control.local_signer.reconcile_account(config, args.rpc_url, args.declared_order, second_path, environment=environment)
+    if deliveries is not None:
+        args.recheck_manual()
     second_value = _restart_fresh(second, second_path, config, args.declared_order,
         max(second_start, _parse_time(first_value["observation"]["finished_at"]), _parse_time(final[RESTART_KEY]["started_at"])))
     facts = equity.verify_preparation(second_value["restart_preparation"], "FINAL", approval=final[RESTART_KEY])
@@ -1913,6 +2343,10 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
         second_bytes = live._read_file(second_path, 1048576)
         if live.strict_json(second_bytes) != second_value:
             raise Refused("RECONCILIATION_DRIFT")
+        if incident:
+            if _canonical(live.strict_json(second_bytes)) != _canonical(second_value):
+                raise Refused('RECONCILIATION_DRIFT')
+            freeze(second_path, 1048576, second_bytes)
         args.startup_verified_files = ((first_config, 131072, intent_bytes), (first_path, 1048576, first_bytes),
             (directory / "account-read-config.json", 131072, intent_bytes),
             (directory / "reconciliation-pass-1.json", 1048576, first_bytes), (second_path, 1048576, second_bytes),
@@ -1930,6 +2364,8 @@ def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict
     record_path = directory / "reconciliation.json"
     reconciliation_bytes = _canonical({**second_value,"finished_at":second_value["observation"]["finished_at"]}) + b"\n"
     live._create_file(record_path, reconciliation_bytes)
+    if incident:
+        freeze(record_path, 1048576, reconciliation_bytes)
     if recovery_input is not None:
         args.startup_verified_files += ((record_path, 1048576, reconciliation_bytes),)
     args.config, args.reconciliation = str(config), str(record_path)
@@ -2174,6 +2610,7 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
     client = None
     lock = guard.AccountLock(account, control.MODE_SIGNED_FUTURE_LIVE).acquire()
     previous_uri = os.environ.get(guard.CREDENTIAL_ENV)
+    session = None
     try:
         client, uri, database, _, pymongo, WriteConcern = _barrier_collection()
         collection = database[args.collection].with_options(
@@ -2211,30 +2648,54 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
             if source_phase == "INTENT":
                 args.deployment_id = args.deployment_id or binding["deployment_id"]
                 args.startup_safety = _read_startup_safety(root, args, existing, old_bytes, account, now)
-                direct = _qualify_predecessor(existing, account, old_bytes, now)
+                import btc5m_startup_equity as equity
+                incident = args.startup_safety['schema_version'] == equity.INCIDENT_SAFETY
+                if existing['run_id']==equity.INCIDENT_RUN and not incident:
+                    raise Refused('RESTART_APPROVAL_REQUIRED')
+                direct, pins, terminal = {}, (), None
+                if incident:
+                    source = root / args.takeover_ref
+                    session = args.incident_control = _IncidentControl(lock, source)
+                    session.start()
+                    if {p.name for p in source.iterdir()} != {'old-activation.json','operator.json','attempt-reserved.json'}:
+                        raise Refused('RESTART_APPROVAL_REPLAYED')
+                    _incident_unused(source, args.startup_safety)
+                    terminal = _incident_terminal()
+                    pins = _incident_delivery('READ: container operator batch', 3)
+                    now = dt.datetime.now(dt.timezone.utc)
+                else:
+                    direct = _qualify_predecessor(existing, account, old_bytes, now)
                 predecessor = {"old_" + key: existing[key] for key in
                     ("run_id", "risk_window_id", "authorization_ref", "candidate_digest")}
                 predecessor["old_activation_sha256"] = hashlib.sha256(old_bytes).hexdigest()
-                if (direct["qualification"]["predecessor"] != predecessor
+                if (not incident and direct["qualification"]["predecessor"] != predecessor
                         or any(args.startup_safety[key] != value for key, value in predecessor.items())):
                     raise Refused("HISTORY_IDENTITY")
-                if (direct["orders"] != args.startup_safety["declared_orders"]
+                if not incident and (direct["orders"] != args.startup_safety["declared_orders"]
                         or args.declared_order is not None and args.declared_order != direct["orders"]):
                     raise Refused("DECLARED_ORDERS_MISMATCH")
-                args.predecessor_qualification = direct["qualification"]
-                if args.startup_safety["schema_version"] == "btc5m-restart-safety-facts/3":
+                if not incident:
+                    args.predecessor_qualification = direct["qualification"]
+                if incident or args.startup_safety["schema_version"] == "btc5m-restart-safety-facts/3":
                     import copy
                     frozen_manual = copy.deepcopy({"safety":args.startup_safety, "guard":existing,
                         "activation":old_bytes, "candidate":args.startup_candidate_identity})
-                    frozen_manual["direct"] = copy.deepcopy(direct)
-                    frozen_manual["direct_sources"] = _freeze_direct_sources(direct["qualification"])
+                    if not incident:
+                        frozen_manual["direct"] = copy.deepcopy(direct)
+                        frozen_manual["direct_sources"] = _freeze_direct_sources(direct["qualification"])
                     frozen_manual["recovery_request"] = {"binding":{"run_id":args.run_id,
                         "risk_window_id":args.risk_window_id, "authorization_ref":args.authorization_ref,
                         "attempt_id":args.run_id, "candidate_identity":{"binary_sha256":args.startup_candidate_identity["binary_sha256"]}},
                         "candidate_identity":copy.deepcopy(args.startup_candidate_identity),
                         "source_root":args.startup_source_root / args.takeover_ref}
-                    frozen_manual["protection"] = _read_predecessor_protection(existing, old_bytes,
-                        frozen_manual["safety"], now, recovery=frozen_manual["recovery_request"])
+                    if incident:
+                        frozen_manual['terminal'] = terminal
+                        frozen_manual['read_pins'] = pins
+                        frozen_manual['intent_path'] = Path(args.config)
+                        frozen_manual['protection'] = _incident_read_gate(args, frozen_manual, now)
+                    else:
+                        frozen_manual["protection"] = _read_predecessor_protection(existing, old_bytes,
+                            frozen_manual["safety"], now, recovery=frozen_manual["recovery_request"])
                     args.startup_recovery_input = copy.deepcopy(frozen_manual["protection"][1])
                     args.recheck_manual = lambda frozen=frozen_manual: _recheck_manual_inputs(args, frozen,
                         lambda: read_barrier(account["trading_address"]), existing, old_bytes)
@@ -2275,6 +2736,8 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
         os.environ[guard.CREDENTIAL_ENV] = uri
 
         def evidence(name: str, value: Any) -> None:
+            if name=='launch-dispatch.json' and hasattr(args,'incident_digest'):
+                recheck_written(None)
             if not directory.exists():
                 descriptor = guard._directory(directory.parent)
                 os.close(descriptor)
@@ -2289,22 +2752,46 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
                 args.recheck_manual()
             if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != old_bytes:
                 raise Refused("ACTIVATION_DRIFT")
+            if hasattr(args,'incident_digest') and value['candidate_digest'] != args.incident_digest:
+                raise Refused('RESTART_APPROVAL_DRIFT')
             live._create_file(directory / "superseded-activation.json", old_bytes)
             pending = directory / "next-activation.json"
             raw = live.canonical(value) + b"\n"
+            if hasattr(args,'incident_digest'):
+                if value['candidate_digest']!=args.incident_digest:
+                    raise Refused('RESTART_APPROVAL_DRIFT')
+                args.recheck_manual()
             live._create_file(pending, raw)
             if live._read_file(pending, live.MAX_LINE_BYTES) != raw:
                 raise Refused("ACTIVATION_WRITE")
             # The old bytes are durable before atomic publication; no unlink gap.
+            if hasattr(args,'incident_digest'):
+                args.recheck_manual()
+                if live._read_file(pending,live.MAX_LINE_BYTES)!=raw:
+                    raise Refused('ACTIVATION_WRITE')
+                args.incident_control.check()
             os.replace(pending, guard.ACTIVATION_PATH)
             live._sync_directory(guard.ACTIVATION_PATH.parent)
             live._sync_directory(directory)
             if live._read_file(guard.ACTIVATION_PATH, live.MAX_LINE_BYTES) != raw:
                 raise Refused("ACTIVATION_WRITE")
             new_activation_bytes = raw
+            if hasattr(args,'incident_digest'):
+                recheck_written(existing)
 
-        def recheck_written(expected_guard: dict | None) -> None:
+        def recheck_written(expected_guard: dict | None, store_files=None) -> None:
             if frozen_manual is not None:
+                if store_files is not None:
+                    if 'own_context' in frozen_manual or expected_guard is None:
+                        raise Refused('RESTART_APPROVAL_REPLAYED')
+                    for name, value in store_files.items():
+                        path = root / args.run_id / name
+                        snapshot = _incident_snapshot(path, 131072)
+                        if snapshot[0] != live.canonical(value) + b'\n':
+                            raise Refused('RESTART_APPROVAL_DRIFT')
+                        args.incident_files.append((path, 131072, snapshot))
+                        if name == 'live-context.json':
+                            frozen_manual['own_context'] = (path, snapshot)
                 with pymongo.timeout(20):
                     _recheck_manual_inputs(args, frozen_manual, lambda: collection.find_one({"_id":scope}),
                         expected_guard, new_activation_bytes)
@@ -2312,15 +2799,37 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
         def rotate(record: dict) -> None:
             recheck_written(existing)
             evidence("barrier-before-rotation.json", record)
+            if hasattr(args,'incident_digest'):
+                recheck_written(existing)
+                if record!=existing:
+                    raise Refused('BARRIER_DRIFT')
             with pymongo.timeout(20):
+                if session is not None:
+                    session.check()
                 deleted = collection.delete_one(record)
-                if deleted.deleted_count != 1 or collection.find_one({"_id": scope}) is not None:
+                if session is not None:
+                    # A stop during CAS still requires a readback; never retry the write.
+                    observed = collection.find_one({"_id": scope})
+                    count = getattr(deleted, 'deleted_count', None)
+                    if type(count) is not int or count != 1 or observed is not None:
+                        raise Refused('BARRIER_ROTATION')
+                    session.check()
+                elif deleted.deleted_count != 1 or collection.find_one({"_id": scope}) is not None:
                     raise Refused("BARRIER_ROTATION")
+            if hasattr(args,'incident_digest'):
+                recheck_written(None)
             evidence("barrier-rotation.json", {"previous_run_id": record["run_id"],
                      "new_run_id": args.run_id, "deleted_count": 1, "readback_absent": True})
 
         def dispatch(command: list[str], *, environment: dict) -> dict:
             recheck_written(None)
+            if hasattr(args,'incident_digest'):
+                session.recheck = recheck_written
+                handoff = control._incident_handoff.set((lock,args.incident_digest,session))
+                try:
+                    return control.run(command, environment=environment, evidence_root=root)
+                finally:
+                    control._incident_handoff.reset(handoff)
             # The controller owns the same cooperative account lock thereafter.
             # During this handoff, no other launcher can rotate an absent barrier.
             lock.close()
@@ -2348,7 +2857,10 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
                       candidate_identity=lambda: control.public_identity({}, live=True),
                       validate=guard.validate_activation, bind_final_root=bind_final_root)
     finally:
-        lock.close()
+        if session is not None:
+            session.finish()
+        if session is None or not session.taken:
+            lock.close()
         if previous_uri is None:
             os.environ.pop(guard.CREDENTIAL_ENV, None)
         else:
@@ -2380,6 +2892,30 @@ def _bind_zero(value: dict, facts: dict) -> str:
     import btc5m_startup_equity as equity
     if facts["schema_version"] == "btc5m-startup-settlement-facts/1":
         return "settlement_facts"
+    if value['restart_preparation'].get('schema_version')=='btc5m-unknown-recovery-preparation/2':
+        account=facts['account_facts']
+        projected=value['account']
+        for key in ('collateral_atoms','gas_atoms','positions','open_orders','positions_explained'):
+            if _canonical(account[key])!=_canonical(projected[key]):
+                raise Refused('RECONCILIATION_FACTS')
+        fields='token market_id oracle_status trading_status outcome_status payout_millionths'.split()
+        for key,source in [('settled_zero','settled_zero'),('claimed_win','retired_history_claims')]:
+            if key=='claimed_win':
+                fields+=['inventory_atoms','claim_atoms']
+            if _canonical(projected[key])!=_canonical([{k:r[k] for k in fields} for r in account[source]]):
+                raise Refused('RECONCILIATION_FACTS')
+        evidence=value['restart_preparation']['observation_evidence']
+        outer=value['observation']
+        anchor=evidence['block']
+        before,after=outer['block_before'],outer['block_after']
+        if not (outer['chain_id']==56 and outer['anchor_semantics']=='NATIVE_FIXED_BLOCK_WITHIN_OBSERVED_RANGE'
+                and before['number']<=anchor['number']<=after['number']
+                and _parse_time(before['time_utc']).timestamp()<=anchor['timestamp']<=_parse_time(after['time_utc']).timestamp()
+                and all(h['number']!=anchor['number'] or (h['hash']==anchor['hash'] and
+                    _parse_time(h['time_utc']).timestamp()==anchor['timestamp']) for h in (before,after))
+                and int(_parse_time(outer['started_at']).timestamp()*1000)<=evidence['interval']['start_ms']
+                and evidence['interval']['end_ms']<=int(_parse_time(outer['finished_at']).timestamp()*1000)):
+            raise Refused('RECONCILIATION_FACTS')
     reason = equity.zero_projection_error(value["account"], facts["account_facts"]["settled_zero"])
     if reason is not None:
         raise Refused(reason)

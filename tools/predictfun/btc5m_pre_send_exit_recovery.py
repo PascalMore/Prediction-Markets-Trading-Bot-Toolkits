@@ -364,7 +364,18 @@ def _check_account_read_pair(first: dict, second: dict, *, orders: list[str], ac
 
 REUSABLE_RELEASE = "data/reports/2026-12-08-btc5m-reusable-restart/evidence/artifacts.json"
 # Ordinary release depfile/Cargo manifest measured offline; never supplied by S3.
+_R28_PAIR = "ac354f66e4c704b9103df6d610014b13c12df59792f9b65d9d4aae919b8603a0"
+_R28_MANIFEST = (
+    "data/reports/2026-12-24-btc5m-r28-offline-candidate/evidence/artifacts-recovery-expiry-v6c.json",
+    "6f63977b791bd089ccaf3b2d3714db54205e3c6fd6f937e1914a278daaf0b814",
+)
+_R28_WITNESS_SHA = "6c2ad8616b2de2025164e5278a26fe4f896143d491fab462e1b3469b53dbc465"
+_R28_CAUSAL_SOURCES = {
+    "src/main.rs": "05d70ed65ec4e8f2d191748ae812206bf8fb536f489ca2098faf417e4390226f",
+    "src/config/controlled_live.rs": "a7cb57ee9c35741277a3d19adbb9e3bf1ba1a9cf22b83cb67e4091999689e016",
+}
 REUSABLE_RELEASES = {
+    _R28_PAIR: _R28_MANIFEST[1],
     "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db":
         "d37bcc7890cf362becd47b45bf11685ce802a3afce96e77a9515b6d0e963ef5d",
     "c0dcd935faebcbd14c6ac6297a577faef448184eeacd31f26707c687f0156cf0":
@@ -383,6 +394,7 @@ REUSABLE_RELEASES = {
         "daec096ad82fff03393ef3dd242017e5ae344232f03aab3a841a1cf935106058",
 }
 _REUSABLE_RELEASE_PATHS = {
+    _R28_PAIR: _R28_MANIFEST[0],
     "660e28a8d3ad83d6dbc60092f96fdf931ad05921f6a4e4a283a736dd936455db": REUSABLE_RELEASE,
     "c0dcd935faebcbd14c6ac6297a577faef448184eeacd31f26707c687f0156cf0":
         "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence/artifacts-recovery-v2.json",
@@ -465,10 +477,78 @@ def _v6_pair_inputs(group: str = "old") -> dict[str, dict[str, str]]:
     return measured
 
 
+def _r28_read(path: Path, limit: int, *, sealed: bool = False) -> bytes:
+    """Require stable, owner-only provenance in addition to the bounded no-link read."""
+    before = path.lstat()
+    _require(before.st_uid == os.getuid() and before.st_nlink == 1
+             and (not sealed or before.st_mode & 0o7777 == 0o500), IDENTITY)
+    raw = live._read_file(path, limit)
+    after = path.lstat()
+    _require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+             and len(raw) == after.st_size, IDENTITY)
+    return raw
+
+
+def _r28_pair_inputs() -> dict[str, dict[str, str]]:
+    """Authenticate the sole R28 manifest against both sealed targets and current inputs."""
+    bot = Path(PROD / BOT)
+    path, digest = _R28_MANIFEST
+    manifests = (*_V6_MANIFESTS, _V6C_MANIFEST, _R28_MANIFEST)
+    _require(len(manifests) == len({p for p, _ in manifests}) == len({h for _, h in manifests}) == 4
+             and _R28_PAIR != _V6_PAIR and set(_V6_GROUPS) == {"old", "new"}
+             and len({_R28_WITNESS_SHA} | {row[0] for row in _V6_GROUPS.values()}) == 3
+             and _REUSABLE_RELEASE_PATHS[_R28_PAIR] == path and REUSABLE_RELEASES[_R28_PAIR] == digest
+             and list(_REUSABLE_RELEASE_PATHS.values()).count(path) == 1
+             and list(REUSABLE_RELEASES.values()).count(digest) == 1, IDENTITY)
+    _require(_sha(_r28_read(bot / _V6_WITNESS, 1048576)) == _R28_WITNESS_SHA, HISTORY)
+    manifest_path = Path(PROD / path)
+    directory = manifest_path.parent / "artifacts/recovery-expiry-v6c"
+    raw = _r28_read(manifest_path, 131072, sealed=True)
+    _require(_sha(raw) == digest, IDENTITY)
+    manifest = live.strict_json(raw)
+    targets = {
+        "polymarket-toolkits": (_R28_PAIR,
+            "4dc6223f0cae2e4b4693fda8ab5fa79dc4a27b6debfda7d96fc782eb461acfa1"),
+        "btc5m_reconcile": ("4a91a0d6cdad8df4345f05309f50919e00b07be7cfaefb6da19e03455b5283c9",
+            "955acb91cf5d73785c2292d0874df98d7e7c3934a72118d716df7280a11353e8"),
+    }
+    _require(set(manifest) == set(targets), IDENTITY)
+    measured = {}
+    for target, (binary_sha, dep_sha) in targets.items():
+        binary = directory / target
+        _require(_sha(_r28_read(binary, 268435456, sealed=True)) == binary_sha, IDENTITY)
+        dep = _r28_read(directory / (target + ".d"), 131072, sealed=True)
+        _require(_sha(dep) == dep_sha, IDENTITY)
+        output, names = dep.decode().splitlines()[0].split(": ", 1)
+        paths = [str(Path(name).relative_to(bot)) for name in names.split()]
+        paths.extend(("Cargo.toml", "Cargo.lock"))
+        _require(output == f"/work/target/release/{target}" and 0 < len(paths) <= 128
+                 and len(paths) == len(set(paths)) and all(".." not in Path(p).parts for p in paths),
+                 IDENTITY)
+        sources, total = {}, 0
+        for name in paths:
+            source = _r28_read(bot / name, 4194304 - total)
+            total += len(source)
+            sources[name] = _sha(source)
+        _require(sources[_V6_WITNESS] == _R28_WITNESS_SHA
+                 and manifest[target] == {"path": str(binary), "sha256": binary_sha,
+                                          "depfile_inputs": sources}, HISTORY)
+        measured[target] = sources
+    _require(all(measured["polymarket-toolkits"][name] == sha
+                 for name, sha in _R28_CAUSAL_SOURCES.items()), HISTORY)
+    return measured
+
+
 def _release_selector(binary_sha: str) -> tuple[str, str]:
-    """Select only a fixed release, measuring both targets for the one v6 pair."""
+    """Select only a fixed release, measuring both targets for controlled pairs."""
     _require(REUSABLE_RELEASES.keys() == _REUSABLE_RELEASE_PATHS.keys()
              and binary_sha in REUSABLE_RELEASES, HISTORY)
+    if binary_sha == _R28_PAIR:
+        try:
+            _r28_pair_inputs()
+            return _R28_MANIFEST
+        except (OSError, ValueError, LookupError, TypeError, live.LiveInvalid):
+            raise Rejected(HISTORY) from None
     if binary_sha != _V6_PAIR:
         return _REUSABLE_RELEASE_PATHS[binary_sha], REUSABLE_RELEASES[binary_sha]
     try:
@@ -569,7 +649,8 @@ def _reusable_bound(evidence, artifacts, predecessor, activation_bytes, now):
     _require(type(inputs) is dict and 0 < len(inputs) <= 128
              and artifacts["source_bytes"] <= 4194304, HISTORY)
     _require(artifacts["sources"] == inputs, HISTORY)
-    for name, digest in REUSABLE_CAUSAL_SOURCES.items():
+    causal = _R28_CAUSAL_SOURCES if binary_sha == _R28_PAIR else REUSABLE_CAUSAL_SOURCES
+    for name, digest in causal.items():
         _require(inputs[name] == identity["files"][name] == digest, HISTORY)
     for name in ("Cargo.toml", "Cargo.lock"):
         _require(inputs[name] == identity["files"][name], HISTORY)

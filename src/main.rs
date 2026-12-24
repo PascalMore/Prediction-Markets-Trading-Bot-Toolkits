@@ -209,10 +209,7 @@ async fn main() -> Result<()> {
         Err(_) => anyhow::bail!("INVALID_INPUT/CLI_ARGUMENTS"),
     };
 
-    let mut controlled = cli.controlled_run()?;
-    if let (Some(run), Some(path)) = (controlled.as_mut(), cli.controlled_live_manifest.as_deref()) {
-        polymarket_toolkits::config::controlled_live::read_live_context(run, path)?;
-    }
+    let controlled = cli.controlled_run()?;
 
     // The confirmation is parsed before any credential is read, and it holds
     // no secret: it is a declaration about one account.
@@ -293,15 +290,14 @@ async fn main() -> Result<()> {
             } else if cli.predict_budget_confirmation.is_some() || cli.predict_rpc_url.is_some() {
                 anyhow::bail!("CONTROLLED_MODE: LIVE_OPTION_REFUSED");
             }
-            let mut cfg = AppConfig::load_controlled(&cli.config, run.mode)?;
+
             // A parameterized live run binds its frozen money and duration from
             // the same public file the checks above read. Legacy files keep the
             // historical values, exactly as before.
             let run_id = run.run_id.clone();
             if let Some(options) = run.live.as_mut() {
                 use polymarket_toolkits::config::RunParameters;
-                let raw = std::fs::read_to_string(&cli.config)
-                    .map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
+                let raw = phase_raw.as_str();
                 if let Some(settings) = RunParameters::declared_settings(&raw)? {
                     if settings.duration_seconds != options.budget_secs as u64
                         || settings.operations_mode != options.operations_mode.as_str()
@@ -323,6 +319,13 @@ async fn main() -> Result<()> {
                 run_context.restart_approval = approval.clone();
                 options.restart_approval = approval;
             }
+            let mut cfg = if run.live.is_some() {
+                let manifest = cli.controlled_live_manifest.as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("CONTROLLED_MODE: LIVE_CONTEXT_PATH"))?;
+                AppConfig::load_controlled_live(&phase_raw, &mut run, manifest)?
+            } else {
+                AppConfig::load_controlled(&cli.config, run.mode)?
+            };
             cfg.controlled_live = run.live.clone();
             cfg.controlled = Some(run.clone());
             cfg

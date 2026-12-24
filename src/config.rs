@@ -1073,9 +1073,24 @@ impl AppConfig {
     pub fn load_controlled(config_path: &Path, mode: ControlledMode) -> Result<Self> {
         let raw =
             std::fs::read_to_string(config_path).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
-        let value: StrictJson =
-            serde_json::from_str(&raw).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
+        Self::from_controlled_value(Self::controlled_value(&raw, mode)?, mode)
+    }
+
+    /// Binary startup only: bind the exact public input before consulting the environment.
+    #[doc(hidden)]
+    pub fn load_controlled_live(raw: &str, run: &mut ControlledRun, manifest: &Path) -> Result<Self> {
+        let value = Self::controlled_value(raw, run.mode)?;
+        controlled_live::bind_live_context(run, manifest, &value.0)?;
+        Self::from_controlled_value(value, run.mode)
+    }
+
+    fn controlled_value(raw: &str, mode: ControlledMode) -> Result<StrictJson> {
+        let value: StrictJson = serde_json::from_str(raw).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
         value.check_controlled(mode)?;
+        Ok(value)
+    }
+
+    fn from_controlled_value(value: StrictJson, mode: ControlledMode) -> Result<Self> {
         let mut cfg: AppConfig =
             serde_json::from_value(value.0).map_err(|_| anyhow::anyhow!("PUBLIC_CONFIG"))?;
         cfg.strategies.btc_arb.ensure_round_interval()?;

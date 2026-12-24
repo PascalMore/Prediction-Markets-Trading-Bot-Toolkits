@@ -180,6 +180,7 @@ impl Broker {
         // lock, exactly as the ordinary path does. No lock is held across the
         // venue call.
         let (handle, attempt_id, reservation, intent_key) = {
+            let gate = super::live_control::prepare_crossing(&self.state,false)?;
             let mut state = self.state.lock();
             let Some(controlled) = state.live.controlled.as_mut() else {
                 anyhow::bail!("CONTEXT_MISSING");
@@ -246,6 +247,15 @@ impl Broker {
                 return Ok(LiveTakeOutcome { result: TakeResult::Blocked(Blocked::ThinBook),
                     guard: None, attempt_id: None });
             }
+            let account = self.identity.clone()
+                .ok_or_else(|| anyhow::anyhow!("ACCOUNT_MISMATCH:MISSING_BROKER_IDENTITY"))?;
+            let run = state.live.controlled.as_ref().unwrap();
+            if gate.is_some() && (run.identity != account || !candidate.inputs_unchanged()
+                || !run.account_read.as_ref().is_some_and(|read| run.phase1.clock.now()
+                    .is_ok_and(|now| read.matches(&state.live,now)))) {
+                anyhow::bail!("INPUT_CHANGED");
+            }
+            let _reservation_guard = super::live_control::cross(run,gate,super::live_control::Boundary::Reserve)?;
             let attempt_id = crate::bot::runtime::live::next_attempt_id(&mut state.live);
             let record = AttemptRecord {
                 identity: crate::service::venue::OrderIdentity {
@@ -255,12 +265,9 @@ impl Broker {
                     market_id: market.id,
                     token_id: token.clone(),
                     side: Side::Buy,
-                    account: self
-                        .identity
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!("ACCOUNT_MISMATCH:MISSING_BROKER_IDENTITY"))?,
+                    account,
                 },
-                request_gross_atoms: crate::service::predict_fun::controlled::gross_quantity(&planned)?,
+                request_gross_atoms: gross,
                 r0: reservation,
                 reserved_sell: U256::ZERO,
                 phase: AttemptPhase::Prepared,

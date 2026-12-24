@@ -129,6 +129,71 @@ use super::*;
 use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::tests::capacity_tests::capacity_context;
 
 #[tokio::test]
+async fn r28_live_redemption_requires_exact_receipt_and_cash() {
+    use crate::service::predict_fun::controlled::r16_fixture::{self, RedemptionFixture,
+        RedemptionStage::{Before, Complete, Foreign}, REDEMPTION_ATOMS};
+    use std::sync::atomic::Ordering;
+    let (trader, transport, _, facts) = r16_fixture::trader();
+    *facts.redemption.lock().unwrap() = Some(RedemptionFixture::new(Before));
+    let before = trader.chain_read().await.unwrap();
+    let opening = before.balances().await.unwrap().0;
+    let left = before.cash_anchor(opening).unwrap();
+    let atoms = U256::from(REDEMPTION_ATOMS);
+    for (stage, extra) in [(Complete,0), (Complete,1), (Foreign,0)] {
+        let fixture = RedemptionFixture::new(stage);
+        let target = CashTarget { condition:fixture.condition, token:fixture.token, quantity:atoms, payout:atoms };
+        *facts.redemption.lock().unwrap() = Some(fixture);
+        *facts.cash_offset.lock().unwrap() = i128::from(REDEMPTION_ATOMS)+extra;
+        let chain = trader.chain_read().await.unwrap();
+        let cash = chain.balances().await.unwrap().0;
+        let right = chain.cash_anchor(cash).unwrap();
+        let (txs, short) = chain.cash_census(&left,&right).await.unwrap();
+        assert!(!short && !txs.is_empty());
+        let tx = txs[0].tx;
+        let checked = chain.incident_redemption(tx,&target,left.timestamp,cash).await;
+        if matches!(stage,Foreign) {
+            assert!(matches!(checked,Err(Conflict(_))));
+        } else {
+            let leg = checked.unwrap();
+            assert_eq!((leg.tx,leg.atoms,leg.log_index),(tx,atoms,U256::from(4)));
+            let mut ledger = IncidentCash::new(opening,U256::ZERO);
+            assert_eq!(ledger.reconcile(cash).unwrap_err().reason,"R28_LIVE_CASH");
+            let token=target.token.to_string();
+            ledger.credit(&token,leg.clone()).unwrap();
+            assert!(ledger.credit(&token,leg.clone()).is_err());
+            assert!(ledger.credit("other",leg).is_err());
+            let segment=chain.prove_cash(&left,&right,&target,&[],&[],0).await;
+            if extra==0 {
+                ledger.reconcile(cash).unwrap();
+                let segment=segment.unwrap();
+                ledger.check_segment(&left,&target,&segment).unwrap();
+                let mut drift=segment.clone();
+                drift.payout.as_mut().unwrap().log_index+=U256::from(1);
+                assert!(ledger.check_segment(&left,&target,&drift).is_err());
+                drift.payout=None;
+                assert!(ledger.check_segment(&left,&target,&drift).is_err());
+                // An already booked leg is not counted again by a later segment.
+                let later=chain.prove_cash(&right,&right,&target,&[],&[],0).await.unwrap();
+                ledger.check_segment(&right,&target,&later).unwrap();
+                assert!(ledger.check_segment(&right,&target,&segment).is_err());
+            } else {
+                assert_eq!(ledger.reconcile(cash).unwrap_err().reason,"R28_LIVE_CASH");
+                assert_eq!(segment.unwrap_err(),Conflict("CASH_DELTA"));
+            }
+            let mut wrong=target.clone();
+            wrong.quantity+=U256::from(1);
+            assert!(chain.incident_redemption(tx,&wrong,left.timestamp,cash).await.is_err());
+            assert_eq!(chain.incident_redemption(tx,&target,right.timestamp+U256::from(1),cash).await.unwrap_err(),
+                Conflict("R28_REDEEM_BLOCK"));
+        }
+        assert!(trader.bound_orders.read().is_empty());
+        assert!(trader.history_proven.read().is_empty());
+    }
+    assert_eq!(transport.signs.load(Ordering::SeqCst),0);
+    assert_eq!(transport.posts.load(Ordering::SeqCst),0);
+}
+
+#[tokio::test]
 async fn cap25_map_over_capacity_has_no_partial_receipt_or_clearance() {
     let (trader, context, _) = capacity_context(50, 40, "mixed").await.unwrap();
     *trader.run_context.write() = Some(context);
@@ -615,6 +680,25 @@ fn r28_binding_fixture() -> (Value, Value, Value, std::collections::BTreeMap<Str
     (safety,binding,input,bytes)
 }
 
+fn r28_documents(s:&Value, b:&Value, input:&Value, first:&str, facts:&str,
+    cash:&Value, changes:&Value, now:chrono::DateTime<Utc>) -> (Value,Value) {
+    let read = &s["read_approval"];
+    let input_sha = recovery_sha(input).unwrap();
+    let confirmation = json!({"subject":"operator","authority_ref":"confirm-1","binding":b,
+        "input_sha256":input_sha,"first_read_sha256":first,"facts_sha256":facts,
+        "cash_atoms":cash,"budget_atoms":read["budget_atoms"],"loss_policy":"startup_equity_percent_v1",
+        "known_operations":changes,"no_known_obligations":true,"confirmed_at":now,"expires_at":s["expires_at"],
+        "accepted_risks":{"account_identity":s["account_identity"],"batch_sha256":read["batch_sha256"],
+            "risk_window_id":b["risk_window_id"],"window_only":true,"not_exhaustive":true,
+            "nonzero_loss_possible":true,"reserve_and_stop_not_loss_caps":true,"stop_and_escalate":true,
+            "available_discrepancy":"REDUCED_SPENDABLE","hidden_freeze_or_settlement":"FUNDS_UNAVAILABLE",
+            "late_h_a_fill_fee_or_settlement":"CASH_OR_INVENTORY_CHANGE"}});
+    let permission = json!({"subject":"approver","authority_ref":"launch-1","binding":b,
+        "input_sha256":input_sha,"first_read_sha256":first,"confirmation_sha256":recovery_sha(&confirmation).unwrap(),
+        "scope":"ONE_FINAL_VERIFY_AND_SINGLE_DISPATCH","not_before":now,"expires_at":s["expires_at"]});
+    (confirmation,permission)
+}
+
 #[test]
 fn r28_final_binds_one_two_part_confirmation_and_separate_permission() {
     use crate::service::predict_fun::account::manual_restart_1d6a::current_takeover::bind;
@@ -624,18 +708,7 @@ fn r28_final_binds_one_two_part_confirmation_and_separate_permission() {
     let first = "1".repeat(64);
     let facts = "2".repeat(64);
     let input_sha = recovery_sha(&input).unwrap();
-    let confirmation = json!({"subject":"operator","authority_ref":"confirm-1","binding":b,
-        "input_sha256":input_sha,"first_read_sha256":first,"facts_sha256":facts,
-        "cash_atoms":"1000000000000000000","budget_atoms":read["budget_atoms"],"loss_policy":"startup_equity_percent_v1",
-        "known_operations":[],"no_known_obligations":true,"confirmed_at":now,"expires_at":s["expires_at"],
-        "accepted_risks":{"account_identity":s["account_identity"],"batch_sha256":read["batch_sha256"],
-            "risk_window_id":b["risk_window_id"],"window_only":true,"not_exhaustive":true,
-            "nonzero_loss_possible":true,"reserve_and_stop_not_loss_caps":true,"stop_and_escalate":true,
-            "available_discrepancy":"REDUCED_SPENDABLE","hidden_freeze_or_settlement":"FUNDS_UNAVAILABLE",
-            "late_h_a_fill_fee_or_settlement":"CASH_OR_INVENTORY_CHANGE"}});
-    let permission = json!({"subject":"approver","authority_ref":"launch-1","binding":b,
-        "input_sha256":input_sha,"first_read_sha256":first,"confirmation_sha256":recovery_sha(&confirmation).unwrap(),
-        "scope":"ONE_FINAL_VERIFY_AND_SINGLE_DISPATCH","not_before":now,"expires_at":s["expires_at"]});
+    let (confirmation,permission)=r28_documents(&s,&b,&input,&first,&facts,&json!("1000000000000000000"),&json!([]),now);
     // Private binding test only: no projected account, receipt or startup authority.
     let mut outer = s.clone();
     outer.as_object_mut().unwrap().extend(b.as_object().unwrap().clone());
@@ -1551,7 +1624,14 @@ async fn rr27_recovery_late_failures_and_cancellation_clear_only_owned_scope() {
 
 /// Count only raw external responses; qualification and state remain production code.
 struct R27RuntimeTransport {
+    head_time: i64,
+    live_time:parking_lot::Mutex<i64>,
+    live_receipts: parking_lot::Mutex<Vec<Value>>,
+    detail: parking_lot::Mutex<Option<Value>>,
+    live_open: parking_lot::Mutex<Vec<Value>>,
     incident_fault: parking_lot::Mutex<&'static str>,
+    activity: parking_lot::Mutex<Vec<Value>>,
+    incident_cash: parking_lot::Mutex<Option<(Address, U256)>>,
     inventory_reads: parking_lot::Mutex<Vec<u64>>,
     match_pages: parking_lot::Mutex<Option<[Value;2]>>,
     inner: std::sync::Arc<dyn crate::service::predict_fun::account::SyntheticTransport>,
@@ -1562,6 +1642,101 @@ impl crate::service::predict_fun::account::SyntheticTransport for R27RuntimeTran
     fn rpc(&self, method: &str, params: &Value) -> Result<Value, crate::service::venue::VenueError> {
         self.calls.lock().push(method.to_owned());
         let fault = *self.incident_fault.lock();
+        if let Some((owner, original)) = *self.incident_cash.lock() {
+            use alloy_sol_types::{SolCall, SolEvent};
+            use crate::service::predict_fun::account::TokenRead;
+            let (usdt, _, _) = assets(56,false,false);
+            if !self.live_receipts.lock().is_empty() {
+                let receipts=self.live_receipts.lock();
+                if method=="eth_getBlockByNumber" && (params[0]=="latest" || params[0]=="0x125" || params[0]=="0x124") {
+                    let index=if params[0]=="latest" {receipts.len()-1} else {usize::from(params[0]=="0x125")};
+                    return Ok(json!({"number":receipts[index]["blockNumber"],"hash":receipts[index]["blockHash"],
+                        "timestamp":format!("{:#x}",*self.live_time.lock()),"parentHash":if index==1 {json!(B256::repeat_byte(0x62))} else {json!(format!("0x{:064x}",291))},
+                        "logsBloom":format!("0x{}","ff".repeat(256)),
+                        "transactions":[receipts[index]["transactionHash"]]}));
+                }
+                if method=="eth_getBlockReceipts" && matches!(params[0].as_str(), Some("0x124" | "0x125")) {
+                    return Ok(json!([receipts.iter().find(|r|r["blockNumber"]==params[0]).unwrap()]));
+                }
+                if method=="eth_getTransactionReceipt" {
+                    if let Some(row)=receipts.iter().find(|r|r["transactionHash"]==params[0]) { return Ok(row.clone()); }
+                }
+                if method=="eth_call" && (params[1]=="0x125" || params[1]=="0x124") {
+                    let data=params[0]["data"].as_str().unwrap();
+                    let selector=|bytes:[u8;4]|data.starts_with(&format!("0x{}",hex::encode(bytes)));
+                    if selector(RedemptionRead::getCollectionIdCall::SELECTOR) { return Ok(json!(B256::repeat_byte(0x45))); }
+                    if selector(RedemptionRead::getPositionIdCall::SELECTOR) { return Ok(json!(format!("0x{:064x}",41))); }
+                    if selector(TokenRead::balanceOfCall::SELECTOR) {
+                        let paid=if params[1]=="0x125" {999_999_999_999_999_999u64} else {0};
+                        let opening=original+U256::from(if fault=="transfer" {7} else {0});
+                        let drift = u64::from(fault == "wrong_payment" && params[1] == "0x125");
+                        return Ok(json!(format!("0x{:064x}",opening-U256::from(490_000_000_000_000_000u64)+U256::from(paid+drift))));
+                    }
+                }
+            }
+            let split=matches!(fault,"split_blocks"|"split_offset");
+            let pair=split || matches!(fault,"two_transfers"|"two_residual"|"two_unattributed"|"offset");
+            let head = if matches!(fault, "offset" | "advance") { 0x124 } else { 0x123 };
+            let incoming = pair || matches!(fault, "transfer" | "receipt" | "delta" | "failed" | "reorg" | "route_conflict");
+            if method == "eth_call" && params[0]["data"].as_str().unwrap().starts_with(
+                &format!("0x{}", hex::encode(TokenRead::balanceOfCall::SELECTOR))) {
+                let delta = if incoming && params[1] == "0x123" {
+                    match fault { "offset"=>0,"delta"=>8,"two_residual"=>5,_ if pair=>4,_=>7 }
+                } else if split && params[1]=="0x122" {
+                    if fault=="split_offset" {8} else {7}
+                } else { 0 };
+                return Ok(json!(format!("0x{:064x}",original+U256::from(delta))));
+            }
+            let tx = B256::repeat_byte(0x44);
+            let second=B256::repeat_byte(0x45);
+            if method == "eth_getBlockByNumber" {
+                let height = if params[0] == "latest" { head } else { number(&params[0]).unwrap() };
+                assert!((0xc3..=head).contains(&height));
+                if fault=="anchor_drift" && params[0]=="0x123" {
+                    return Ok(json!({"number":"0x123","hash":B256::repeat_byte(0x55),
+                        "timestamp":format!("{:#x}",self.head_time)}));
+                }
+                let candidate = incoming && height == head || split && height==0x122;
+                return Ok(json!({"number":format!("{height:#x}"),"hash":format!("0x{height:064x}"),
+                    "parentHash":format!("0x{:064x}",height-1),"timestamp":format!("{:#x}",self.head_time+height as i64-0x123),
+                    "logsBloom":format!("0x{}",if candidate {"ff"} else {"00"}.repeat(256)),
+                    "transactions":if !candidate {vec![]} else if split && height==0x123 {vec![second]}
+                        else if pair && !split {vec![tx,second]} else {vec![tx]}}));
+            }
+            if matches!(method,"eth_getBlockReceipts" | "eth_getTransactionReceipt") {
+                assert!(incoming);
+                let from = Address::repeat_byte(0x33);
+                let mut receipt = json!({"blockNumber":format!("{head:#x}"),"blockHash":format!("0x{:064x}",if fault=="reorg" {292} else {head}),
+                    "transactionIndex":"0x0","transactionHash":tx});
+                let mut log = receipt.clone();
+                log["removed"]=json!(false); log["logIndex"]=json!("0x0"); log["address"]=json!(usdt);
+                log["topics"]=json!([Transfer::SIGNATURE_HASH,from.into_word(),owner.into_word()]);
+                log["data"]=json!(format!("0x{:064x}",7));
+                receipt["status"]=json!(if fault=="failed" {"0x0"} else {"0x1"});
+                receipt["from"]=json!(from); receipt["to"]=json!(usdt); receipt["logs"]=json!([log]);
+                if pair {
+                    let mut debit=receipt.clone();
+                    debit["transactionIndex"]=json!("0x1"); debit["transactionHash"]=json!(second);
+                    debit["from"]=json!(if fault=="two_unattributed" { from } else { owner });
+                    let log=&mut debit["logs"][0];
+                    log["transactionIndex"]=json!("0x1"); log["transactionHash"]=json!(second);
+                    log["logIndex"]=json!("0x1"); log["data"]=json!(format!("0x{:064x}",if fault=="offset" {7} else {3}));
+                    log["topics"]=json!([Transfer::SIGNATURE_HASH,owner.into_word(),from.into_word()]);
+                    if split {
+                        for path in ["/blockNumber","/logs/0/blockNumber"] { *receipt.pointer_mut(path).unwrap()=json!("0x122"); }
+                        for path in ["/blockHash","/logs/0/blockHash"] { *receipt.pointer_mut(path).unwrap()=json!(format!("0x{:064x}",290)); }
+                        for path in ["/transactionIndex","/logs/0/transactionIndex","/logs/0/logIndex"] { *debit.pointer_mut(path).unwrap()=json!("0x0"); }
+                        return Ok(if method=="eth_getBlockReceipts" {
+                            if params[0]=="0x122" {json!([receipt])} else {json!([debit])}
+                        } else if params[0]==json!(second) {debit} else {receipt});
+                    }
+                    return Ok(if method=="eth_getBlockReceipts" {json!([receipt,debit])}
+                        else if params[0]==json!(second) {debit} else {receipt});
+                }
+                if fault=="route_conflict" && method=="eth_getBlockReceipts" { receipt["from"]=json!(owner); }
+                return Ok(if method=="eth_getBlockReceipts" {json!([receipt])} else if fault=="receipt" {Value::Null} else {receipt});
+            }
+        }
         if method == "eth_getBalance" && fault == "gas" { return Ok(Value::Null); }
         if method == "eth_call" && self.match_pages.lock().is_some() {
             use alloy_sol_types::SolCall;
@@ -1570,8 +1745,14 @@ impl crate::service::predict_fun::account::SyntheticTransport for R27RuntimeTran
             let registry = data.starts_with(&format!("0x{}", hex::encode(ExchangeRead::registryCall::SELECTOR)));
             let balance = data.starts_with(&format!("0x{}", hex::encode(CtfRead::balanceOfCall::SELECTOR)));
             if registry || balance {
-                assert_eq!(params[1], "0x123");
+                assert!(params[1]=="0x123" || (params[1]=="0x125" || params[1]=="0x124") && !self.live_receipts.lock().is_empty()
+                    || matches!(fault,"offset"|"advance") && params[1]=="0x124");
                 let token = U256::from_str_radix(&data[data.len()-64..], 16).unwrap();
+                if token==U256::from(41) {
+                    let amount=if params[1]=="0x124" {999_999_999_999_999_999u64} else {0};
+                    return Ok(if registry { json!(format!("0x{:064x}{:064x}",141,41)) }
+                        else { json!(format!("0x{amount:064x}")) });
+                }
                 if token <= U256::from(40) {
                     let id = token.to::<u64>();
                     if registry {
@@ -1604,6 +1785,15 @@ impl crate::service::predict_fun::account::SyntheticTransport for R27RuntimeTran
             return Ok(json!({"number":"0x123","timestamp":format!("{:#x}",Utc::now().timestamp()),
                 "hash":format!("0x{:064x}",42)}));
         }
+        if matches!(method, "eth_getBalance" | "eth_call") &&
+            ((matches!(fault,"offset"|"advance") && params[1] == "0x124") ||
+             (self.detail.lock().is_some() && matches!(params[1].as_str(), Some("0x124" | "0x125")))) {
+            // All unchanged auxiliary contracts use the fixed-height synthetic RPC.
+            // The new header, receipts, cash and inventory are served above.
+            let mut unchanged = params.clone();
+            unchanged[1] = json!("0x123");
+            return self.inner.rpc(method, &unchanged);
+        }
         self.inner.rpc(method, params)
     }
     fn rest(&self, method: &reqwest::Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
@@ -1611,24 +1801,34 @@ impl crate::service::predict_fun::account::SyntheticTransport for R27RuntimeTran
         self.calls.lock().push(path.to_owned());
         if path.starts_with("/positions?") && *self.incident_fault.lock()=="cursor" {
             assert!(path.contains("includeLost=true&includeHidden=true"));
-            return Ok(json!({"data":[],"cursor":"repeat"}).to_string());
+            return Ok(json!({"success":true,"data":[],"cursor":"repeat"}).to_string());
         }
         if let Some(pages) = self.match_pages.lock().as_ref() {
             let fault = *self.incident_fault.lock();
             if path.starts_with("/positions?") {
                 assert_eq!(path, "/positions?first=100&includeLost=true&includeHidden=true");
-                if fault == "empty" { return Ok(json!({"data":[]}).to_string()); }
+                if fault == "empty" { return Ok(json!({"success":true,"data":[]}).to_string()); }
                 let id = match fault { "foreign" => 88, "claim_position" => 28, _ => 1 };
                 let mut position = json!({"market":r28_market(id),"outcome":{"onChainId":id.to_string()},"amount":"101"});
                 if fault == "position_id" { position["market"]["id"] = json!(9); }
                 if fault == "active" { position["market"]["tradingStatus"] = json!("OPEN"); }
                 if fault == "outcome" { position["market"]["outcomes"][0]["status"] = json!("WON"); }
-                if fault == "duplicate" { return Ok(json!({"data":[position,position]}).to_string()); }
-                return Ok(json!({"data":[position]}).to_string());
+                if fault == "duplicate" { return Ok(json!({"success":true,"data":[position,position]}).to_string()); }
+                if self.detail.lock().is_some() && self.live_receipts.lock().len() == 1 {
+                    let held = json!({"market":r28_market(41),"outcome":{"onChainId":"41"},
+                        "amount":"999999999999999999"});
+                    return Ok(json!({"success":true,"data":[position,held]}).to_string());
+                }
+                return Ok(json!({"success":true,"data":[position]}).to_string());
             }
             if let Some(id) = path.strip_prefix("/markets/").and_then(|s| s.parse::<u64>().ok())
-                .and_then(|id| id.checked_sub(2000)).filter(|id| (1..=40).contains(id)) {
+                .and_then(|id| id.checked_sub(2000)).filter(|id| (1..=41).contains(id)) {
                 let mut market = r28_market(id);
+                if id==41 && !self.live_open.lock().is_empty() {
+                    market["tradingStatus"]=json!("OPEN");
+                    market["status"]=json!("PENDING");
+                    for row in market["outcomes"].as_array_mut().unwrap() { row.as_object_mut().unwrap().remove("status"); }
+                }
                 if id == 2 {
                     match fault {
                         "condition" => market["conditionId"] = json!(format!("0x{:064x}",99)),
@@ -1637,26 +1837,103 @@ impl crate::service::predict_fun::account::SyntheticTransport for R27RuntimeTran
                         _ => (),
                     }
                 }
-                return Ok(json!({"data":market}).to_string());
+                return Ok(json!({"success":true,"data":market}).to_string());
             }
             if let Some(id) = path.strip_prefix("/categories/q1-").and_then(|s| s.parse::<u64>().ok()) {
-                let end = if id <= 27 { 90 } else if fault == "payout" && id == 28 { 110 } else { 100 };
-                return Ok(json!({"data":{"variantData":{"startPrice":100,"endPrice":end,
-                    "priceFeedProvider":"CHAINLINK","priceFeedSymbol":"BTCUSDT"}}}).to_string());
+                let end = if id <= 27 { 90 } else if id == 41 || (fault == "payout" && id == 28) { 110 } else { 100 };
+                let mut category = json!({"id":id,"slug":format!("q1-{id}"),"protocol":"LEGACY",
+                    "markets":[r28_market(id)],"variantData":{"startPrice":100,"endPrice":end,
+                    "priceFeedProvider":"CHAINLINK","priceFeedSymbol":"BTCUSDT"}});
+                if id == 40 {
+                    match fault {
+                        "protocol" => category["protocol"] = json!("PREDICT"),
+                        "sample" => category["slug"] = json!("btc-updown-5m-1797986100"),
+                        "membership" => category["markets"] = json!([]),
+                        "tags" => { category.as_object_mut().unwrap().remove("protocol");
+                            category["tags"] = json!([{"name":"LEGACY"}]); },
+                        _ => (),
+                    }
+                }
+                return Ok(json!({"success":true,"data":category}).to_string());
             }
-            if path.starts_with("/markets/") || matches!(path,"/account" | "/orders?status=OPEN&first=100" | "/positions?first=100&includeLost=true&includeHidden=true") {
-                return self.inner.rest(method,path,bearer,body);
+            if let Some(id) = path.strip_prefix("/categories/incident-") {
+                return Ok(json!({"success":true,"data":{"id":500,"slug":format!("incident-{id}"),
+                    "protocol":if fault == "a_protocol" {"UNKNOWN"} else {"LEGACY"},
+                    "markets":[{"id":id.parse::<u64>()?,"categorySlug":format!("incident-{id}")}]}}).to_string());
+            }
+            if let Some(id) = path.strip_prefix("/markets/") {
+                let mut result: Value = serde_json::from_str(&self.inner.rest(method,path,bearer,body)?)?;
+                result["data"]["categorySlug"] = json!(format!("incident-{id}"));
+                result["success"] = json!(true);
+                return Ok(result.to_string());
+            }
+            if matches!(path,"/account" | "/orders?status=OPEN&first=100") {
+                let mut result: Value = serde_json::from_str(&self.inner.rest(method,path,bearer,body)?)?;
+                if fault == "freeze" && path == "/account" { result["data"]["frozen"] = json!("1"); }
+                if fault == "wrong_account" && path == "/account" { result["data"]["address"] = json!(format!("0x{:040x}",999)); }
+                if path.starts_with("/orders?") && !self.live_open.lock().is_empty() { result["data"]=json!(*self.live_open.lock()); }
+                if path.starts_with("/orders?") && matches!(fault,"open_a"|"pending_cancel") {
+                    result["data"]=json!([{"id":"synthetic","marketId":2001,"amountFilled":"0",
+                        "status":if fault=="open_a" {"OPEN"} else {"PENDING_CANCEL"}}]);
+                }
+                result["success"] = json!(true);
+                return Ok(result.to_string());
+            }
+            if path.starts_with("/account/activity?") {
+                assert!(bearer.is_some() && path.contains("occurredBefore=") && path.contains("occurredAfter="));
+                if path.contains("&after=") {
+                    match fault {
+                        "denied" => anyhow::bail!("HTTP 403 JURISDICTION"),
+                        "missing" => anyhow::bail!("HTTP 404"),
+                        "timeout" => return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into()),
+                        "decode" => return Ok("{".to_owned()),
+                        "oversize" => return Ok(json!({"success":true,"data":vec![Value::Null;101]}).to_string()),
+                        _ => (),
+                    }
+                }
+                let mut response = json!({"success":true,"data":[]});
+                if !path.contains("&after=") || fault == "activity_loop" { response["cursor"] = json!("next"); }
+                if fault == "activity_missing" { response.as_object_mut().unwrap().remove("data"); }
+                if fault == "activity_failed" { response["success"] = json!(false); }
+                if fault == "activity" { response["data"] = json!([{"name":"MATCH_SUCCESS","market":r28_market(1),"createdAt":"opaque"}]); }
+                if path.contains("&after=") && !self.activity.lock().is_empty() {
+                    response["data"] = json!(*self.activity.lock());
+                }
+                return Ok(response.to_string());
+            }
+            if let Some(detail) = self.detail.lock().as_ref() {
+                let hash = detail["order"]["hash"].as_str().unwrap();
+                if path == format!("/orders/{hash}") {
+                    return Ok(json!({"success":true,"data":detail}).to_string());
+                }
+                if path.starts_with(&format!("/orders/matches?first=100&orderHashes={hash}&signerAddress=")) {
+                    let event = &pages[0]["data"][0];
+                    assert_eq!(event["taker"]["hash"],hash);
+                    return Ok(json!({"success":true,"data":[event]}).to_string());
+                }
             }
             anyhow::ensure!(path.starts_with("/orders/matches?first=100&signerAddress="));
-            return Ok(pages[usize::from(path.contains("&after=second"))].to_string());
+            let mut page = pages[usize::from(path.contains("&after=second"))].clone();
+            page["success"] = json!(true);
+            if fault == "asof" && path.contains("&after=second") { page["cursor"] = json!(""); }
+            return Ok(page.to_string());
         }
         self.inner.rest(method, path, bearer, body)
     }
 }
-fn r27_runtime_transport(mut trader: PredictFunTrader) -> (PredictFunTrader, std::sync::Arc<R27RuntimeTransport>) {
+fn r27_runtime_transport(trader: PredictFunTrader) -> (PredictFunTrader, std::sync::Arc<R27RuntimeTransport>) {
+    runtime_transport_at(trader,Utc::now().timestamp())
+}
+
+fn runtime_transport_at(mut trader: PredictFunTrader, head_time:i64) -> (PredictFunTrader, std::sync::Arc<R27RuntimeTransport>) {
     let transport = std::sync::Arc::new(R27RuntimeTransport {
+        head_time,
+        live_time:Default::default(),live_receipts:Default::default(),live_open:Default::default(),
+        detail:Default::default(),
         inventory_reads: Default::default(),
         incident_fault: Default::default(),
+        activity: Default::default(),
+        incident_cash: Default::default(),
         match_pages: Default::default(),
         inner: trader.client.synthetic.as_ref().unwrap().clone(), calls: Default::default(),
     });
@@ -1674,6 +1951,647 @@ fn r28_market(id: u64) -> Value {
 
 #[tokio::test]
 async fn r28_native_history_consumes_every_page_without_detail_or_partial_receipt() {
+    Box::pin(r28_native_read_cases()).await;
+}
+
+// Synthetic parent inputs only. Both copies of the first slot come from publish_read.
+async fn r28_reopen_cases(raw:&str, frame:&Value, bytes:&[u8], direct:&BTreeMap<String,Vec<u8>>,
+    original:U256, pages:&[Value;2], fault:&'static str) {
+    use crate::service::predict_fun::account::manual_restart_1d6a::{sha256_hex,
+        current_takeover::{bind,recovery_canonical}};
+    use std::{fs,os::unix::fs::MetadataExt};
+    let first:Value=serde_json::from_slice(bytes).unwrap();
+    let prep=&first["restart_preparation"];
+    let result=&prep["recovery_result"];
+    let cash=&first["account"]["collateral_atoms"];
+    let safety=&frame["safety_facts"];
+    let read=&safety["read_approval"];
+    let binding=&frame["binding"];
+    let input=&frame["recovery_input"];
+    let now=chrono::DateTime::from_timestamp_millis(Utc::now().timestamp_millis()).unwrap();
+    let first_sha=sha256_hex(bytes);
+    let (confirmation,permission)=r28_documents(safety,binding,input,&first_sha,
+        result["business_facts_sha256"].as_str().unwrap(),cash,&prep["business_facts"]["changes"],now);
+    let base=std::env::temp_dir().join("r28-final");
+    fs::create_dir(&base).unwrap();
+    let root=base.join(read["source_root"].as_str().unwrap());
+    let day=now+chrono::Duration::hours(8);
+    let launch=base.join(format!("{}-btc5m-controlled-paper/evidence/launch-attempts/{}",
+        day.format("%Y-%m-%d"),binding["run_id"].as_str().unwrap()));
+    for directory in [&root,&launch] {
+        fs::create_dir_all(directory).unwrap();
+        fs::write(directory.join("account-read-config.json"),raw).unwrap();
+        fs::write(directory.join("reconciliation-pass-1.json"),bytes).unwrap();
+    }
+    let signed=root.join("confirmation.json");
+    fs::write(&signed,recovery_canonical(&confirmation).unwrap()).unwrap();
+    fs::write(root.join("launch-permission.json"),recovery_canonical(&permission).unwrap()).unwrap();
+    let meta=signed.metadata().unwrap();
+    let mut record=json!({"source_evidence_sha256":safety["source_evidence_sha256"],"first_read_sha256":first_sha,
+        "candidate_identity":binding["candidate_identity"],"old_guard_sha256":read["old_guard_sha256"],
+        "old_activation_sha256":safety["old_activation_sha256"],"recovery_input_sha256":result["input_sha256"],
+        "recovery_facts_sha256":result["business_facts_sha256"],"confirmation_sha256":recovery_sha(&confirmation).unwrap(),
+        "launch_permission_sha256":recovery_sha(&permission).unwrap(),"confirmation_file":{"dev":meta.dev(),"ino":meta.ino()}});
+    for key in ["schema_version","intent_sha256","context_sha256","safety_facts_sha256","current_takeover_facts_sha256","recovery_result_sha256"] {
+        record[key]=prep[key].clone();
+    }
+    let attempt=json!({"run_id":binding["run_id"],"reserved_utc":now,"automatic_retry":false,
+        "maximum_controller_invocations":1,"restart_preparation":record});
+    fs::write(launch.join("attempt-reserved.json"),recovery_canonical(&attempt).unwrap()).unwrap();
+    let loss=crate::config::run_parameters::startup_equity_loss(cash.as_str().unwrap().parse().unwrap(),2000).unwrap();
+    let mut outer=safety.clone();
+    for key in ["takeover_ref","funds_ownership_confirmed","source_evidence_sha256","read_approval"] {
+        outer.as_object_mut().unwrap().remove(key);
+    }
+    outer.as_object_mut().unwrap().extend(binding.as_object().unwrap().clone());
+    outer["schema_version"]=json!("btc5m-manual-restart/5");
+    outer["current_takeover_evidence"]=safety.clone();
+    outer["recovery_input"]=input.clone();
+    outer["verified_evidence_sha256"]=json!(recovery_sha(&attempt).unwrap());
+    let deadline=now+chrono::Duration::seconds(read["duration_seconds"].as_i64().unwrap());
+    outer["started_at"]=json!(now.to_rfc3339_opts(chrono::SecondsFormat::Millis,true));
+    outer["deadline_at"]=json!(deadline.to_rfc3339_opts(chrono::SecondsFormat::Millis,true));
+    outer["remaining_loss_atoms"]=json!(loss.to_string());
+    outer["max_loss_bps"]=json!(2000);
+    for key in ["budget_atoms","duration_seconds","operations_mode"] { outer[key]=read[key].clone(); }
+    for key in ["cash_atoms","loss_policy"] { outer[key]=confirmation[key].clone(); }
+    for key in ["confirmation_sha256","launch_permission_sha256","current_takeover_facts_sha256","recovery_input_sha256","recovery_facts_sha256"] {
+        outer[key]=record[key].clone();
+    }
+    let mut public:Value=serde_json::from_str(raw).unwrap();
+    let micro=u64::try_from(loss/U256::from(1_000_000_000_000u64)).unwrap();
+    let amount=format!("{}.{:06}",micro/1_000_000,micro%1_000_000);
+    public["strategies"]["limits"]["max_loss_usd"]=serde_json::from_str(&amount).unwrap();
+    outer["public_config_sha256"]=json!(sha256_hex(&serde_json::to_vec(&public).unwrap()));
+    public["manual_restart_1d6a"]=outer.clone();
+    let final_raw=public.to_string();
+    let params=crate::config::RunParameters::from_raw(&final_raw).unwrap();
+    assert!(params.loss==loss);
+    let hashes:Vec<String>=serde_json::from_value(safety["declared_orders"].clone()).unwrap();
+    let parse=|text:&str| crate::service::predict_fun::account::manual_restart_1d6a::for_live(
+        text,&hashes,binding["run_id"].as_str().unwrap(),binding["risk_window_id"].as_str().unwrap(),
+        binding["authorization_ref"].as_str().unwrap());
+    let approval=parse(&final_raw).unwrap().unwrap();
+    for (key,bad) in [("schema_version",json!("btc5m-manual-restart/4")),("confirmation_sha256",Value::Null),
+        ("max_loss_bps",json!(1999)),("recovery_input_sha256",json!("0".repeat(64))),
+        ("remaining_loss_atoms",json!((loss+U256::from(1)).to_string()))] {
+        let mut changed=public.clone();
+        changed["manual_restart_1d6a"][key]=bad;
+        assert!(parse(&changed.to_string()).is_err(),"{key}");
+    }
+    let request=bind(&outer,binding,Some(&outer["current_takeover_facts_sha256"]),now).unwrap()
+        .bind_recovery(input,Some(&outer["recovery_facts_sha256"])).unwrap();
+    assert!(approval.current_takeover()==Some(&request));
+    let prove=||request.check_recovery_sources(direct).unwrap().unwrap();
+    let mut proof=prove();
+    request.check_first_preparation(&first,&attempt,&proof).unwrap();
+    reopen_incident_final(&request,&mut proof,&base,direct).unwrap();
+    assert!(proof.first_coverage.as_ref()==Some(&prep["business_facts"]["coverage"]));
+    assert!(proof.first_changes.as_ref()==Some(&confirmation["known_operations"]));
+    assert!(proof.first_visible.as_deref()==prep["business_facts"]["visible_sha256"].as_str());
+    for change in ["stable","cash","visible","missing_permission","pending","layer"] {
+        use crate::service::venue::{LimitVenue,OrderVenue};
+        let (fresh,_,_,_)=PredictFunTrader::r27_archived_fixture("").await;
+        // Same height and block hash must keep the original timestamp across slots.
+        let stamp=prep["observation_evidence"]["block"]["timestamp"].as_i64().unwrap();
+        let (fresh,trace)=runtime_transport_at(fresh,stamp);
+        *trace.incident_fault.lock()=fault;
+        *trace.incident_cash.lock()=Some((fresh.trading_address(),original+U256::from(u8::from(change=="cash"))));
+        let mut late=pages.clone();
+        if change=="visible" { late[1]["data"]=json!([]); }
+        if change=="stable" { late[0]["data"]=late[1]["data"].take(); late[1]["data"]=json!([]); }
+        *trace.match_pages.lock()=Some(late);
+        {
+            let mut context=fresh.run_context.write();
+            let context=context.as_mut().unwrap();
+            context.restart_observation=None;
+            context.restart_approval=Some(approval.clone());
+            context.budget_atoms=Some(params.budget);
+        }
+        if change=="layer" {
+            *trace.live_time.lock()=now.timestamp();
+            fresh.begin_startup_history(request.run(),request.window()).unwrap();
+            Box::pin(TEST_PARENT_FILES.scope(base.clone(),r28_live_layer(&fresh,&trace,now))).await;
+            continue;
+        }
+        if change=="pending" {
+            // Stop at pending: installation and broker publication belong to I3.
+            fresh.begin_startup_history(request.run(),request.window()).unwrap();
+            let snapshot=Box::pin(TEST_PARENT_FILES.scope(base.clone(),fresh.account_snapshot())).await.unwrap();
+            assert!(fresh.has_staged_history() && cold_required(&fresh).unwrap());
+            assert!(snapshot.collateral_atoms.unwrap().to_string()==*cash && snapshot.positions_explained);
+            assert!(snapshot.positions.is_empty() && snapshot.open_orders.is_empty());
+            assert!(RECEIPT.try_with(|_|()).is_err());
+            trace.calls.lock().clear();
+            trace.inventory_reads.lock().clear();
+            let active=Box::pin(TEST_PARENT_FILES.scope(base.clone(),fresh.positions())).await.unwrap();
+            assert!(active.is_empty() && fresh.has_staged_history());
+            assert_eq!(trace.inventory_reads.lock().len(),40);
+            let calls=trace.calls.lock().clone();
+            assert_eq!(calls.iter().filter(|p|p.starts_with("/orders/matches?")).count(),2);
+            assert!(!calls.iter().any(|p|p.starts_with("/orders/")&&!p.starts_with("/orders/matches?")));
+            *trace.incident_fault.lock()="last";
+            trace.inventory_reads.lock().clear();
+            assert!(Box::pin(TEST_PARENT_FILES.scope(base.clone(),fresh.positions())).await.is_err());
+            assert_eq!(trace.inventory_reads.lock().len(),40);
+            assert!(!fresh.has_staged_history() && cold_required(&fresh).unwrap());
+            assert!(fresh.history_proven.read().is_empty() && fresh.bound_orders.read().is_empty());
+            continue;
+        }
+        if change=="missing_permission" { fs::remove_file(root.join("launch-permission.json")).unwrap(); }
+        let late=Box::pin(TEST_PARENT_FILES.scope(base.clone(),approval.read_for_reconcile(&fresh))).await;
+        assert!(!fresh.has_staged_history() && cold_required(&fresh).unwrap());
+        assert!(fresh.history_proven.read().is_empty() && fresh.bound_orders.read().is_empty());
+        assert!(RECEIPT.try_with(|_|()).is_err() && PAGES.try_with(|_|()).is_err());
+        let calls=trace.calls.lock().clone();
+        assert!(!calls.iter().any(|p|p.starts_with("/orders/")&&!p.starts_with("/orders/matches?")));
+        if change=="missing_permission" {
+            assert!(late.is_err() && calls.is_empty());
+            fs::write(root.join("launch-permission.json"),recovery_canonical(&permission).unwrap()).unwrap();
+        } else {
+            assert_eq!(calls.iter().filter(|p|p.starts_with("/orders/matches?")).count(),2);
+            match change {
+                "cash" => assert_eq!(late.err().unwrap().downcast_ref::<VenueError>().unwrap().reason,"R28_CASH_DRIFT"),
+                "visible" => assert!(late.is_err() && calls.last().unwrap().starts_with("/orders/matches?")),
+                _ => {
+                    assert_eq!(trace.inventory_reads.lock().len(),40);
+                    let verified=late.unwrap();
+                    let next=verified.preparation();
+                    assert_eq!(next["phase"],"FINAL");
+                    assert_eq!(next["approval_cash_checked"],true);
+                    for key in ["business_facts","current_takeover_facts","current_takeover_facts_sha256","schema_version"] {
+                        assert!(next[key]==prep[key],"{key}");
+                    }
+                    assert!(next["observation_evidence"]["phase"]=="FINAL");
+                    assert!(next["recovery_result"]["observation_evidence_sha256"]!=result["observation_evidence_sha256"]);
+                    assert!(next["recovery_result_sha256"]==recovery_sha(&next["recovery_result"]).unwrap());
+                }
+            }
+        }
+        assert!(Box::pin(approval.read_for_reconcile(&fresh)).await.is_err());
+        assert!(*trace.calls.lock()==calls);
+    }
+    for path in ["/account/gas_atoms","/account/collateral_atoms","/account/claimed_win/12/claim_atoms",
+        "/account/settled_zero/26/token","/observation/block_before/hash","/reconciliation/declared_orders/50",
+        "/restart_preparation/approval_cash_checked","/restart_preparation/observation_evidence/phase",
+        "/restart_preparation/business_facts/changes","/restart_preparation/recovery_result/input_sha256"] {
+        let mut bad=first.clone();
+        *bad.pointer_mut(path).unwrap()=Value::Null;
+        assert!(request.check_first_preparation(&bad,&attempt,&prove()).is_err(),"{path}");
+    }
+    for path in [root.join("account-read-config.json"),launch.join("account-read-config.json"),
+        root.join("reconciliation-pass-1.json"),launch.join("reconciliation-pass-1.json"),
+        launch.join("attempt-reserved.json"),root.join("launch-permission.json"),signed.clone()] {
+        let saved=fs::read(&path).unwrap();
+        fs::write(&path,b"{}\n").unwrap();
+        let mut failed=prove();
+        assert!(reopen_incident_final(&request,&mut failed,&base,direct).is_err());
+        assert!(failed.first_changes.is_none() && failed.first_visible.is_none() && failed.first_coverage.is_none());
+        fs::write(path,saved).unwrap();
+    }
+    reopen_incident_final(&request,&mut prove(),&base,direct).unwrap();
+    fs::rename(&signed,root.join("previous.json")).unwrap();
+    fs::write(&signed,recovery_canonical(&confirmation).unwrap()).unwrap();
+    assert!(reopen_incident_final(&request,&mut prove(),&base,direct).is_err());
+    fs::remove_dir_all(base).unwrap();
+}
+
+// Exercise the live consumers independently, without manufacturing a committed scope.
+async fn r28_live_layer(trader:&PredictFunTrader, trace:&R27RuntimeTransport, now:chrono::DateTime<Utc>) {
+    use crate::service::{predict_fun::fills::BoundOrder,venue::{AttemptRecord,Submission}};
+    let quantity=U256::from(2_000_000_000_000_000_000u64);
+    let limit="500000000000000000";
+    let price="490000000000000000";
+    let hash=format!("{:#x}",B256::repeat_byte(0x57));
+    let market=r28_market(41);
+    let bound_for=|hash:&str,attempt:u64| BoundOrder {
+        handle:std::sync::Arc::new(parking_lot::Mutex::new(AttemptRecord {
+            identity:OrderIdentity { account:trader.identity(),local_attempt_id:attempt,
+                signed_hash:Some(hash.into()),venue_order_id:Some(format!("live-{attempt}")),
+                market_id:2041,token_id:"41".into(),side:Side::Buy },
+            request_gross_atoms:quantity,r0:quantity/ U256::from(2),reserved_sell:U256::ZERO,
+            phase:AttemptPhase::Closed,submission:Submission::Accepted,last_reason:None,
+        })),market:serde_json::from_value(market.clone()).unwrap(),requested:quantity,
+        maker_amount:quantity/U256::from(2),taker_amount:quantity,expiration:now.timestamp()+60,
+    };
+    let bound=bound_for(&hash,1);
+    trader.bound_orders.write().insert(hash.clone(),bound.clone());
+    let account=trader.identity().trading_address;
+    let open=json!({"id":"live-1","marketId":2041,"status":"OPEN","amountFilled":"0",
+        "amount":quantity.to_string(),"order":{"hash":hash,"maker":account,"signer":account,
+            "tokenId":"41","side":Side::Buy.as_u8(),"expiration":bound.expiration,
+            "makerAmount":bound.maker_amount.to_string(),"takerAmount":bound.taker_amount.to_string()}});
+    bound.handle.lock().phase=AttemptPhase::Submitted;
+    *trace.live_open.lock()=vec![open.clone()];
+    bound.handle.lock().identity.token_id="1410".into();
+    let error=trader.reconcile_account_history().await.err().unwrap();
+    assert_eq!(error.downcast_ref::<VenueError>().unwrap().reason,"R28_BOUND_MARKET");
+    assert!(!trace.calls.lock().last().unwrap().starts_with("/orders/matches?"));
+    bound.handle.lock().identity.token_id="41".into();
+    let resting=trader.reconcile_account_history().await.unwrap();
+    let ids=trader.open_order_pages(Some(&resting)).await.unwrap();
+    assert_eq!(ids,["live-1"]);
+    let chain=trader.chain_read().await.unwrap();
+    let cash=chain.balances().await.unwrap().0;
+    let check=async |ids:&[String],amount|Box::pin(chain.check_incident_live(&resting,ids,&[],amount,BTreeMap::new())).await;
+    assert!(check(&ids,cash).await.unwrap().payments.is_empty());
+    assert_eq!(check(&[],cash).await.err().unwrap().downcast::<VenueError>().unwrap().reason,"R28_IN_FLIGHT");
+    assert_eq!(check(&ids,U256::from(1)).await.err().unwrap().downcast::<VenueError>().unwrap().reason,"R28_OPEN_OCCUPANCY");
+    for (path,value) in [("/order/makerAmount",json!("1")),("/amountFilled",json!("1")),("/status",json!("PENDING_CANCEL")),
+        ("/order/signer",json!(format!("0x{:040x}",888))),("/order/hash",json!(format!("0x{:064x}",999)))] {
+        let mut bad=open.clone();
+        *bad.pointer_mut(path).unwrap()=value;
+        *trace.live_open.lock()=vec![bad];
+        let err=trader.open_order_pages(Some(&resting)).await.unwrap_err();
+        assert_eq!(err.downcast::<VenueError>().unwrap().reason,"R28_OPEN_ORDER");
+    }
+    trace.live_open.lock().clear();
+    bound.handle.lock().phase=AttemptPhase::Closed;
+    let (event, rows) = r28_live_events(trader, now, quantity, &hash);
+    let mut create = rows[2].clone();
+    let other = event["makers"][0].clone();
+    let generations=trader.generations.read().clone();
+    trace.match_pages.lock().as_mut().unwrap()[0]["data"]=json!([event]);
+    trace.match_pages.lock().as_mut().unwrap()[0]["data"][0]["makers"][0]["hash"]=json!(hash);
+    let error=trader.reconcile_account_history().await.err().unwrap();
+    assert_eq!(error.downcast_ref::<VenueError>().unwrap().reason,"STARTUP_HISTORY_CONFLICT");
+    trace.match_pages.lock().as_mut().unwrap()[0]["data"][0]["makers"][0]["hash"]=other["hash"].clone();
+    let history=trader.reconcile_account_history().await.unwrap();
+    assert_eq!(history.live[&hash].len(),1);
+    let read=async |events:Vec<Value>| {
+        *trace.activity.lock()=events;
+        trace.calls.lock().clear();
+        let mut payments=BTreeMap::new();
+        let result=trader.incident_activity(&history,&mut payments).await;
+        assert_eq!(trace.calls.lock().iter().filter(|p|p.starts_with("/account/activity?")).count(),2);
+        assert!(payments.is_empty() && !trader.has_staged_history() && trader.history_proven.read().is_empty());
+        assert!(trader.generations.read().eq(&generations) && cold_required(trader).unwrap());
+        result.map(|_|()).map_err(|e|e.downcast::<VenueError>().unwrap().reason.to_string())
+    };
+    read(rows.clone()).await.unwrap();
+    for (index,path,value,reason) in [
+        (1,"/order/price",json!(price),"R28_ACTIVITY_LIMIT"),
+        (0,"/order/price",json!("500000000000000001"),"R28_ACTIVITY_LIMIT"),
+        (2,"/order/amount",json!("1"),"R28_ACTIVITY_UNATTRIBUTED"),
+        (1,"/order/quoteType",json!("Ask"),"R28_ACTIVITY_UNATTRIBUTED"),
+        (1,"/transactionHash",json!(B256::repeat_byte(0x55)),"R28_ACTIVITY_UNATTRIBUTED"),
+        (1,"/order/fee/amount",json!("0"),"R28_ACTIVITY_CONFLICT"),
+        (1,"/order/fee/type",json!("COLLATERAL"),"R28_ACTIVITY_CONFLICT"),
+        (1,"/amountFilled",json!("1"),"R28_ACTIVITY_UNATTRIBUTED"),
+        (1,"/priceExecuted",json!(limit),"R28_ACTIVITY_UNATTRIBUTED"),
+    ] {
+        let mut bad=rows.clone();
+        *bad[index].pointer_mut(path).unwrap()=value;
+        assert_eq!(read(bad).await.unwrap_err(),reason,"{path}");
+    }
+    create["order"]["fee"]=rows[1]["order"]["fee"].clone();
+    assert_eq!(read(vec![create]).await.unwrap_err(),"R28_ACTIVITY_CONFLICT");
+    for event in &rows {
+        assert_eq!(read(vec![event.clone(),event.clone()]).await.unwrap_err(),"R28_ACTIVITY_CONFLICT");
+    }
+    bound.handle.lock().phase=AttemptPhase::Submitted;
+    assert_eq!(read(rows.clone()).await.unwrap_err(),"R28_ACTIVITY_STATE");
+    bound.handle.lock().phase=AttemptPhase::Closed;
+    Box::pin(r28_live_cash(trader,trace,&history,&bound,&rows)).await;
+    let peer=format!("{:#x}",B256::repeat_byte(0x58));
+    trader.bound_orders.write().insert(peer.clone(),bound_for(&peer,2));
+    let both=trader.reconcile_account_history().await.unwrap();
+    *trace.activity.lock()=rows;
+    let err=trader.incident_activity(&both,&mut BTreeMap::new()).await.unwrap_err();
+    assert_eq!(err.downcast_ref::<VenueError>().unwrap().reason,"R28_ACTIVITY_AMBIGUOUS");
+    assert!(!trader.has_staged_history() && trader.generations.read().eq(&generations));
+}
+
+fn r28_live_events(trader: &PredictFunTrader, now: chrono::DateTime<Utc>, quantity: U256,
+    hash: &str) -> (Value, Vec<Value>) {
+    let market = r28_market(41);
+    let price = "490000000000000000";
+    let tx = B256::repeat_byte(0x56);
+    let order=json!({"quoteType":"Bid","amount":quantity.to_string(),"price":"500000000000000000"});
+    let create=json!({"name":"CREATE","market":market,"createdAt":now,
+        "outcome":{"onChainId":"41"},"order":order});
+    let mut cancel=create.clone();
+    cancel["name"]=json!("CANCEL");
+    let mut matched=create.clone();
+    matched["name"]=json!("MATCH_SUCCESS");
+    matched["transactionHash"]=json!(tx);
+    matched["priceExecuted"]=json!(price);
+    matched["amountFilled"]=json!("1000000000000000000");
+    matched["order"]["fee"]=json!({"type":"SHARES","amount":"1"});
+    let own=json!({"hash":hash,"signer":trader.identity().trading_address,"quoteType":"Bid",
+        "amount":matched["amountFilled"],"price":price,"outcome":create["outcome"],"fee":matched["order"]["fee"]});
+    let other=json!({"hash":format!("0x{:064x}",1001),"signer":format!("0x{:040x}",999),"quoteType":"Ask",
+        "amount":matched["amountFilled"],"price":price,"outcome":create["outcome"],"fee":{"type":"COLLATERAL","amount":"0"}});
+    let event=json!({"market":market,"taker":own,"makers":[other],"transactionHash":tx,"executedAt":now});
+    (event, vec![cancel,matched,create])
+}
+
+fn r28_live_receipts(trader: &PredictFunTrader, bound: &crate::service::predict_fun::fills::BoundOrder,
+    rows: &[Value]) -> (Value, Value, Value) {
+    use alloy_sol_types::SolEvent;
+    let owner=trader.trading_address();
+    let exchange=trader.client.deployment.exchange(false,false);
+    let (usdt,ctf,_)=assets(56,false,false);
+    let token=U256::from(41);
+    let shares=U256::from(1_000_000_000_000_000_000u64);
+    let cost=U256::from(490_000_000_000_000_000u64);
+    let inventory=shares-U256::from(1);
+    let route=Address::repeat_byte(0x31);
+    let payment=B256::repeat_byte(0x59);
+    let receipt=|tx:B256,index:u64,logs:Vec<(Address,alloy_primitives::LogData)>| {
+        let mut raw=json!({"blockNumber":format!("{:#x}",0x124+index),"blockHash":B256::repeat_byte(0x62+index as u8),
+            "transactionIndex":"0x0","transactionHash":tx});
+        let logs=logs.into_iter().enumerate().map(|(i,(address,log))| {
+            let mut row=raw.clone();
+            row["logIndex"]=json!(format!("{i:#x}"));
+            row["removed"]=json!(false); row["address"]=json!(address);
+            row["topics"]=json!(log.topics()); row["data"]=json!(log.data);
+            row
+        }).collect::<Vec<_>>();
+        raw["logs"]=json!(logs); raw["status"]=json!("0x1"); raw
+    };
+    let fill=receipt(B256::repeat_byte(0x56),0,vec![
+        (usdt,Transfer { from:owner,to:exchange,value:cost }.encode_log_data()),
+        (ctf,TransferSingle { operator:exchange,from:exchange,to:owner,id:token,value:inventory }.encode_log_data()),
+        (exchange,OrderFilled { orderHash:B256::repeat_byte(0x57),maker:owner,taker:exchange,
+            makerAssetId:U256::ZERO,takerAssetId:token,makerAmountFilled:cost,takerAmountFilled:shares,
+            fee:U256::from(1) }.encode_log_data()),
+    ]);
+    let payout=receipt(payment,1,vec![
+        (ctf,TransferSingle { operator:route,from:owner,to:route,id:token,value:inventory }.encode_log_data()),
+        (ctf,TransferSingle { operator:route,from:route,to:Address::ZERO,id:token,value:inventory }.encode_log_data()),
+        (usdt,Transfer { from:ctf,to:route,value:inventory }.encode_log_data()),
+        (ctf,PayoutRedemption { redeemer:route,collateralToken:usdt,parentCollectionId:B256::ZERO,
+            conditionId:bound.market.condition_id.unwrap(),indexSets:vec![U256::from(1)],payout:inventory }.encode_log_data()),
+        (usdt,Transfer { from:route,to:owner,value:inventory }.encode_log_data()),
+    ]);
+    let mut redeem=rows[0].clone();
+    redeem.as_object_mut().unwrap().remove("order");
+    redeem["name"]=json!("REDEEM"); redeem["transactionHash"]=json!(payment);
+    (fill, payout, redeem)
+}
+
+async fn r28_live_cash(trader:&PredictFunTrader,trace:&R27RuntimeTransport,history:&startup_history::HistoryRead,
+    bound:&crate::service::predict_fun::fills::BoundOrder,rows:&[Value]) {
+    let (fill, payout, redeem) = r28_live_receipts(trader, bound, rows);
+    let owner = trader.trading_address();
+    let (usdt, _, _) = assets(56, false, false);
+    let route = Address::repeat_byte(0x31);
+    let payment = B256::repeat_byte(0x59);
+    let inventory = U256::from(999_999_999_999_999_999u64);
+    let opening_chain = trader.chain_read().await.unwrap();
+    let opening = opening_chain.call(usdt,TokenRead::balanceOfCall {owner}).await.unwrap()._0;
+    let left = opening_chain.cash_anchor(opening).unwrap();
+    *trace.live_receipts.lock()=vec![fill.clone()];
+    let chain=trader.chain_read().await.unwrap();
+    let cash=chain.call(usdt,TokenRead::balanceOfCall {owner}).await.unwrap()._0;
+    let closed=[RuntimeClaimInventory { identity:bound.handle.lock().identity.clone(),inventory_atoms:inventory,
+        execution_generation:1,validated_read_generation:1 }];
+    let live=async |cash,closed:&[RuntimeClaimInventory]| {
+        let chain=trader.chain_read().await?;
+        let mut payments=BTreeMap::new();
+        trader.incident_activity(history,&mut payments).await?;
+        INCIDENT_RECEIPTS.scope(RefCell::new(Vec::new()), async {
+            let ledger = Box::pin(chain.check_incident_live(history,&[],closed,cash,payments)).await?;
+            Box::pin(chain.check_live_segment(&left,cash)).await.unwrap();
+            Ok::<_,anyhow::Error>(ledger)
+        }).await
+    };
+    *trace.activity.lock()=rows.to_vec();
+    let reason=|err:anyhow::Error|err.downcast::<VenueError>().unwrap().reason;
+    assert!(live(cash,&closed).await.unwrap().payments.is_empty());
+    assert_eq!(reason(live(cash+U256::from(1),&closed).await.err().unwrap()),"R28_LIVE_CASH");
+    trace.live_receipts.lock()[0]["logs"][0]["topics"][2]=json!(route.into_word());
+    assert_eq!(reason(live(cash,&closed).await.err().unwrap()),"R28_FILL_ROUTE");
+    trace.live_receipts.lock()[0]=fill.clone();
+    trace.live_receipts.lock()[0]["status"]=json!("0x0");
+    assert_eq!(reason(live(cash,&closed).await.err().unwrap()),"R28_UNSETTLED_FILL");
+    *trace.live_receipts.lock()=vec![fill,payout];
+    assert_eq!(reason(live(cash,&[]).await.err().unwrap()),"R28_LIVE_INVENTORY");
+    trace.activity.lock().insert(0,redeem.clone());
+    let paid=trader.chain_read().await.unwrap().call(usdt,TokenRead::balanceOfCall {owner}).await.unwrap()._0;
+    assert_eq!(paid,cash+inventory);
+    let ledger=live(paid,&closed).await.unwrap();
+    assert_eq!(ledger.payments["41"].tx,payment);
+    assert_eq!(ledger.payments["41"].atoms,inventory);
+    assert_eq!(live(paid,&[]).await.unwrap().payments["41"].tx,payment);
+    assert_eq!(reason(live(paid+U256::from(1),&closed).await.err().unwrap()),"R28_LIVE_CASH");
+    trace.activity.lock().insert(0,redeem);
+    assert_eq!(reason(live(paid,&closed).await.err().unwrap()),"R28_REDEEM_OWNER");
+    trace.activity.lock().remove(0);
+    assert!(live(paid,&[]).await.unwrap().payments.contains_key("41"));
+}
+
+fn r28_match_pages(trader: &PredictFunTrader, hashes: &[String]) -> [Value; 2] {
+    let own=json!({"signer":trader.identity().trading_address,"hash":hashes[0],"quoteType":"Bid",
+        "amount":"101","price":"500000000000000000","outcome":{"onChainId":"1"},"fee":{"type":"SHARES","amount":"0"}});
+    let mut other=own.clone();
+    other["hash"]=json!(format!("0x{:064x}",999));
+    other["signer"]=json!(format!("0x{:040x}",999));
+    other["quoteType"]=json!("Ask");
+    other["fee"]["type"]=json!("COLLATERAL");
+    let event=json!({"market":r28_market(1),
+        "taker":other,"makers":[own],"transactionHash":format!("0x{:064x}",444),"executedAt":"2026-12-08T15:00:00Z"});
+    [json!({"data":[],"cursor":"second"}),json!({"data":[event],"cursor":null})]
+}
+
+impl PredictFunTrader {
+    async fn r28_seed_source(stamp: i64, transfer: bool, drift: i8)
+        -> (Self, Vec<String>, std::sync::Arc<R27RuntimeTransport>) {
+        let (source, hashes, _, _) = Self::r27_archived_fixture("").await;
+        let reports = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5).unwrap().join("data/reports");
+        let public: Value = serde_json::from_slice(&std::fs::read(reports.join(
+            "2026-12-08-btc5m-controlled-paper/evidence/btc5m-live-20261208-232827/public-config.json")).unwrap()).unwrap();
+        let original: U256 = public["manual_restart_1d6a"]["cash_atoms"].as_str().unwrap().parse().unwrap();
+        let (fresh, trace) = runtime_transport_at(source, stamp);
+        let cash = match drift { -1 => original-U256::from(1), 0 => original, 1 => original+U256::from(1), _ => unreachable!() };
+        *trace.incident_cash.lock() = Some((fresh.trading_address(), cash));
+        *trace.incident_fault.lock() = if transfer { "transfer" } else { "" };
+        *trace.match_pages.lock() = Some(r28_match_pages(&fresh, &hashes));
+        (fresh, hashes, trace)
+    }
+
+    /// Supply venue observations only; the shared handle starts unfilled.
+    pub(crate) async fn r28_order_source(stamp: i64) -> (Self,
+        impl FnOnce(&Self, crate::service::venue::AttemptHandle) -> Box<dyn FnOnce(bool)>,
+        impl Fn() -> (usize, usize)) {
+        let (trader, _, trace) = Self::r28_seed_source(stamp, false, 0).await;
+        let counter = trace.clone();
+        let counts = move || {
+            let calls = counter.calls.lock();
+            (calls.iter().filter(|path| path.starts_with("/orders/0x")).count(),
+             calls.iter().filter(|path| path.as_str() == "/orders").count())
+        };
+        let observe = move |source: &Self, handle: crate::service::venue::AttemptHandle| -> Box<dyn FnOnce(bool)> {
+            let record = handle.lock().clone();
+            assert_eq!(record.phase, AttemptPhase::Submitted);
+            assert_eq!(record.submission, crate::service::venue::Submission::Accepted);
+            let hash = record.identity.signed_hash.unwrap();
+            let now = Utc::now();
+            // Submitted orders already have the original discovered market in the client.
+            let mut market = r28_market(41);
+            market["tradingStatus"] = json!("OPEN");
+            market["status"] = json!("PENDING");
+            for row in market["outcomes"].as_array_mut().unwrap() {
+                row.as_object_mut().unwrap().remove("status");
+            }
+            let market = serde_json::from_value(market).unwrap();
+            source.client.remember_market(&market);
+            let bound = crate::service::predict_fun::fills::BoundOrder {
+                handle, market,
+                requested: record.request_gross_atoms, maker_amount: record.r0,
+                taker_amount: record.request_gross_atoms, expiration: now.timestamp() + 60,
+            };
+            let owner = source.identity().trading_address;
+            let (event, rows) = r28_live_events(source, now, bound.requested, &hash);
+            let (fill, payout, redeem) = r28_live_receipts(source, &bound, &rows);
+            assert!(source.bound_orders.write().insert(hash.clone(), bound.clone()).is_none());
+            *trace.live_time.lock() = now.timestamp();
+            *trace.detail.lock() = Some(json!({"id":"live-1","marketId":2041,"status":"CANCELLED",
+                "amountFilled":"1000000000000000000","amount":bound.requested.to_string(),
+                "order":{"hash":hash,"maker":owner,"signer":owner,"tokenId":"41","side":Side::Buy.as_u8(),
+                "expiration":bound.expiration,"makerAmount":bound.maker_amount.to_string(),
+                "takerAmount":bound.taker_amount.to_string()}}));
+            trace.match_pages.lock().as_mut().unwrap()[0]["data"] = json!([event]);
+            *trace.activity.lock() = rows;
+            trace.live_receipts.lock().push(fill);
+            Box::new(move |wrong| {
+                trace.live_receipts.lock().push(payout);
+                trace.activity.lock().insert(0, redeem);
+                if wrong { *trace.incident_fault.lock() = "wrong_payment"; }
+            })
+        };
+        (trader, observe, counts)
+    }
+
+    pub(crate) async fn r28_seed_fixture(stamp: i64, transfer: bool, drift: i8)
+        -> (Self, Vec<String>, impl Fn(&'static str) -> (usize, usize, usize, usize)) {
+        let (fresh, hashes, trace) = Self::r28_seed_source(stamp, transfer, drift).await;
+        let late_hash = hashes[50].clone();
+        let probe = move |fault: &'static str| {
+            if !fault.is_empty() { *trace.incident_fault.lock() = fault; }
+            if fault.starts_with("leg_") {
+                let mut pages = trace.match_pages.lock();
+                let rows = pages.as_mut().unwrap()[1]["data"].as_array_mut().unwrap();
+                let mut extra = rows[0].clone();
+                extra["transactionHash"] = json!(B256::repeat_byte(0x72));
+                match fault {
+                    "leg_removed" => rows.clear(),
+                    "leg_changed" => rows[0]["taker"]["fee"]["amount"] = json!("1"),
+                    "leg_unknown" => rows[0]["makers"][0]["fee"] = Value::Null,
+                    "leg_added" => rows.push(extra),
+                    "leg_late" => {
+                        extra["makers"][0]["hash"] = json!(late_hash);
+                        rows.push(extra);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let calls = trace.calls.lock();
+            (calls.iter().filter(|p| p.starts_with("/orders/matches?")).count(),
+             calls.iter().filter(|p| p.starts_with("/orders/") && !p.starts_with("/orders/matches?")).count(),
+             calls.iter().filter(|p| p.as_str() == "/orders").count(), trace.inventory_reads.lock().len())
+        };
+        (fresh, hashes, probe)
+    }
+}
+
+#[tokio::test]
+#[ignore = "one Python launcher cold slot in a fresh canonical overlay"]
+async fn r28_entry_native_probe() {
+    use crate::config::startup_observation::RestartReadSettings;
+    use crate::service::predict_fun::account::manual_restart_1d6a::{ReadOnlyRestartReader, RestartObservation};
+    use std::{io::Write, path::Path};
+
+    assert_eq!(std::env::var("RR26_CANONICAL_OVERLAY").as_deref(), Ok("1"));
+    let fault = match std::env::var("N25_RUNTIME_CASE").unwrap().as_str() {
+        "r28-empty" => "",
+        "r28-transfer" => "transfer",
+        "r28-open" => "open_a",
+        _ => panic!("unexpected transport"),
+    };
+    let (trader, hashes, _, _) = PredictFunTrader::r27_archived_fixture("").await;
+    println!("R25_RESPONSE={}", json!({"orders": hashes}));
+    std::io::stdout().flush().unwrap();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    let msg = crate::config::run_parameters::strict_value(&line).unwrap();
+    let verify = msg["operation"] == "verify";
+    assert!(verify || msg["operation"] == "observe");
+    let config = Path::new(msg["config"].as_str().unwrap());
+    let output = Path::new(msg["output"].as_str().unwrap());
+    assert!(!output.try_exists().unwrap());
+    let raw = std::fs::read_to_string(config).unwrap();
+    let declared: Vec<String> = serde_json::from_value(msg["orders"].clone()).unwrap();
+    let result: anyhow::Result<()> = Box::pin(async {
+        let reports = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(5).unwrap().join("data/reports");
+        let public: Value = serde_json::from_slice(&std::fs::read(reports.join(
+            "2026-12-08-btc5m-controlled-paper/evidence/btc5m-live-20261208-232827/public-config.json"))?)?;
+        let original: U256 = public["manual_restart_1d6a"]["cash_atoms"].as_str().unwrap().parse().unwrap();
+        if verify {
+            let params = crate::config::RunParameters::from_raw(&raw)?;
+            let data = crate::config::run_parameters::strict_value(&raw)?;
+            let outer = &data["manual_restart_1d6a"];
+            let approval = crate::service::predict_fun::account::manual_restart_1d6a::for_live(
+                &raw, &declared, outer["run_id"].as_str().unwrap(), outer["risk_window_id"].as_str().unwrap(),
+                outer["authorization_ref"].as_str().unwrap())?.unwrap();
+            let first: Value = serde_json::from_slice(&std::fs::read(config.with_file_name("reconciliation-pass-1.json"))?)?;
+            let stamp = first["restart_preparation"]["observation_evidence"]["block"]["timestamp"].as_i64().unwrap();
+            let (fresh, trace) = runtime_transport_at(trader, stamp);
+            *trace.incident_fault.lock() = fault;
+            *trace.incident_cash.lock() = Some((fresh.trading_address(), original));
+            *trace.match_pages.lock() = Some(r28_match_pages(&fresh, &hashes));
+            {
+                let mut context = fresh.run_context.write();
+                let context = context.as_mut().unwrap();
+                context.restart_observation = None;
+                context.restart_approval = Some(approval.clone());
+                context.budget_atoms = Some(params.budget);
+            }
+            let started = Utc::now();
+            let read = Box::pin(approval.read_for_reconcile(&fresh)).await?;
+            super::super::native_reader::checked_projection(&fresh.identity(), read.snapshot(), &declared,
+                read.preparation(), trace.head_time, started, Utc::now(), output)
+                .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+            return Ok(());
+        }
+        let obs = RestartObservation::from_frame(&raw, msg["frame"].as_str().unwrap().as_bytes(),
+            &declared, config, output, Utc::now())?;
+        let settings = RestartReadSettings::from_raw(&raw)?;
+        let (trader, trace) = r27_runtime_transport(trader);
+        *trace.incident_fault.lock() = fault;
+        *trace.incident_cash.lock() = Some((trader.trading_address(), original));
+        *trace.match_pages.lock() = Some(r28_match_pages(&trader, &hashes));
+        let mut context = trader.run_context.write().take().unwrap();
+        context.confirmation = None;
+        context.restart_approval = None;
+        context.restart_observation = Some(obs.clone());
+        context.budget_atoms = Some(settings.intent().budget);
+        let reader = ReadOnlyRestartReader::from_fixture(settings, obs, trader, context)?;
+        let started = Utc::now();
+        let read = Box::pin(reader.observe()).await?;
+        super::super::native_reader::checked_projection(&reader.identity(), read.snapshot(), &declared,
+            read.preparation(), trace.head_time, started, Utc::now(), output)
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+        Ok(())
+    }).await;
+    let response = match result {
+        Ok(()) => {
+            assert!(output.is_file());
+            json!({"complete":true})
+        }
+        Err(err) => {
+            assert!(!output.try_exists().unwrap());
+            let reason = err.downcast_ref::<VenueError>().map(|e| e.reason.to_string())
+                .unwrap_or_else(|| err.to_string());
+            assert!(reason.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'));
+            json!({"refused":reason})
+        }
+    };
+    println!("R25_RESPONSE={response}");
+}
+
+async fn r28_native_read_cases() {
     use crate::service::predict_fun::account::manual_restart_1d6a::{RestartObservation,sha256_hex,
         current_takeover::{recovery_canonical,tests::inputs}};
     use std::path::Path;
@@ -1690,6 +2608,9 @@ async fn r28_native_history_consumes_every_page_without_detail_or_partial_receip
     i["source_root"]=json!(root);
     s["read_approval"]["source_root"]=json!(root);
     let request=r28_freeze_fixture(s,&b,i,&batch,&reports);
+    let direct = reopen_recovery_sources(&request, &reports).unwrap();
+    let old_public: Value = serde_json::from_slice(&direct["public_config"]).unwrap();
+    let original: U256 = old_public["manual_restart_1d6a"]["cash_atoms"].as_str().unwrap().parse().unwrap();
     let (trader,hashes,_,_)=PredictFunTrader::r27_archived_fixture("").await;
     let (trader,transport)=r27_runtime_transport(trader);
     let (_,_,raw,_)=inputs();
@@ -1702,19 +2623,284 @@ async fn r28_native_history_consumes_every_page_without_detail_or_partial_receip
         let mut context=trader.run_context.write();
         let context=context.as_mut().unwrap();
         context.restart_approval=None;
-        context.restart_observation=Some(observation);
+        context.restart_observation=Some(observation.clone());
     }
     trader.begin_history(request.run(),request.window()).unwrap();
-    let own=json!({"signer":trader.identity().trading_address,"hash":hashes[0],"quoteType":"Bid",
-        "amount":"101","price":"500000000000000000","outcome":{"onChainId":"1"},"fee":{"type":"SHARES","amount":"0"}});
-    let mut other=own.clone();
-    other["hash"]=json!(format!("0x{:064x}",999));
-    other["signer"]=json!(format!("0x{:040x}",999));
-    other["quoteType"]=json!("Ask");
-    other["fee"]["type"]=json!("COLLATERAL");
-    let event=json!({"market":r28_market(1),
-        "taker":other,"makers":[own],"transactionHash":format!("0x{:064x}",444),"executedAt":"2026-12-08T15:00:00Z"});
-    let pages=[json!({"data":[],"cursor":"second"}),json!({"data":[event],"cursor":null})];
+    let pages=r28_match_pages(&trader,&hashes);
+    let own = &pages[1]["data"][0]["makers"][0];
+    let other = &pages[1]["data"][0]["taker"];
+    let reader_for = async |fault: &'static str| {
+        use crate::config::startup_observation::RestartReadSettings;
+        use crate::service::predict_fun::account::manual_restart_1d6a::ReadOnlyRestartReader;
+        let (fresh,_,_,_) = PredictFunTrader::r27_archived_fixture("").await;
+        let (fresh, trace) = r27_runtime_transport(fresh);
+        *trace.incident_fault.lock() = fault;
+        *trace.incident_cash.lock() = Some((fresh.trading_address(), original));
+        *trace.match_pages.lock() = Some(pages.clone());
+        let settings = RestartReadSettings::from_raw(&raw).unwrap();
+        let mut context = fresh.run_context.write().take().unwrap();
+        context.confirmation = None;
+        context.restart_approval = None;
+        context.restart_observation = Some(observation.clone());
+        context.budget_atoms = Some(settings.intent().budget);
+        (ReadOnlyRestartReader::from_fixture(settings, observation.clone(), fresh, context).unwrap(), trace)
+    };
+    for fault in ["open_a","pending_cancel","wrong_account","gas","allowance","short","empty","last","anchor_drift"] {
+        let (reader,trace) = Box::pin(reader_for(fault)).await;
+        let err = Box::pin(reader.observe()).await.err().unwrap();
+        let calls = trace.calls.lock().clone();
+        assert_eq!(calls.iter().filter(|p|p.starts_with("/orders/matches?")).count(),2);
+        assert!(!calls.iter().any(|p|p.starts_with("/orders/")&&!p.starts_with("/orders/matches?")));
+        match fault {
+            "wrong_account" => assert_eq!(calls.last().unwrap(),"/account"),
+            "open_a"|"pending_cancel" => {
+                assert_eq!(err.downcast_ref::<VenueError>().unwrap().reason,"R28_OPEN_ORDER");
+                assert_eq!(calls.last().unwrap(),"/orders?status=OPEN&first=100");
+            }
+            "gas" => assert!(!calls.iter().any(|s|s.starts_with("/orders?"))),
+            "allowance"|"short" => assert!(!calls.iter().any(|s|s.starts_with("/account/activity"))),
+            "empty" => assert_eq!(err.downcast_ref::<VenueError>().unwrap().reason,"R28_RETIRED_POSITION_EXCLUSION_UNKNOWN"),
+            "anchor_drift" => {
+                assert_eq!(trace.inventory_reads.lock().len(),40);
+                assert_eq!(calls.last().unwrap(),"eth_getBlockByNumber");
+                assert_eq!(err.downcast_ref::<VenueError>().unwrap().reason,"R28_ANCHOR_DRIFT");
+            }
+            _ => assert_eq!(err.downcast_ref::<VenueError>().unwrap().reason,"R28_PENDING_CLAIM"),
+        }
+        assert!(Box::pin(reader.observe()).await.is_err());
+        assert_eq!(*trace.calls.lock(),calls);
+    }
+    for fault in ["denied","missing","timeout","decode","oversize"] {
+        let (reader,trace) = Box::pin(reader_for(fault)).await;
+        let err = Box::pin(reader.observe()).await.err().unwrap();
+        let before = trace.calls.lock().clone();
+        assert!(before.last().unwrap().ends_with("&after=next"));
+        assert_eq!(before.iter().filter(|path|path.starts_with("/account/activity?")).count(),2);
+        match fault {
+            "denied" => assert!(format!("{err:#}").contains("JURISDICTION")),
+            "missing" => assert!(format!("{err:#}").contains("404")),
+            "timeout" => assert!(err.downcast_ref::<std::io::Error>().is_some_and(|e|e.kind()==std::io::ErrorKind::TimedOut)
+                || err.downcast_ref::<VenueError>().is_some_and(|e|e.step=="ACTIVITY")),
+            "oversize" => assert!(format!("{err:#}").contains("R28_PAGE_SIZE")),
+            _ => assert!(err.is::<serde_json::Error>() || err.downcast_ref::<VenueError>().is_some_and(|e|e.step=="ACTIVITY")),
+        }
+        assert!(trace.inventory_reads.lock().is_empty());
+        assert!(Box::pin(reader.observe()).await.is_err());
+        assert_eq!(*trace.calls.lock(),before);
+    }
+    // Cancel only after the original cold producer has actually published its receipt.
+    let (reader,trace) = Box::pin(reader_for("")).await;
+    let (_release,receiver) = tokio::sync::oneshot::channel();
+    let (reached,mut ready) = tokio::sync::oneshot::channel();
+    let hook = StageHook { release:Some(receiver),action:Box::new(move |owner| {
+        assert!(RECEIPT.with(|slot|slot.borrow().as_ref().is_some_and(|r|
+            r["recovery"]["schema_version"]=="btc5m-unknown-recovery-result/2")));
+        assert!(owner.history_proven.read().is_empty() && owner.bound_orders.read().is_empty());
+        reached.send(()).unwrap();
+    }) };
+    {
+        let mut pending = Box::pin(STAGE_HOOK.scope(RefCell::new(Some(hook)),reader.observe()));
+        tokio::select! {
+            result = &mut ready => result.unwrap(),
+            _ = &mut pending => panic!("cold read bypassed the receipt boundary"),
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("cold stage not reached"),
+        }
+    }
+    assert!(RECEIPT.try_with(|_|()).is_err() && PAGES.try_with(|_|()).is_err());
+    let calls = trace.calls.lock().clone();
+    assert!(Box::pin(reader.observe()).await.is_err());
+    assert_eq!(*trace.calls.lock(),calls);
+    let (reader,trace) = Box::pin(reader_for("")).await;
+    let hook = StageHook { release:None, action:Box::new(|owner| {
+        assert!(RECEIPT.with(|slot|slot.borrow().is_some()));
+        owner.generations.write().insert(format!("0x{:064x}",999),1);
+    }) };
+    let result=Box::pin(STAGE_HOOK.scope(RefCell::new(Some(hook)),reader.observe())).await;
+    assert_eq!(result.err().unwrap().downcast_ref::<VenueError>().unwrap().reason,"R28_COLD_SCOPE");
+    assert_eq!(trace.inventory_reads.lock().len(),40);
+    assert!(RECEIPT.try_with(|_|()).is_err() && PAGES.try_with(|_|()).is_err());
+    for fault in ["a_protocol", "protocol", "membership", "tags", "sample"] {
+        let (reader, trace) = Box::pin(reader_for(fault)).await;
+        let error = Box::pin(reader.observe()).await.err().unwrap();
+        assert_eq!(error.downcast_ref::<VenueError>().unwrap().reason, "R28_CATEGORY_PROTOCOL");
+        let before = trace.calls.lock().clone();
+        assert_eq!(before.len(), if fault == "a_protocol" { 2 } else { 82 });
+        assert!(before.iter().all(|p| p.starts_with("/markets/") || p.starts_with("/categories/")));
+        assert!(Box::pin(reader.observe()).await.is_err());
+        assert_eq!(*trace.calls.lock(), before);
+    }
+    for fault in ["activity", "activity_loop", "activity_missing", "activity_failed", "receipt", "delta", "failed", "reorg", "asof", "freeze"] {
+        let (reader, trace) = Box::pin(reader_for(fault)).await;
+        let error = Box::pin(reader.observe()).await.err().unwrap();
+        let calls = trace.calls.lock();
+        if fault == "asof" {
+            assert_eq!(error.downcast_ref::<VenueError>().unwrap().reason, "R28_SLOT_MATCHES_FEES_ASOF_COVERAGE_UNKNOWN");
+            assert_eq!(calls.len(),84);
+        } else if fault == "freeze" {
+            assert_eq!(calls.last().unwrap(),"/account");
+        } else { assert!(calls.iter().any(|p|p.starts_with("/account/activity?"))); }
+    }
+    for (fault,reason) in [("two_residual","R28_CHANGE_RESIDUAL"),("two_unattributed","R28_CHANGE_ATTRIBUTION")] {
+        let (reader,trace)=Box::pin(reader_for(fault)).await;
+        let err=Box::pin(reader.observe()).await.err().unwrap();
+        assert_eq!(err.downcast_ref::<VenueError>().unwrap().reason,reason);
+        assert_eq!(trace.calls.lock().iter().filter(|p|*p=="eth_getTransactionReceipt").count(),4);
+        assert!(Box::pin(reader.observe()).await.is_err());
+    }
+    for (fault,reason) in [("split_offset","R28_CHANGE_INTERMEDIATE"),("route_conflict","RECEIPT_READ_DISAGREEMENT")] {
+        let (reader,trace)=Box::pin(reader_for(fault)).await;
+        let error=Box::pin(reader.observe()).await.err().unwrap();
+        assert_eq!(error.downcast_ref::<VenueError>().unwrap().reason,reason);
+        let calls=trace.calls.lock().clone();
+        assert!(Box::pin(reader.observe()).await.is_err());
+        assert_eq!(*trace.calls.lock(),calls);
+    }
+    for fault in ["", "transfer", "two_transfers", "split_blocks", "expiry", "expiry_wrong_token", "expiry_duplicate", "expiry_pending", "expiry_protocol", "expiry_amount", "expiry_redeem"] {
+        let (reader, trace) = Box::pin(reader_for(fault)).await;
+        if fault.starts_with("expiry") {
+            let order = &batch["A"];
+            let id = order["market_id"].as_str().unwrap();
+            let mut clue = json!({"name":"EXPIRED","market":{"id":id.parse::<u64>().unwrap(),
+                "categorySlug":format!("incident-{id}")},"createdAt":order["expires_at"],
+                "outcome":{"onChainId":order["token"]}});
+            if fault == "expiry_wrong_token" { clue["outcome"]["onChainId"]=json!("0"); }
+            if fault == "expiry_pending" { clue["name"]=json!("CREATE"); }
+            if fault == "expiry_redeem" {
+                clue["name"]=json!("REDEEM"); clue["transactionHash"]=json!(B256::repeat_byte(0x44));
+            }
+            if fault == "expiry_protocol" { clue["market"]["protocol"]=json!("PREDICT"); }
+            if fault == "expiry_amount" { clue["amountFilled"]=json!("1"); }
+            trace.activity.lock().push(clue.clone());
+            if fault == "expiry_duplicate" { trace.activity.lock().push(clue); }
+        }
+        let started = Utc::now();
+        let result = Box::pin(reader.observe()).await;
+        let finished = Utc::now();
+        if fault.starts_with("expiry_") {
+            assert_eq!(result.err().unwrap().downcast_ref::<VenueError>().unwrap().step,"ACTIVITY");
+            assert!(trace.inventory_reads.lock().is_empty());
+            continue;
+        }
+        if result.is_err() {
+            let calls = trace.calls.lock();
+            assert!(calls.iter().any(|p|p.starts_with("/account/activity?")));
+            assert!(calls.iter().any(|p|p.starts_with("/positions?")));
+            assert_eq!(trace.inventory_reads.lock().len(),40);
+            assert_ne!(fault,"transfer");
+        }
+        let read = result.unwrap();
+        let prep = read.preparation();
+        assert_eq!(prep["schema_version"],"btc5m-unknown-recovery-preparation/2");
+        assert_eq!(prep["approval_cash_checked"],false);
+        let delta = match fault { "transfer"=>7,"two_transfers"|"split_blocks"=>4,_=>0 };
+        assert!(read.snapshot().collateral_atoms == Some(original + U256::from(delta)));
+        let business = &prep["business_facts"];
+        assert_eq!(business["changes"].as_array().unwrap().len(),usize::from(delta!=0)+usize::from(delta==4));
+        if delta==4 {
+            let rows=&business["changes"];
+            assert_eq!((rows[0]["direction"].as_str(),rows[0]["amount"].as_str()),(Some("IN"),Some("7")));
+            assert_eq!((rows[1]["direction"].as_str(),rows[1]["amount"].as_str()),(Some("OUT"),Some("3")));
+        }
+        assert_eq!(business["incident"]["status"],"UNKNOWN");
+        assert_eq!(business["coverage"]["measured"]["activity"].as_array().unwrap().len(),usize::from(fault=="expiry"));
+        assert_eq!(business["coverage"]["measured"]["fees"][0],json!([0,0,"SHARES","0"]));
+        assert!(business["coverage"]["unknown"]["frozen"].as_str().unwrap().contains("AccountData"));
+        assert_eq!(business["coverage"]["measured"]["allowance"]["required_atoms"],request.safety()["read_approval"]["budget_atoms"]);
+        assert_eq!(prep["recovery_result_sha256"],recovery_sha(&prep["recovery_result"]).unwrap());
+        assert_eq!(prep["current_takeover_facts_sha256"],recovery_sha(&prep["current_takeover_facts"]).unwrap());
+        assert_eq!(prep["current_takeover_facts"]["account_facts"]["collateral_atoms"],(original+U256::from(delta)).to_string());
+        let evidence = &prep["observation_evidence"];
+        let proof = request.check_recovery_sources(&direct).unwrap().unwrap();
+        request.check_incident_evidence(evidence,business,&proof).unwrap();
+        let measured=read.snapshot().collateral_atoms.unwrap();
+        if matches!(fault,""|"transfer") {
+            let output = std::env::temp_dir().join(format!("r28-first-{fault}.json"));
+            let publish = |stamp| super::super::native_reader::checked_projection(
+                &reader.identity(),read.snapshot(),&hashes,prep,stamp,started,finished,&output);
+            assert_eq!(publish(trace.head_time+1).unwrap_err(),"R28_ANCHOR_DRIFT");
+            assert!(!output.exists());
+            publish(trace.head_time).unwrap();
+            let bytes = std::fs::read(&output).unwrap();
+            let first:Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(first["restart_preparation"] == *prep);
+            assert!(first["account"]["collateral_atoms"] == measured.to_string());
+            assert!(first["reconciliation"]["declared_orders"] == batch["D"]);
+            assert_eq!(first["reconciliation"]["complete"],true);
+            assert_eq!(first["account"]["settled_zero"].as_array().unwrap().len(),27);
+            assert_eq!(first["account"]["claimed_win"].as_array().unwrap().len(),13);
+            assert!(first["account"]["open_orders"]==json!([]));
+            assert!(first["account"]["positions"]==json!([]));
+            assert_eq!(publish(trace.head_time).unwrap_err(),"OUTPUT_EXISTS");
+            assert!(std::fs::read(&output).unwrap()==bytes);
+            Box::pin(r28_reopen_cases(&raw,&frame,&bytes,&direct,original,&pages,fault)).await;
+            std::fs::remove_file(output).unwrap();
+        }
+        proof.check_cash_changes(&business["changes"],measured).unwrap();
+        assert!(proof.check_cash_changes(&business["changes"],measured+U256::from(1)).is_err());
+        if fault=="two_transfers" {
+            let mut changed=business["changes"].clone();
+            changed[1]["amount"]=json!("4");
+            assert!(proof.check_cash_changes(&changed,measured).is_err());
+        }
+        for path in ["/coverage/scope/positions","/coverage/scope/matches","/coverage/scope/activity",
+            "/coverage/scope/balances","/coverage/unknown/frozen","/coverage/unknown/late"] {
+            let mut changed=business.clone();
+            *changed.pointer_mut(path).unwrap()=json!("other");
+            assert!(request.check_recovery_facts(&changed).is_err());
+        }
+        for path in ["/phase","/input_sha256","/business_facts_sha256","/schema_version"] {
+            let mut changed=evidence.clone();
+            *changed.pointer_mut(path).unwrap()=json!("other");
+            assert!(request.check_incident_evidence(&changed,business,&proof).is_err());
+        }
+        let mut missing=evidence.clone();
+        missing["watermarks"]["rpc"]["calls"].as_array_mut().unwrap().pop();
+        assert!(request.check_incident_evidence(&missing,business,&proof).is_err());
+        for endpoint in ["/account","/orders","/positions"] {
+            let mut missing=evidence.clone();
+            let count=evidence["requests"].as_array().unwrap().iter().rposition(|r|r[0]==endpoint).unwrap()+1;
+            let row=missing["watermarks"]["rpc"]["calls"].as_array_mut().unwrap().iter_mut()
+                .find(|r|r[1]==count && r[0]=="C").unwrap();
+            row[0]=json!("B");
+            assert!(request.check_incident_evidence(&missing,business,&proof).is_err());
+        }
+        for (path,value) in [("/requests/0/4",json!(0)),("/watermarks/rpc/calls/0/4",json!(999999))] {
+            let mut bad = evidence.clone();
+            *bad.pointer_mut(path).unwrap()=value;
+            assert!(request.check_incident_evidence(&bad,business,&proof).is_err());
+        }
+        for (path,value) in [("/coverage/measured/allowance/allowance_atoms",json!("0")),
+            ("/coverage/scope/markets/0/2",json!("other")),("/coverage/scope/deployment/chain_id",json!(1))] {
+            let mut bad = business.clone();
+            *bad.pointer_mut(path).unwrap()=value;
+            let mut rebound=evidence.clone();
+            rebound["business_facts_sha256"]=json!(recovery_sha(&bad).unwrap());
+            assert!(request.check_incident_evidence(&rebound,&bad,&proof).is_err());
+        }
+        if fault=="transfer" {
+            for (key,value) in [("direction",json!("OUT")),("amount",json!("0")),("settlement",json!("FAILED")),
+                ("fee_atoms",json!("1")),("block_number",json!(0)),("owner",Value::Null)] {
+                let mut bad = business.clone();
+                bad["changes"][0][key]=value;
+                let mut rebound=evidence.clone();
+                rebound["business_facts_sha256"]=json!(recovery_sha(&bad).unwrap());
+                assert!(request.check_incident_evidence(&rebound,&bad,&proof).is_err(),"{key}");
+            }
+        }
+        assert_eq!(evidence["requests"].as_array().unwrap().len(),evidence["sources"].as_array().unwrap().len());
+        assert_eq!(evidence["requests"].as_array().unwrap().len(),trace.calls.lock().iter().filter(|p|p.starts_with('/')).count());
+        let rpc = evidence["watermarks"]["rpc"]["calls"].as_array().unwrap();
+        assert!(rpc.iter().any(|row|row[0]=="G"));
+        assert!(rpc.iter().filter(|row|row[0]=="C").count()>=40);
+        for key in ["params_sha256","results_sha256"] {
+            assert_eq!(evidence["watermarks"]["rpc"][key].as_str().unwrap().len(),64);
+        }
+        assert_eq!(prep["recovery_result"]["business_facts_sha256"],recovery_sha(business).unwrap());
+        assert_eq!(prep["recovery_result"]["observation_evidence_sha256"],recovery_sha(&prep["observation_evidence"]).unwrap());
+        assert_eq!(trace.inventory_reads.lock().len(),40);
+        assert_eq!(trace.calls.lock().iter().filter(|p|p.starts_with("/account/activity?")).count(),2);
+        assert!(Box::pin(reader.observe()).await.is_err());
+    }
     let install=|pages| {
         *transport.match_pages.lock()=Some(pages);
         transport.calls.lock().clear();
@@ -1722,11 +2908,25 @@ async fn r28_native_history_consumes_every_page_without_detail_or_partial_receip
     };
     let verify_calls=|| {
         let calls=transport.calls.lock();
-        assert_eq!(calls.len(),2);
+        assert_eq!(calls.len(),84);
+        let target = batch["A"]["market_id"].as_str().unwrap();
+        assert_eq!(calls[0], format!("/markets/{target}"));
+        assert_eq!(calls[1], format!("/categories/incident-{target}"));
+        for id in 1..=40 {
+            assert_eq!(calls[id*2], format!("/markets/{}", 2000+id));
+            assert_eq!(calls[id*2+1], format!("/categories/q1-{id}"));
+        }
+        let calls = &calls[82..];
         assert!(calls.iter().all(|p|p.starts_with("/orders/matches?first=100&signerAddress=")&&!p.contains("orderHashes")));
         assert!(!calls[0].contains("after=") && calls[1].ends_with("&after=second"));
         assert!(trader.history_proven.read().is_empty() && trader.bound_orders.read().is_empty());
     };
+    // A read-only observation cannot be promoted into the post-seed positions consumer.
+    install(pages.clone());
+    let err=Box::pin(crate::service::venue::LimitVenue::positions(&trader)).await.err().unwrap();
+    assert_eq!(err.downcast_ref::<VenueError>().unwrap().reason,"STARTUP_HISTORY_CONFLICT");
+    verify_calls();
+    assert!(!trader.has_staged_history());
     install(pages.clone());
     let history=trader.reconcile_account_history().await.unwrap();
     verify_calls();
@@ -1734,6 +2934,35 @@ async fn r28_native_history_consumes_every_page_without_detail_or_partial_receip
     assert!(history.totals.values().all(|q|*q==U256::from(101)) && history.recovery_orders.is_empty());
     let visible=history.visible_sha().unwrap();
     let proof=history.incident.as_ref().unwrap();
+    *transport.incident_cash.lock() = Some((trader.trading_address(), original));
+    for fault in ["transfer", "receipt", "delta", "failed", "reorg"] {
+        *transport.incident_fault.lock() = fault;
+        let chain = trader.chain_read().await.unwrap();
+        let (cash, _) = chain.balances().await.unwrap();
+        let result = Box::pin(chain.incident_changes(proof, cash)).await;
+        if fault == "transfer" {
+            let changes = result.unwrap();
+            assert_eq!(changes.as_array().unwrap().len(), 1);
+            assert_eq!(changes[0]["amount"], "7");
+            assert_eq!(changes[0]["direction"], "IN");
+            // The next slot may be more than 96 blocks later. Recheck the
+            // original event interval, not another 96-block search at the tip.
+            let mut later = proof.clone();
+            later.first_changes = Some(changes.clone());
+            let advanced = ChainRead { trader:&trader, block:"0x223".into(),
+                hash:B256::repeat_byte(0x66), timestamp:chain.timestamp+U256::from(256) };
+            assert_eq!(Box::pin(advanced.incident_changes(&later,cash)).await.unwrap(),changes);
+            for failure in ["receipt","failed","reorg","delta"] {
+                *transport.incident_fault.lock()=failure;
+                assert!(Box::pin(advanced.incident_changes(&later,cash)).await.is_err());
+            }
+            *transport.incident_fault.lock()="transfer";
+            assert!(Box::pin(advanced.incident_changes(&later,cash+U256::from(1))).await.is_err());
+            later.first_changes.as_mut().unwrap()[0]["amount"]=json!("8");
+            assert!(Box::pin(advanced.incident_changes(&later,cash)).await.is_err());
+        } else { assert!(result.is_err(), "{fault}"); }
+    }
+    *transport.incident_fault.lock() = "";
     let expiry=proof.batch["A"]["expires_at"].as_str().unwrap().parse::<chrono::DateTime<Utc>>().unwrap();
     let boundary=U256::from(expiry.timestamp() as u64);
     assert!(proof.check_execution_boundary(boundary,Utc::now()).is_err());
@@ -1808,7 +3037,7 @@ async fn r28_native_history_consumes_every_page_without_detail_or_partial_receip
     for fault in ["gas","allowance","short","cursor"] {
         *transport.incident_fault.lock()=fault;
         install(pages.clone());
-        let (result,receipt)=capture(true,trader.read_runtime_account_observation(None),json!({})).await;
+        let (result,receipt)=capture(true,Box::pin(trader.read_runtime_account_observation(None)),json!({})).await;
         let error=result.err().unwrap();
         assert!(!error.downcast_ref::<crate::service::venue::VenueError>().is_some_and(|e|e.reason=="R28_SLOT_MATCHES_FEES_ASOF_COVERAGE_UNKNOWN"));
         assert!(receipt.is_none() && cold_required(&trader).unwrap());
@@ -1868,22 +3097,22 @@ async fn r28_native_history_consumes_every_page_without_detail_or_partial_receip
     assert_eq!(*transport.inventory_reads.lock(), (1..=40).collect::<Vec<_>>());
     assert!(!trader.has_staged_history() && cold_required(&trader).unwrap());
     install(pages);
-    let (result,receipt)=capture(true,trader.read_runtime_account_observation(None),json!({})).await;
+    let (result,receipt)=capture(true,Box::pin(trader.read_runtime_account_observation(None)),json!({})).await;
     let error=result.err().unwrap();
-    assert!(error.downcast_ref::<crate::service::venue::VenueError>().is_some_and(|e|e.reason=="R28_SLOT_MATCHES_FEES_ASOF_COVERAGE_UNKNOWN"));
+    assert!(!error.downcast_ref::<VenueError>().is_some_and(|e|e.reason=="R28_SLOT_MATCHES_FEES_ASOF_COVERAGE_UNKNOWN"));
     assert!(receipt.is_none() && cold_required(&trader).unwrap());
-    let mut rpc=transport.calls.lock().split_off(2);
+    let mut rpc=transport.calls.lock().split_off(84);
+    assert_eq!(rpc.iter().filter(|p|p.starts_with("/account/activity?")).count(),2);
+    rpc.retain(|p|!p.starts_with("/account/activity?"));
+    assert_eq!(rpc.pop().as_deref(),Some("eth_getBlockByNumber"));
     assert!(!trader.has_staged_history());
     assert_eq!(*transport.inventory_reads.lock(), (1..=40).collect::<Vec<_>>());
-    for id in (1..=40).rev() {
+    for _ in 1..=40 {
         assert_eq!(rpc.pop().unwrap(), "eth_call");
         assert_eq!(rpc.pop().unwrap(), "eth_call");
-        assert_eq!(rpc.pop().unwrap(), format!("/categories/q1-{id}"));
-        assert_eq!(rpc.pop().unwrap(), format!("/markets/{}", 2000+id));
     }
     let market_path=format!("/markets/{}",proof.batch["A"]["market_id"].as_str().unwrap().parse::<u64>().unwrap());
-    assert_eq!(rpc.iter().filter(|p|**p==market_path).count(),1);
-    rpc.retain(|p|p!=&market_path);
+    assert!(!rpc.contains(&market_path));
     rpc.sort();
     assert_eq!(rpc,["/account","/orders?status=OPEN&first=100","/positions?first=100&includeLost=true&includeHidden=true",
         "eth_call","eth_call","eth_call","eth_call",

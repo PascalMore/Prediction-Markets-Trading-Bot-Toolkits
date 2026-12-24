@@ -463,12 +463,24 @@ pub(crate) fn trader() -> (super::super::PredictFunTrader,
 
 pub(crate) fn trader_with_r22_incident(incident: bool) -> (super::super::PredictFunTrader,
     Arc<super::super::account::tests::SyntheticRpc>, Arc<ControlledSyntheticTrace>, Arc<Facts>) {
+    trader_for_owner(incident, false)
+}
+
+pub(crate) fn rr_trader() -> (super::super::PredictFunTrader,
+    Arc<super::super::account::tests::SyntheticRpc>, Arc<ControlledSyntheticTrace>, Arc<Facts>) {
+    trader_for_owner(false, true)
+}
+
+fn trader_for_owner(incident: bool, reusable: bool) -> (super::super::PredictFunTrader,
+    Arc<super::super::account::tests::SyntheticRpc>, Arc<ControlledSyntheticTrace>, Arc<Facts>) {
     let (mut trader, base, trace) = synthetic_controlled_two_round_trader(200);
+    if reusable { trader.rr_public_owner(); }
     let fill = if incident { "r22_incident_fill" } else { "controlled_fill" };
     let facts = Arc::new(Facts::default());
     let owner = trader.trading_address();
     Arc::get_mut(&mut trader.client).unwrap().synthetic = Some(Arc::new(R16Transport {
         inner: BookTransport(base.clone(), fill, trace.clone()), facts: facts.clone(), owner,
     }));
+    if reusable { trader.rr_owner_transport(); }
     (trader, base, trace, facts)
 }

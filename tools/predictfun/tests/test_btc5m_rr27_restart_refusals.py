@@ -10,9 +10,28 @@ import pytest
 import test_btc5m_reusable_restart as restart
 
 
+@pytest.mark.parametrize('fault', (
+    'earlyancestor earlys3 earlysecond earlymissing earlyduplicate earlyreplay '
+    'earlyactivation earlypresign earlyfiles earlylatch earlyconcurrent earlydigest '
+    'earlykey0 earlykey1 earlykey2 earlykey3 earlytoken earlyorder earlya earlyroute earlysource '
+    'latesubject latebatch latefirst latemissing latescope laterisk latepresign latewindow lateimage '
+    'early0942 earlyframe earlyexit earlyother earlyunresolved earlyadded earlyfifth earlyguard '
+    'earlyapproval earlyresign earlyreader earlycandidate earlyaccount earlysplice earlyotherroot '
+    'earlyusedwindow earlyusedauth earlyoldfinal earlybytes earlybusy earlyintent '
+    'latepolicy lateoperations lateobligations latefacts lateexpired latepermission lateparallel '
+    'latereplace lateinput latesafety lateconfig latecopy lateverify latereturn latefinal '
+    'earlyraw earlysourcepath earlyextra earlywithdraw earlywrongbps earlyotherbatch '
+    'latenoconfirm lateold latepermissionwindow latepermissiontime latepermissionowner '
+    'latewithdraw lateauth latefirstbytes latetty latepre latepending latepublish latehandoff '
+    'lateattempt lateotherroot latepostbatch latenopermission').split())
+def test_r28_refusal(monkeypatch, fault):
+    """Exercise one refusal per fresh overlay with the original launcher."""
+    restart._archived_main(monkeypatch,'r28-'+fault)
+
+
 @pytest.fixture(autouse=True)
 def measured_origin_rotation(monkeypatch):
-    """Complete the old synthetic origin callback with its measured CAS receipt."""
+    """Independently verify the synthetic origin's measured CAS receipt."""
     original_launch = restart.launch.launch
 
     def launch(args, **kwargs):
@@ -34,9 +53,15 @@ def measured_origin_rotation(monkeypatch):
                 original_rotate(record)
                 absent = kwargs['read_barrier'](record['scope']) is None
                 assert results == [1] and absent
-                kwargs['write_evidence']('barrier-rotation.json', {
+                path = Path(args.evidence_root) / 'launch-attempts' / args.run_id
+                receipt = restart.live.strict_json((path / 'barrier-rotation.json').read_bytes())
+                assert type(results[0]) is int and type(receipt) is dict
+                assert type(receipt['previous_run_id']) is type(receipt['new_run_id']) is str
+                assert type(receipt['deleted_count']) is int
+                assert type(receipt['readback_absent']) is bool
+                assert receipt == {
                     'previous_run_id': record['run_id'], 'new_run_id': args.run_id,
-                    'deleted_count': results[0], 'readback_absent': absent})
+                    'deleted_count': results[0], 'readback_absent': absent}
 
             kwargs['rotate_barrier'] = rotate
         return original_launch(args, **kwargs)
@@ -1290,9 +1315,9 @@ def test_rr27_supervised_unknown_planned_expiry(monkeypatch, capsys, case):
     assert type(refused.value) is restart.launch.Refused and calls == []
     # Pin the original call sites and innermost raise, not another same-code refusal.
     site = refused.value.__traceback__
-    for function, line in ((restart.rr27_public_next, 1611),
-                           (restart.launch._qualify_predecessor, 1437),
-                           (restart.launch._stopped_window, 1378 if verified else 1385)):
+    for function, line in ((restart.rr27_public_next, 2506),
+                           (restart.launch._qualify_predecessor, 1448),
+                           (restart.launch._stopped_window, 1389 if verified else 1396)):
         assert site is not None
         site = site.tb_next
         assert site is not None and site.tb_frame.f_code is function.__code__

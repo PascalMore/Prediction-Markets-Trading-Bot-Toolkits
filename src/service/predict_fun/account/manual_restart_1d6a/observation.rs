@@ -143,6 +143,18 @@ pub struct ReadOnlyRestartReader {
     trader: PredictFunTrader,
     observation: RestartObservation,
 }
+fn begin_incident_read(trader: &PredictFunTrader, expected: Option<&super::current_takeover::ValidatedCurrentTakeover>) -> anyhow::Result<()> {
+    let installed = super::super::runtime_claims::current_takeover::context_request(trader);
+    let incident = |request: &super::current_takeover::ValidatedCurrentTakeover|
+        request.safety()["schema_version"] == "btc5m-restart-safety-facts/4";
+    if expected.is_some_and(incident) || installed.as_ref().is_some_and(incident) {
+        let request = expected.ok_or(Refusal::ApprovalDrift)?;
+        if installed.as_ref() != Some(request) { return Err(Refusal::ApprovalDrift.into()); }
+        trader.begin_history(request.run(), request.window())?;
+    }
+    Ok(())
+}
+
 impl ReadOnlyRestartReader {
     #[cfg(test)]
     pub(crate) fn from_fixture(settings: RestartReadSettings, observation: RestartObservation,
@@ -178,11 +190,12 @@ impl ReadOnlyRestartReader {
 
     /// Run one original account/history observation and demand its own proof output.
     pub async fn observe(&self) -> anyhow::Result<RestartReconcileRead> {
+        begin_incident_read(&self.trader, self.observation.current_takeover())?;
         let fields = json!({"phase":"OBSERVATION", "approval_cash_checked":false,
             "intent_sha256":self.observation.intent_sha,"context_sha256":self.observation.context_sha,
             "safety_facts_sha256":self.observation.safety_sha});
         let (snapshot, facts) = super::super::runtime_claims::current_takeover::capture(
-            self.observation.current_takeover().is_some(), self.trader.read_account_snapshot(), fields).await;
+            self.observation.current_takeover().is_some(), Box::pin(self.trader.read_account_snapshot()), fields).await;
         let snapshot = snapshot?;
         let facts = facts.ok_or(Refusal::ApprovalDrift)?;
         Ok(RestartReconcileRead { snapshot, preparation: facts })
@@ -193,6 +206,7 @@ impl RestartApproval {
     /// Reconcile final with a fresh cold proof and an explicit exact K comparison.
     pub async fn read_for_reconcile(&self, trader: &PredictFunTrader) -> anyhow::Result<RestartReconcileRead> {
         if self.startup_settlements().is_none() && self.current_takeover().is_none() { return Err(Refusal::ApprovalDrift.into()); }
+        begin_incident_read(trader, self.current_takeover())?;
         let fields = json!({"phase":"FINAL", "approval_cash_checked":true,
             "verified_evidence_sha256":self.verified_evidence_sha256,"public_config_sha256":self.public_config_sha256});
         let (snapshot, facts) = super::super::runtime_claims::current_takeover::capture(

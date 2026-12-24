@@ -10,17 +10,23 @@ pub(in crate::bot::runtime) async fn read_runtime_batch(
     broker: &Broker, venue: &dyn crate::service::venue::OrderVenue, closed: &[RuntimeClaimInventory],
 ) -> (anyhow::Result<crate::service::venue::RuntimeAccountObservation>, Option<CashAnchor>) {
     let state = broker.state.clone();
-    let trusted = {
+    let (left, trusted) = {
         let state = state.lock();
-        state.live.controlled.as_ref().and_then(|run| {
+        let left = state.live.controlled.as_ref().and_then(|run| {
+            run.seed_anchor.as_ref().map(|seed| run.cash_anchor.as_ref()
+                .map_or(seed, |(anchor, _)| anchor).clone())
+        });
+        let trusted = state.live.controlled.as_ref().and_then(|run| {
             // An original poll may carry both obligations. It may prove an
             // existing R22 episode, but cannot open one to replace an R3 retry.
             ((run.settlement_recheck.is_none() || run.r22_wait.is_some()) && !run.must_end()).then(|| {
                 run.cash_anchor.clone().map(|anchor| (anchor, run.r22_wait.clone(), state.live.claims.keys().copied().collect()))
             }).flatten()
-        })
+        });
+        (left, trusted)
     };
-    let read = capture_cash_evidence(None, capture_position_lag(venue.runtime_account_observation(closed)));
+    let read = crate::service::predict_fun::account::runtime_claims::INCIDENT_LEFT.scope(left,
+        capture_cash_evidence(None, capture_position_lag(venue.runtime_account_observation(closed))));
     let (read, evidence) = if let Some((trusted, waiting, booked)) = trusted {
         let closed = closed.to_vec();
         let frozen_owner = waiting.as_ref().map(|wait| wait.proof.owner.clone());
@@ -174,6 +180,7 @@ pub(super) fn resolve_batch(
             Err(inventory_mismatch().into())
         } else { ok.map(|observation| Some((observation, None, None))) },
     };
+    let mut gate = super::super::live_control::prepare_crossing(&broker.state,false)?;
     let mut state = broker.state.lock();
     if state.live.next_attempt_id != version.0 || state.live.generation != version.1
         || closed_inventory(&state) != closed {
@@ -248,6 +255,7 @@ pub(super) fn resolve_batch(
             let now = run.phase1.clock.now()?;
             let wait = R22Wait { a: anchor.clone(), proof: proof.clone(), last: proof.sampled, slots: 0 };
             if wait.remaining(now).is_none() { return Err(inventory_mismatch().into()); }
+            let _wait_guard = super::super::live_control::cross(run,gate.take(),super::super::live_control::Boundary::Commit)?;
             run.r22_wait = Some(R22Wait { last: now, ..wait });
             run.account_read = None;
             run.pending_candidate = None;
@@ -255,6 +263,33 @@ pub(super) fn resolve_batch(
         Ok(())
     })?;
     Ok(closure.map(|(anchor, official)| (lag.observation, Some(anchor), Some(official))))
+}
+
+/// Check every prospective payout before the first official result mutates State.
+pub(super) fn preflight_batch(state: &State, markets: &[crate::service::venue::TradableMarket],
+    fresh: &[(u64,U256,U256)], at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let mut proposed = std::collections::HashMap::new();
+    for market in markets {
+        if !seen.insert(market.id) { return Err(inventory_mismatch().into()); }
+        let (_,result,_,_,_,rows) = super::super::live_accounting::official_plan(state,market,false,at)
+            .map_err(anyhow::Error::msg)?;
+        if result == super::super::paper::Settlement::Conflict { return Err(inventory_mismatch().into()); }
+        for (id,_,_,_,claim) in rows {
+            let pair = (state.live.net_inventory[&id],claim.ok_or_else(inventory_mismatch)?);
+            if proposed.insert(id,pair).is_some() || state.live.claims.get(&id).is_some_and(|old| *old!=pair)
+                || state.live.pending_claims.get(&id).is_some_and(|old| *old!=pair) {
+                return Err(inventory_mismatch().into());
+            }
+        }
+    }
+    for &(id,held,cash) in fresh {
+        if proposed.get(&id).is_some_and(|pair| *pair!=(held,cash))
+            || state.live.pending_claims.get(&id).is_some_and(|old| *old!=(held,cash)) {
+            return Err(inventory_mismatch().into());
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn commit_r22_official(state: &mut State, official: &crate::service::venue::TradableMarket)

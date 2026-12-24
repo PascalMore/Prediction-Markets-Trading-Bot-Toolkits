@@ -232,12 +232,34 @@ pub(in crate::service::predict_fun::account) fn incident_route(d: &crate::servic
 /// A source-bound partition only; it grants neither a receipt nor a FINAL order.
 #[derive(Clone,PartialEq,Eq)]
 pub(in crate::service::predict_fun::account) struct IncidentHistory {
+    pub(in crate::service::predict_fun::account) old_cash: U256,
+    pub(in crate::service::predict_fun::account) last_observed: DateTime<Utc>,
+    pub(in crate::service::predict_fun::account) first_changes: Option<Value>,
+    pub(in crate::service::predict_fun::account) first_coverage: Option<Value>,
     pub(in crate::service::predict_fun::account) first_visible: Option<String>,
     pub(in crate::service::predict_fun::account) input_sha: String,
     pub(in crate::service::predict_fun::account) batch: Value,
 }
 
 impl IncidentHistory {
+    /// Compare independently measured cash with the verified movement totals.
+    /// Never assign the opening balance from historical rows or the reservation.
+    pub(in crate::service::predict_fun::account) fn check_cash_changes(
+        &self, changes: &Value, measured: U256,
+    ) -> Result<(), Refusal> {
+        let mut incoming = self.old_cash;
+        let mut outgoing = measured;
+        for row in changes.as_array().ok_or(Refusal::ApprovalDrift)? {
+            let total = match row["direction"].as_str() {
+                Some("IN") => &mut incoming,
+                Some("OUT") => &mut outgoing,
+                _ => return Err(Refusal::ApprovalDrift),
+            };
+            *total = total.checked_add(decimal(&row["amount"])?).ok_or(Refusal::ApprovalDrift)?;
+        }
+        if incoming != outgoing { return Err(Refusal::ApprovalDrift); }
+        Ok(())
+    }
     /// Expiration only ends executability. It cannot establish absence of earlier fills.
     pub(in crate::service::predict_fun::account) fn check_execution_boundary(
         &self, timestamp: U256, now: DateTime<Utc>,
@@ -721,7 +743,43 @@ impl ValidatedCurrentTakeover {
             check_incident_partition(&batch, &historical, &declared, &unresolved)?;
             check_historical_contributions(&batch["contributions"])?;
             check_review_binding(&batch,&started,&events)?;
-            return Ok(Some(IncidentHistory { input_sha: recovery_sha(input)?, batch, first_visible: None }));
+            // The dual read measured collateral. A reservation or accounting.cash is
+            // not an observed transfer. No accepted execution can bridge a mismatch.
+            let old_cash = decimal(&public["manual_restart_1d6a"]["cash_atoms"])?;
+            let mut last_observed = utc(&batch["reads"][1]["finished_at"])?;
+            for event in &events {
+                let accounting = &event["accounting"];
+                if accounting["status"] == "COMPLETE" {
+                    let amount = |key: &str| -> Result<i128, Refusal> {
+                        let raw = accounting[key].as_str().ok_or(Refusal::ApprovalDrift)?;
+                        raw.parse::<i128>().ok().filter(|n| n.to_string() == raw).ok_or(Refusal::ApprovalDrift)
+                    };
+                    let cash = amount("cash")?;
+                    let reserved = amount("reserved")?;
+                    let cost = amount("cost")?;
+                    let realized = amount("realized")?;
+                    let pnl = amount("net_pnl")?;
+                    let base = cash.checked_sub(realized).and_then(|v| v.checked_add(cost)).ok_or(Refusal::ApprovalDrift)?;
+                    if base <= 0 || reserved < 0 || cost < 0 || amount("available")? < 0
+                        || amount("available")? > cash.checked_sub(reserved).ok_or(Refusal::ApprovalDrift)?.max(0)
+                        || realized.checked_add(amount("unrealized")?) != Some(pnl)
+                        || base.checked_add(pnl) != Some(amount("nav")?) {
+                        return Err(Refusal::UnknownOccupancy);
+                    }
+                }
+                if event["event_kind"] != "reconciliation" { continue; }
+                let measured = &event["payload"];
+                let at = utc(&measured["checked_at"])?;
+                if measured["complete"] != true || measured["foreign_risk"] != false
+                    || measured["open_hashes"] != json!([]) || measured["positions"] != json!([])
+                    || decimal(&measured["collateral_atoms"])? != old_cash || at < last_observed
+                    || at > utc(&event["event_time"])? {
+                    return Err(Refusal::UnknownOccupancy);
+                }
+                last_observed = at;
+            }
+            return Ok(Some(IncidentHistory { input_sha: recovery_sha(input)?, batch, first_visible: None,
+                old_cash, last_observed, first_changes: None, first_coverage: None }));
         }
         Ok(None)
     }
@@ -787,6 +845,18 @@ impl ValidatedCurrentTakeover {
     ) -> Result<(),Refusal> {
         let outer=self.incident_final().ok_or(Refusal::ApprovalDrift)?;
         let prep=&first["restart_preparation"];
+        exact(first,&["schema_version","read_only","venue","account_identity","account","reconciliation","observation","restart_preparation"])?;
+        exact(&first["reconciliation"],&["declared_orders","positions_match_history","complete"])?;
+        exact(&first["account"],&["collateral_atoms","gas_atoms","positions","open_orders","positions_explained",
+            "settled_zero","claimed_win","pagination_complete"])?;
+        let identity=&first["account_identity"];
+        exact(identity,&["chain_id","account_mode","trading_address","signer_address"])?;
+        if first["schema_version"]!="btc5m-reconciliation-read.v2" || first["read_only"]!=true
+            || first["venue"]!="predict_fun" || identity["chain_id"]!=56 || identity["account_mode"]!="predict-account"
+            || ["trading_address","signer_address"].iter().any(|&key|identity[key].as_str().is_none_or(|address|
+                !address.eq_ignore_ascii_case(self.safety["account_identity"][key].as_str().unwrap_or_default()))) {
+            return Err(Refusal::ApprovalDrift);
+        }
         let record=&attempt["restart_preparation"];
         exact(prep,&["schema_version","phase","approval_cash_checked","intent_sha256","context_sha256",
             "safety_facts_sha256","current_takeover_facts","current_takeover_facts_sha256","recovery_result",
@@ -826,9 +896,55 @@ impl ValidatedCurrentTakeover {
             return Err(Refusal::ApprovalDrift);
         }
         self.check_recovery_facts(business)?;
-        exact(evidence,&["schema_version","phase","input_sha256","business_facts_sha256","interval","block","requests","watermarks","sources"])?;
-        if evidence["schema_version"]!="btc5m-unknown-recovery-observation/2" || evidence["phase"]!="OBSERVATION"
-            || evidence["input_sha256"]!=proof.input_sha || evidence["business_facts_sha256"]!=recovery_sha(business)?
+        self.check_incident_evidence(evidence,business,proof)?;
+        proof.check_cash_changes(&business["changes"],decimal(&first["account"]["collateral_atoms"])?)?;
+        let observation = &first["observation"];
+        let anchor = &evidence["block"];
+        let number = anchor["number"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+        exact(observation,&["started_at","finished_at","chain_id","block_before","block_after","anchor_semantics"])?;
+        let stamp = anchor["timestamp"].as_i64().ok_or(Refusal::ApprovalDrift)?;
+        if observation["anchor_semantics"]!="NATIVE_FIXED_BLOCK_WITHIN_OBSERVED_RANGE" || observation["chain_id"]!=56
+            || utc(&observation["started_at"])?<utc(&self.safety["not_before"])?
+            || utc(&observation["finished_at"])?>=utc(&self.safety["expires_at"])? { return Err(Refusal::ApprovalDrift); }
+        for key in ["block_before","block_after"] {
+            let head = &observation[key];
+            exact(head,&["number","hash","time_utc"])?;
+            let time = utc(&head["time_utc"])?;
+            if time.timestamp_subsec_nanos()!=0 || head["number"].as_u64().unwrap_or_default()==0
+                || head["hash"].as_str().and_then(|s|s.parse::<alloy_primitives::B256>().ok()).is_none_or(|h|h.is_zero())
+                || (head["number"]==number && time.timestamp()!=stamp)
+                || (key=="block_before" && time.timestamp()>stamp) || (key=="block_after" && time.timestamp()<stamp) {
+                return Err(Refusal::ApprovalDrift);
+            }
+        }
+        if evidence["interval"]["start_ms"].as_i64().ok_or(Refusal::ApprovalDrift)? < utc(&observation["started_at"])?.timestamp_millis()
+            || evidence["interval"]["end_ms"].as_i64().ok_or(Refusal::ApprovalDrift)? > utc(&observation["finished_at"])?.timestamp_millis()
+            || number < observation["block_before"]["number"].as_u64().ok_or(Refusal::ApprovalDrift)?
+            || number > observation["block_after"]["number"].as_u64().ok_or(Refusal::ApprovalDrift)?
+            || ["block_before","block_after"].iter().any(|key| observation[*key]["number"]==number
+                && observation[*key]["hash"]!=anchor["hash"]) { return Err(Refusal::ApprovalDrift); }
+        let account = &facts["account_facts"];
+        exact(account,&["gas_atoms","collateral_atoms","positions","open_orders","positions_explained","settled_zero","retired_history_claims"])?;
+        if decimal(&account["gas_atoms"])?.is_zero() || decimal(&account["collateral_atoms"])?.is_zero()
+            || account["positions_explained"]!=true || account["positions"]!=json!([]) || account["open_orders"]!=json!([]) {
+            return Err(Refusal::ApprovalDrift);
+        }
+        for key in ["gas_atoms","positions","open_orders","positions_explained"] {
+            if account[key] != first["account"][key] { return Err(Refusal::ApprovalDrift); }
+        }
+        for (key,projected) in [("settled_zero","settled_zero"),("retired_history_claims","claimed_win")] {
+            if account[key]!=proof.batch["contributions"][key] { return Err(Refusal::ApprovalDrift); }
+            let rows = account[key].as_array().ok_or(Refusal::ApprovalDrift)?;
+            let values = first["account"][projected].as_array().ok_or(Refusal::ApprovalDrift)?;
+            if rows.len()!=values.len() { return Err(Refusal::ApprovalDrift); }
+            for (row,value) in rows.iter().zip(values) {
+                let mut fields = vec!["token","market_id","oracle_status","trading_status","outcome_status","payout_millionths"];
+                if projected=="claimed_win" { fields.extend(["inventory_atoms","claim_atoms"]); }
+                exact(value,&fields)?;
+                if fields.iter().any(|&key|row[key]!=value[key]) { return Err(Refusal::ApprovalDrift); }
+            }
+        }
+        if evidence["phase"]!="OBSERVATION"
             || business["partition_sha256"]!=recovery_sha(&json!(partition))?
             || business["contributions_sha256"]!=recovery_sha(&proof.batch["contributions"])?
             || business["current_takeover_facts_sha256"]!=recovery_sha(facts)?
@@ -840,6 +956,182 @@ impl ValidatedCurrentTakeover {
         Ok(())
     }
 
+    /// Check the same ordered REST trace at production and when reopening slot one.
+    pub(in crate::service::predict_fun::account) fn check_incident_evidence(&self, evidence:&Value,
+        business:&Value, proof:&IncidentHistory) -> Result<(),Refusal> {
+        let drift = Refusal::ApprovalDrift;
+        let interval = &evidence["interval"];
+        exact(evidence,&["schema_version","phase","input_sha256","business_facts_sha256","interval","block","requests","watermarks","sources"])?;
+        if evidence["schema_version"]!="btc5m-unknown-recovery-observation/2"
+            || !matches!(evidence["phase"].as_str(),Some("OBSERVATION"|"FINAL"|"SEED"))
+            || (proof.first_changes.is_none() != (evidence["phase"]=="OBSERVATION"))
+            || evidence["input_sha256"]!=proof.input_sha || evidence["business_facts_sha256"]!=recovery_sha(business)? {
+            return Err(drift);
+        }
+        exact(interval,&["start_ms","end_ms"])?;
+        let mut time = interval["start_ms"].as_i64().ok_or(Refusal::ApprovalDrift)?;
+        let end = interval["end_ms"].as_i64().ok_or(Refusal::ApprovalDrift)?;
+        let block = &evidence["block"];
+        exact(block,&["number","hash","timestamp"])?;
+        let stamp = block["timestamp"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+        let marks = &evidence["watermarks"];
+        exact(marks,&["chain","activity_query","rest","rpc"])?;
+        let query = &marks["activity_query"];
+        exact(query,&["occurredAfter","occurredBefore"])?;
+        let upper = query["occurredBefore"].as_i64().ok_or(Refusal::ApprovalDrift)?;
+        if block["number"].as_u64().unwrap_or_default()==0 || block["hash"].as_str().and_then(|s|s.parse::<alloy_primitives::B256>().ok()).is_none_or(|v|v.is_zero())
+            || stamp==0 || stamp>u64::try_from(end/1000).map_err(|_|Refusal::ApprovalDrift)?
+            || marks["chain"]!=block["number"] || marks["rest"]!="NO_DISCLOSED_FINAL_WATERMARK"
+            || query["occurredAfter"]!=proof.last_observed.timestamp_millis()-1 || upper<=time || upper>end.saturating_add(1) {
+            return Err(drift);
+        }
+        let requests = evidence["requests"].as_array().ok_or(Refusal::ApprovalDrift)?;
+        let sources = evidence["sources"].as_array().ok_or(Refusal::ApprovalDrift)?;
+        let markets = business["coverage"]["scope"]["markets"].as_array().ok_or(Refusal::ApprovalDrift)?;
+        if requests.len()!=sources.len() || markets.is_empty() { return Err(drift); }
+        let scope = &business["coverage"]["scope"];
+        let target = recovery_id(&proof.batch["A"]["market_id"])?;
+        let mut ids = vec![target];
+        for key in ["settled_zero","retired_history_claims"] {
+            for row in proof.batch["contributions"][key].as_array().ok_or(Refusal::ApprovalDrift)? {
+                let id = row["market_id"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+                if !ids.contains(&id) { ids.push(id); }
+            }
+        }
+        if markets.len()!=ids.len() || scope["deployment"]!=proof.batch["route"] { return Err(drift); }
+        let mut routes = std::collections::BTreeMap::new();
+        for entry in markets {
+            let id = entry[0].as_u64().ok_or(Refusal::ApprovalDrift)?;
+            if entry.as_array().is_none_or(|row|row.len()!=5) || entry[1].as_i64().unwrap_or_default()<=0
+                || entry[2].as_str().is_none_or(str::is_empty) || !entry[3].is_boolean() || !entry[4].is_boolean()
+                || !ids.contains(&id) || routes.insert(id,entry).is_some() { return Err(drift); }
+        }
+        let route = routes[&target];
+        let asset = proof.batch["route"]["routes"].as_array().ok_or(Refusal::ApprovalDrift)?.iter()
+            .find(|r|r["neg_risk"]==route[3] && r["yield_bearing"]==route[4]).ok_or(Refusal::ApprovalDrift)?;
+        let allowance = &business["coverage"]["measured"]["allowance"];
+        let owner = &self.safety["account_identity"]["trading_address"];
+        if allowance["owner"].as_str().is_none_or(|s|!s.eq_ignore_ascii_case(owner.as_str().unwrap_or_default()))
+            || allowance["asset"]!=asset["collateral"] || allowance["spender"]!=asset["exchange"]
+            || decimal(&allowance["allowance_atoms"])?<decimal(&allowance["required_atoms"])? { return Err(drift); }
+        let mut seen = std::collections::HashSet::new();
+        let mut last_change = None;
+        for change in business["changes"].as_array().ok_or(Refusal::ApprovalDrift)? {
+            exact(change,&["transaction_hash","log_index","block_hash","block_number","timestamp_seconds","kind",
+                "owner","from","to","asset","direction","amount","unit","fee_atoms","settlement","reflection"])?;
+            let height = change["block_number"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+            let at = change["timestamp_seconds"].as_u64().ok_or(Refusal::ApprovalDrift)?;
+            let tx = change["transaction_hash"].as_str().ok_or(Refusal::ApprovalDrift)?;
+            let key = (at,tx,change["log_index"].as_u64().ok_or(Refusal::ApprovalDrift)?);
+            let incoming = change["to"]==allowance["owner"];
+            if change["owner"]!=allowance["owner"] || incoming==(change["from"]==change["owner"])
+                || change["direction"]!=if incoming {"IN"} else {"OUT"} || change["asset"]!=asset["collateral"]
+                || change["kind"]!="TRANSFER" || change["settlement"]!="SUCCESS" || change["unit"]!="USDT_ATOMS_18"
+                || change["reflection"]!="RECEIPT_AND_BALANCE_DELTA" || change["fee_atoms"]!="0" || decimal(&change["amount"])?.is_zero()
+                || height==0 || block["number"].as_u64().and_then(|n|n.checked_sub(height)).is_none_or(|gap|
+                    gap>=96 && (evidence["phase"]=="OBSERVATION" || proof.first_changes.as_ref()!=Some(&business["changes"])))
+                || at>stamp || at<=proof.last_observed.timestamp().max(0) as u64
+                || (height==block["number"] && (change["block_hash"]!=block["hash"] || at!=stamp))
+                || ["from","to"].iter().any(|&k|change[k].as_str().and_then(|v|v.parse::<alloy_primitives::Address>().ok()).is_none_or(|v|v.is_zero()))
+                || ["transaction_hash","block_hash"].iter().any(|&k|change[k].as_str().and_then(|v|v.parse::<alloy_primitives::B256>().ok()).is_none_or(|v|v.is_zero()))
+                || !seen.insert(tx) || last_change.is_some_and(|prior|prior>=key) { return Err(drift); }
+            last_change=Some(key);
+        }
+        let rpc = &marks["rpc"];
+        exact(rpc,&["calls","params_sha256","results_sha256"])?;
+        digest(&rpc["params_sha256"])?;
+        digest(&rpc["results_sha256"])?;
+        let calls = rpc["calls"].as_array().ok_or(Refusal::ApprovalDrift)?;
+        let mut finished = vec![None;calls.len()];
+        let mut previous = (0,time);
+        for call in calls {
+            let count = call[1].as_u64().ok_or(Refusal::ApprovalDrift)? as usize;
+            let sent = call[2].as_i64().ok_or(Refusal::ApprovalDrift)?;
+            let done = call[3].as_i64().filter(|&v|v>=0).and_then(|v|sent.checked_add(v)).ok_or(Refusal::ApprovalDrift)?;
+            let ordinal = call[4].as_u64().ok_or(Refusal::ApprovalDrift)? as usize;
+            if call.as_array().is_none_or(|row|row.len()!=5)
+                || !matches!(call[0].as_str(),Some("I"|"B"|"C"|"G"|"T"|"R"))
+                || count<previous.0 || count>requests.len() || sent<previous.1 || done>end
+                || ordinal>=calls.len() || finished[ordinal].replace(done).is_some() { return Err(drift); }
+            previous=(count,sent);
+        }
+        let contributions=&proof.batch["contributions"];
+        let inventory_count=contributions["settled_zero"].as_array().ok_or(Refusal::ApprovalDrift)?.len()
+            + contributions["retired_history_claims"].as_array().ok_or(Refusal::ApprovalDrift)?.len();
+        if calls.last().is_none_or(|row|row[0]!="B" || row[1]!=requests.len() || row[4]!=calls.len()-1)
+            || calls.iter().filter(|row|row[0]=="B").count()<2
+            || calls.iter().filter(|row|row[0]=="C").count()<2*inventory_count
+            || (!seen.is_empty() && (!calls.iter().any(|row|row[0]=="R")
+                || calls.iter().filter(|row|row[0]=="T").count()<2*seen.len()))
+            || !finished.is_sorted() || ["I","B","C","G"].iter().any(|&code| !calls.iter().any(|row|row[0]==code)) {
+            return Err(drift);
+        }
+        let required = ["/orders/matches","/account","/orders","/account/activity","/positions"];
+        let mut next = 0;
+        let mut cursors = std::collections::HashSet::new();
+        for (index,(row,source)) in requests.iter().zip(sources).enumerate() {
+            if row.as_array().is_none_or(|a|a.len()!=5) { return Err(drift); }
+            let endpoint = row[0].as_str().ok_or(Refusal::ApprovalDrift)?;
+            digest(&row[1])?;
+            digest(source)?;
+            let observed = row[2].as_i64().ok_or(Refusal::ApprovalDrift)?;
+            let sent = row[4].as_i64().ok_or(Refusal::ApprovalDrift)?;
+            if sent<time || observed<sent || observed>end { return Err(drift); }
+            time=observed;
+            if index<markets.len()*2 {
+                let id = ids[index/2];
+                let path = if index%2==0 {format!("/markets/{id}")} else {format!("/categories/{}",routes[&id][2].as_str().unwrap())};
+                if endpoint!=path || !row[3].is_null() || row[1]!=sha256_hex(endpoint.as_bytes()) { return Err(drift); }
+            } else {
+                if required.get(next).copied()!=Some(endpoint) { return Err(drift); }
+                if row[3].is_null() { next+=1; cursors.clear(); }
+                else {
+                    digest(&row[3])?;
+                    if endpoint=="/account" || !cursors.insert(&row[3]) { return Err(drift); }
+                }
+            }
+        }
+        if next!=required.len() { return Err(drift); }
+        // Bind each RPC group to the last completed REST page. An extra block
+        // read cannot stand in for a missing validator, allowance or token read.
+        let after = |endpoint:&str| -> Result<Vec<&str>,Refusal> {
+            let count=requests.iter().rposition(|row|row[0]==endpoint).ok_or(Refusal::ApprovalDrift)?+1;
+            calls.iter().filter(|row|row[1]==count).map(|row|row[0].as_str().ok_or(Refusal::ApprovalDrift)).collect()
+        };
+        let chain=after("/orders/matches")?;
+        let balances=after("/account")?;
+        let authorization=after("/orders")?;
+        let positions=after("/positions")?;
+        let route_calls=if route[3]==true {7} else {4};
+        if chain.len()!=2 || !chain.contains(&"I") || !chain.contains(&"B")
+            || balances.len()!=5 || !balances.contains(&"G") || balances.iter().filter(|&&code|code=="C").count()!=4
+            || authorization.len()!=route_calls || authorization.iter().any(|&code|code!="C")
+            || positions.len()<=2*inventory_count || positions[..2*inventory_count].iter().any(|&code|code!="C")
+            || chain.len()+balances.len()+authorization.len()+positions.len()!=calls.len()
+            || (seen.is_empty() && positions.len()!=2*inventory_count+1) {
+            return Err(Refusal::ApprovalDrift);
+        }
+        Ok(())
+    }
+
+    /// Use the same definition at capture and when strictly reopening the first observation.
+    pub(in crate::service::predict_fun::account) fn incident_scope(&self, deployment:&Value, markets:&Value) -> Value {
+        json!({"protocol":"LEGACY","definition":"Predict REST v1 1.0.0",
+            "mode":"predict-account","account":self.safety["account_identity"],"deployment":deployment,
+            "markets":markets,"positions":"includeLost,includeHidden; LEGACY chain inventory checked per Q1 token",
+            "activity":"authenticated after seal through query; not a transfer ledger",
+            "matches":"all signerAddress pages; fee wei by payer and asset; not settlement",
+            "balances":"fixed block USDT atoms 18, signer gas wei, allowance USDT atoms 18"})
+    }
+
+    pub(in crate::service::predict_fun::account) fn incident_unknown(&self) -> Value {
+        json!({"available":"AccountData: no spendable balance; total may not be usable",
+            "frozen":"AccountData: no frozen amount; hidden holds may reduce availability",
+            "late":"H/A: matches and activity have no final watermark; delayed fees, fills or settlement may cause loss",
+            "pending":"AccountData: no pending amount; settlement may change equity",
+            "transfers":"AccountData: no transfer total; bounded receipt checks are not a full ledger"})
+    }
+
     /// Check the newly computed stable S before publishing a receipt or seed facts.
     pub(in crate::service::predict_fun::account) fn check_recovery_facts(&self, business: &Value) -> Result<(), Refusal> {
         let recovery = self.recovery.as_ref().ok_or(Refusal::ApprovalDrift)?;
@@ -847,6 +1139,31 @@ impl ValidatedCurrentTakeover {
             exact(business,&["schema_version","input_sha256","current_takeover_facts_sha256","partition_sha256",
                 "contributions_sha256","incident","visible_sha256","coverage","changes"])?;
             for key in ["partition_sha256","contributions_sha256","visible_sha256","current_takeover_facts_sha256"] { digest(&business[key])?; }
+            let coverage=&business["coverage"];
+            exact(coverage,&["scope","measured","unknown"])?;
+            exact(&coverage["scope"],&["protocol","definition","mode","account","deployment","markets","positions","activity","matches","balances"])?;
+            exact(&coverage["unknown"],&["available","frozen","late","pending","transfers"])?;
+            let measured=&coverage["measured"];
+            exact(measured,&["account_facts_sha256","activity","fees","allowance","open_orders","visible_sha256"])?;
+            let a = &recovery.input["unresolved"][0];
+            if measured["activity"]!=json!([]) && measured["activity"]!=json!([["EXPIRED",recovery_id(&a["market_id"])?,a["token"],a["expires_at"]]]) {
+                return Err(Refusal::ApprovalDrift);
+            }
+            let mut last = None;
+            for fee in measured["fees"].as_array().ok_or(Refusal::ApprovalDrift)? {
+                let index = fee[0].as_u64().filter(|n|*n<50).ok_or(Refusal::ApprovalDrift)?;
+                let part = fee[1].as_u64().ok_or(Refusal::ApprovalDrift)?;
+                if fee.as_array().is_none_or(|v|v.len()!=4) || !matches!(fee[2].as_str(),Some("SHARES"|"COLLATERAL"))
+                    || fee[3]!=decimal(&fee[3])?.to_string() || last.is_some_and(|(i,_)|i>index)
+                    || part!=last.filter(|(i,_)|*i==index).map_or(0,|(_,p)|p+1) { return Err(Refusal::ApprovalDrift); }
+                last = Some((index,part));
+            }
+            exact(&measured["allowance"],&["owner","asset","spender","required_atoms","allowance_atoms"])?;
+            if coverage["scope"]!=self.incident_scope(&coverage["scope"]["deployment"],&coverage["scope"]["markets"])
+                || coverage["unknown"]!=self.incident_unknown()
+                || measured["open_orders"]!=json!([])
+                || measured["visible_sha256"]!=business["visible_sha256"] || measured["account_facts_sha256"]!=business["current_takeover_facts_sha256"]
+                || measured["allowance"]["required_atoms"]!=self.safety["read_approval"]["budget_atoms"] { return Err(Refusal::ApprovalDrift); }
             if business["schema_version"]!="btc5m-unknown-recovery-business/2" || !business["changes"].is_array()
                 || business["coverage"].as_object().is_none_or(|v|v.is_empty())
                 || business["incident"]!=json!({"constraints_sha256":recovery_sha(&recovery.input["unresolved"][0])?,

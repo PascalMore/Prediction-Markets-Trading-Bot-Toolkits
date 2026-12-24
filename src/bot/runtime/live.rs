@@ -671,9 +671,21 @@ pub(super) fn release_not_submitted(
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(super) static SEED_PAUSE: Arc<tokio::sync::Notify>;
+    pub(super) static SEED_FAILURE: (&'static str, Arc<std::sync::atomic::AtomicBool>);
+}
+
 /// Seed only from a complete account and reconciled history. Never overwrite
 /// an in-process order's unknown risk with an operator's budget declaration.
 pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
+    struct SeedGuard<F: FnOnce(bool)> { abort: Option<F>, returned: bool }
+    impl<F: FnOnce(bool)> Drop for SeedGuard<F> {
+        fn drop(&mut self) {
+            if let Some(abort) = self.abort.take() { abort(self.returned); }
+        }
+    }
     let lane = broker.live_operation_lane();
     let _operation = match lane.as_ref() { Some(lane) => Some(lane.lock().await), None => None };
     let venue = broker
@@ -688,6 +700,7 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         .identity
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("ACCOUNT_MISMATCH"))?;
+    let mut guard = SeedGuard { abort: None, returned: false };
     let result = async {
         if broker.state.lock().live.baseline.is_some() {
             if broker
@@ -705,10 +718,49 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         let history_scope = broker.controlled.as_ref().and_then(|controlled|
             broker.state.lock().live.controlled.as_ref()
                 .map(|run| (controlled.run_id.clone(), run.options.risk_window_id.clone())));
-        if let Some((run, window)) = &history_scope {
+        let restart_approval = broker.state.lock().live.controlled.as_ref()
+            .and_then(|run| run.options.restart_approval.clone());
+        let incident = restart_approval.as_ref().is_some_and(|approval| approval.incident_seed());
+        if incident {
+            let (run, window) = history_scope.clone().ok_or_else(|| anyhow::anyhow!("STARTUP_SCOPE"))?;
+            let held = _operation.as_ref().ok_or_else(|| anyhow::anyhow!("STARTUP_SCOPE"))?;
+            let gate = super::live_control::prepare_crossing(&broker.state,true)?;
+            let state = broker.state.lock();
+            let active = state.live.controlled.as_ref().ok_or_else(|| anyhow::anyhow!("STARTUP_SCOPE"))?;
+            if !Arc::ptr_eq(&active.operation_lane, lane.as_ref().unwrap()) || active.must_end()
+                || active.options.restart_approval != restart_approval || active.identity != *identity
+                || active.loss_latched || state.entry_stop_reason.is_some() {
+                anyhow::bail!("STARTUP_SCOPE");
+            }
+            let _read_guard = super::live_control::cross(active,gate,super::live_control::Boundary::Read)?;
+            venue.begin_startup_history(&run, &window)?;
+            guard.abort = Some(move |returned: bool| {
+                let mut state = broker.state.lock();
+                let current = state.live.controlled.as_mut().filter(|active| {
+                    active.options.risk_window_id == window && active.identity == *identity
+                });
+                crate::service::predict_fun::PredictFunTrader::abort_seed_history(
+                    venue.as_ref(), &run, &window, held,
+                    current.as_ref().map(|active| active.operation_lane.as_ref()));
+                if !returned {
+                    if let Some(active) = current.filter(|active| {
+                        std::ptr::eq(active.operation_lane.as_ref(), tokio::sync::MutexGuard::mutex(held))
+                    }) { active.stop("RECONCILIATION_REQUIRED", true, chrono::Utc::now()); }
+                }
+            });
+        } else if let Some((run, window)) = &history_scope {
             venue.begin_startup_history(run, window)?;
         }
-        let snapshot = venue.account_snapshot().await?;
+        let (snapshot, seed_anchor) = if incident {
+            let (snapshot, evidence) = crate::service::predict_fun::account::runtime_claims::capture_cash_evidence(
+                None, venue.account_snapshot()).await;
+            let snapshot = snapshot?;
+            let Some(Ok((anchor, None))) = evidence else { anyhow::bail!("R28_SEED_ANCHOR"); };
+            if &anchor.identity != identity || Some(anchor.collateral) != snapshot.collateral_atoms {
+                anyhow::bail!("R28_SEED_ANCHOR");
+            }
+            (snapshot, Some(anchor))
+        } else { (venue.account_snapshot().await?, None) };
         let checked = super::live_control::account_receipt(&broker.state.lock())?;
         let controlled_budget = broker
             .state
@@ -731,8 +783,6 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         // restart leaf holds the one rule: the declared budget plus explained
         // claims, or the approved cash K of this one restart. Any other
         // observed balance is refused before any order.
-        let restart_approval = broker.state.lock().live.controlled.as_ref()
-            .and_then(|run| run.options.restart_approval.clone());
         let opening_cash = crate::service::predict_fun::account::manual_restart_1d6a::seed_cash(
             restart_approval.as_ref(), controlled_budget, identity, &snapshot, claim_cash)?;
         if checked.is_some() && (!snapshot.positions.is_empty()
@@ -755,6 +805,11 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("MISSING_VENUE"))?
             .positions()
             .await?;
+        #[cfg(test)]
+        if let Ok(pause) = SEED_PAUSE.try_with(Arc::clone) {
+            pause.notify_one();
+            std::future::pending::<()>().await;
+        }
         if positions.len() != snapshot.positions.len()
             || positions.iter().any(|position| {
                 !snapshot.positions.iter().any(|(token, amount)| {
@@ -779,10 +834,63 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         if !state.inherited.is_empty() && state.inherited != inherited {
             anyhow::bail!("RECONCILIATION_REQUIRED:INHERITED_CHANGED");
         }
-        state.inherited = inherited;
         if !snapshot.positions_explained {
+            // Ordinary startup still retains verified exposure, never sellable inventory.
+            if !incident { state.inherited = inherited; }
             anyhow::bail!("RECONCILIATION_REQUIRED:UNEXPLAINED_POSITIONS");
         }
+        if incident {
+            let read = super::live_control::prepare_account_read(&state, &snapshot, checked)?
+                .ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
+            let event = super::live_events::prepare_reconciliation(
+                &state, &snapshot, read.0.checked.utc, "STARTUP", true, "NONE")
+                .map_err(anyhow::Error::msg)?.ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
+            drop(state);
+            #[cfg(test)]
+            if let Ok(("flush", hit)) = SEED_FAILURE.try_with(Clone::clone) {
+                hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                anyhow::bail!("OUTPUT_INVALID");
+            }
+            event.flush().map_err(anyhow::Error::msg)?;
+            let gate = super::live_control::prepare_crossing(&broker.state,false)?;
+            let mut state = broker.state.lock();
+            let active = state.live.controlled.as_ref().ok_or_else(|| anyhow::anyhow!("STARTUP_SCOPE"))?;
+            let (run, window) = history_scope.as_ref().unwrap();
+            let now = active.phase1.clock.now()?;
+            if !Arc::ptr_eq(&active.operation_lane, lane.as_ref().unwrap())
+                || active.options.restart_approval != restart_approval || active.identity != *identity
+                || active.options.risk_window_id != *window || active.must_end() || active.loss_latched
+                || active.emitter.output_failed() || active.emitter.is_finished() || active.degraded
+                || now.utc >= active.options.deadline_at || now.elapsed_ms >= active.run_deadline_elapsed_ms
+                || !read.0.matches(&state.live, now) || state.entry_stop_reason.is_some()
+                || state.live.baseline.is_some() || active.account_read.is_some()
+                || !state.live.attempts.is_empty() || !state.live.reservations.is_empty()
+                || !state.live.claims.is_empty() || !state.holdings.is_empty() || !state.resting.is_empty()
+                || !state.inherited.is_empty()
+                || !crate::service::predict_fun::account::manual_restart_1d6a::opening_claim_cash(
+                    opening_cash,claim_cash).is_zero() {
+                anyhow::bail!("RECONCILIATION_REQUIRED:STARTUP_SCOPE");
+            }
+            let _install_guard = super::live_control::cross(active,gate,super::live_control::Boundary::Install)?;
+            #[cfg(test)]
+            let window = match SEED_FAILURE.try_with(Clone::clone) {
+                Ok(("commit", hit)) => {
+                    hit.store(true, std::sync::atomic::Ordering::SeqCst);
+                    "wrong-window"
+                }
+                _ => window.as_str(),
+            };
+            venue.commit_startup_history(run, window, &snapshot)?;
+            guard.abort = None;
+            state.inherited = inherited;
+            state.live.baseline = Some(snapshot);
+            let active = state.live.controlled.as_mut().unwrap();
+            active.seed_anchor = seed_anchor;
+            active.opening_claim_cash = U256::ZERO;
+            super::live_control::install_account_read(&mut state, Some(read));
+            return Ok(());
+        }
+        state.inherited = inherited;
         super::live_control::record_account_read(&mut state, &snapshot, checked)?;
         state.live.baseline = Some(snapshot.clone());
         if let Some(run) = state.live.controlled.as_mut() {
@@ -800,6 +908,8 @@ pub(super) async fn seed_predict(broker: &Broker) -> anyhow::Result<()> {
         Ok(())
     }
     .await;
+    guard.returned = true;
+    drop(guard);
     match &result {
         Ok(()) => gate.record_read_success(identity, "startup"),
         Err(_) => gate.record_read_failure(identity, "startup", "STARTUP_UNPROVEN"),
@@ -1002,6 +1112,12 @@ pub(super) async fn check_runtime_account(
     let result = async {
         let venue = broker.taker.as_ref().ok_or_else(|| anyhow::anyhow!("MISSING_VENUE"))?;
         let (observation, anchor, official) = if controlled {
+            {
+                let gate = super::live_control::prepare_crossing(&broker.state,false)?;
+                let state = broker.state.lock();
+                let run = state.live.controlled.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
+                let _read_guard = super::live_control::cross(run,gate,super::live_control::Boundary::Read)?;
+            }
             let (read, anchor) = claims::read_runtime_batch(broker, venue.as_ref(), &closed).await;
             super::live_control::check_r22_boundary(&mut broker.state.lock())?;
             let Some((observation, closure, official)) = claims::resolve_batch(broker, venue.as_ref(), &closed, &version, read)? else { return Ok(false); };
@@ -1012,6 +1128,7 @@ pub(super) async fn check_runtime_account(
             }, None, None)
         };
         let mut snapshot = observation.snapshot;
+        let mut gate = super::live_control::prepare_crossing(&broker.state,false)?;
         let mut state = broker.state.lock();
         let checked = super::live_control::account_receipt(&state)?;
         let mut observed = snapshot.clone();
@@ -1041,8 +1158,20 @@ pub(super) async fn check_runtime_account(
             .and_then(|()| {
                 let mut commit = || {
                     super::live_control::check_r22_boundary(&mut state)?;
+                    let incident = gate.is_some();
+                    let read = if incident {
+                        let checked = checked.ok_or_else(||anyhow::anyhow!("CONTEXT_MISSING"))?;
+                        claims::preflight_batch(&state,official.as_deref().unwrap_or_default(),&fresh,checked.utc)?;
+                        super::live_control::prepare_account_read(&state,&snapshot,Some(checked))?
+                    } else { None };
+                    let _commit_guard = if let Some(lane) = &lane {
+                        let run = state.live.controlled.as_ref().filter(|run| Arc::ptr_eq(lane,&run.operation_lane))
+                            .ok_or_else(||anyhow::anyhow!("CONTEXT_MISSING"))?;
+                        super::live_control::cross(run,gate.take(),super::live_control::Boundary::Commit)?
+                    } else { None };
                     for market in official.iter().flatten() { events.extend(claims::commit_r22_official(&mut state, market)?); }
-                    super::live_control::record_account_read(&mut state, &snapshot, checked.clone())?;
+                    if incident { super::live_control::install_account_read(&mut state,read); }
+                    else { super::live_control::record_account_read(&mut state,&snapshot,checked)?; }
                     // The account read proves the exact claimed atoms arrived; this
                     // is the one place a claimed payout becomes ledger cash, and the
                     // one place a wait only the missing claim caused can end.

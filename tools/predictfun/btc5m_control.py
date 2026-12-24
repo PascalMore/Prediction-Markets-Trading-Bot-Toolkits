@@ -52,9 +52,9 @@ EFFECTIVE_START_SKEW_SECONDS = 120
 PAPER72_SECONDS = 259_200
 PAPER72_FINAL_BYTES = 1024 * 1024
 PAPER72_BINARY = BOT.parents[4] / "data/reports/2026-11-19-btc5m-live-parity-and-operations/evidence/candidate-v2/polymarket-toolkits"
-LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-09-btc5m-r27-offline-candidate/evidence"
-               / "artifacts/recovery-v3/polymarket-toolkits")
-LIVE_BINARY_SHA256 = "76b1e986ba0f6ef1dfa858ba9472d5c34387b942bc4eea161a1642c9aa10a8d9"
+LIVE_BINARY = (BOT.parents[4] / "data/reports/2026-12-24-btc5m-r28-offline-candidate/evidence"
+               / "artifacts/recovery-expiry-v6c/polymarket-toolkits")
+LIVE_BINARY_SHA256 = "ac354f66e4c704b9103df6d610014b13c12df59792f9b65d9d4aae919b8603a0"
 LIVE_PATHS = (
     "src/service/predict_fun/account/runtime_claims/startup_settlement/batch_redemption.rs",
     "tools/predictfun/btc5m_startup_equity.py", "src/config/startup_observation.rs",
@@ -937,6 +937,21 @@ def supervise(process, evidence, started_at, started_boot, observer=None, *, run
                 observer["receiver"].store.reason("TRANSPORT_SETUP_FAILED")
                 observer_socket = None
 
+    session = _incident_supervision.get()
+
+    def close_writer():
+        if not process.stdin or process.stdin.closed:
+            return
+        if session is None:
+            process.stdin.close()
+            return
+        import fcntl
+        try:
+            fcntl.flock(session.pin, fcntl.LOCK_EX)
+        finally:
+            process.stdin.close()
+        fcntl.flock(session.pin, fcntl.LOCK_UN)
+
     def stop(signum=None, _frame=None, *, reason="OUTPUT_INVALID"):
         nonlocal cleanup_at, final
         if signum is None:
@@ -956,8 +971,7 @@ def supervise(process, evidence, started_at, started_boot, observer=None, *, run
                 facts["output_invalid_origin"] = True
         proposed = boottime() + CLEANUP_SECONDS
         cleanup_at = min(cleanup_at, proposed) if cleanup_at is not None else proposed
-        if process.stdin and not process.stdin.closed:
-            process.stdin.close()
+        close_writer()
         if process.poll() is None:
             process.send_signal(signal.SIGINT)
 
@@ -1025,8 +1039,16 @@ def supervise(process, evidence, started_at, started_boot, observer=None, *, run
         except Exception:
             receiver.store.reason("INVALID_FRAME")
 
+    def check_session():
+        if session is not None and facts['stop_reason'] is None:
+            try:
+                session.check()
+            except Exception:
+                stop(session.requested, reason='CONTROL_CHANNEL')
+
     def acknowledge(raw):
         # No ACK after local stop/deadline, even if persistence itself was slow.
+        check_session()
         elapsed = max(boottime() - started_boot,
                       (datetime.datetime.now(datetime.timezone.utc) - started_at).total_seconds())
         if facts["stop_reason"] is not None or elapsed >= run_seconds:
@@ -1038,8 +1060,9 @@ def supervise(process, evidence, started_at, started_boot, observer=None, *, run
         process.stdin.flush()
 
     try:
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-            old_signals[signum] = signal.signal(signum, stop)
+        if session is None:
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                old_signals[signum] = signal.signal(signum, stop)
         for stream in (process.stdout, process.stderr):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ)
@@ -1047,6 +1070,7 @@ def supervise(process, evidence, started_at, started_boot, observer=None, *, run
         output = nullcontext(None) if live else open(evidence.directory / "events.jsonl", "x", encoding="utf-8")
         with output as events:
             while selector.get_map() or process.poll() is None:
+                check_session()
                 elapsed = max(boottime() - started_boot,
                               (datetime.datetime.now(datetime.timezone.utc) - started_at).total_seconds())
                 if not deadline_sent and elapsed >= run_seconds and cleanup_at is None:
@@ -1188,8 +1212,7 @@ def supervise(process, evidence, started_at, started_boot, observer=None, *, run
     except BaseException:
         stop()
     finally:
-        if process.stdin and not process.stdin.closed:
-            process.stdin.close()
+        close_writer()
         if process.poll() is None:
             process.send_signal(signal.SIGINT)
         cleanup_at = cleanup_at if cleanup_at is not None else boottime() + CLEANUP_SECONDS
@@ -2064,6 +2087,13 @@ def finish_live_evidence(store: Any, facts: dict[str, Any], final: dict[str, Any
     store.finish(ended)
 
 
+from contextvars import ContextVar
+
+# A single in-process dispatch, never serialized into the environment or CLI.
+_incident_handoff: ContextVar[tuple | None] = ContextVar('incident_handoff', default=None)
+_incident_supervision: ContextVar[Any] = ContextVar('incident_supervision', default=None)
+
+
 def validate_live_start(
     args: argparse.Namespace, data: dict[str, Any], *, entry_utc: datetime.datetime,
     entry_boot: float, identity: dict[str, Any],
@@ -2080,7 +2110,7 @@ def validate_live_start(
         effective_start = deadline - datetime.timedelta(seconds=frozen["duration"])
     approval = data.get("manual_restart_1d6a", {})
     current = (equity.classify_public_run(data) == "FINAL"
-               and approval.get("schema_version") in ("btc5m-manual-restart/3", "btc5m-manual-restart/4"))
+               and approval.get("schema_version") in equity.FINAL_SCHEMAS[1:])
     if not current:
         if frozen is not None and abs((entry_utc - effective_start).total_seconds()) > EFFECTIVE_START_SKEW_SECONDS:
             raise Refused("CONTROLLED_MODE", "args", "DEADLINE")
@@ -2094,7 +2124,7 @@ def validate_live_start(
             live._scalar(value, "hash")
         except live.LiveInvalid:
             raise Refused("CONTROLLED_MODE", "args", "BAD_ARGUMENTS") from None
-    if approval.get("schema_version") in ("btc5m-manual-restart/2", "btc5m-manual-restart/3", "btc5m-manual-restart/4"):
+    if approval.get("schema_version") in equity.FINAL_SCHEMAS:
         try:
             corrected_boot = equity.bind_controller(data, run=args.run_id, window=args.risk_window_id,
                 authorization=args.authorization_ref, mode=args.operations_mode, deadline=deadline,
@@ -2166,10 +2196,41 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
             raise Refused("CONTROLLED_MODE", "paths", "LIVE_CONTEXT_PATH")
         if directory.exists() or directory.is_symlink():
             raise Refused("DUPLICATE_RUN", "evidence", "DUPLICATE_RUN")
-        lock = guard.AccountLock(started["account_identity"], args.mode).acquire()
-        guard.arm_live_guard(lock, context)
+        import fcntl
+        recheck: Any = None
+        digest = None
+        handoff = _incident_handoff.get()
+        incident = data.get('manual_restart_1d6a',{}).get('schema_version')=='btc5m-manual-restart/5'
+        if incident != (handoff is not None):
+            raise Refused('RESTART_APPROVAL_REQUIRED','config','LIVE_CONTEXT')
+        if handoff is not None:
+            held,digest,recheck = handoff
+            _incident_handoff.set(None)
+            if (not isinstance(held,guard.AccountLock) or held.unsigned or held.descriptor is None
+                    or held.scope!=guard.scope_id(started['account_identity']) or args.mode!=MODE_SIGNED_FUTURE_LIVE
+                    or digest!=activation['candidate_digest'] or digest!=context['candidate_digest']
+                    or identity!=public_identity(environment,live=True)):
+                raise Refused('RESTART_APPROVAL_DRIFT','config','LIVE_CONTEXT')
+            recheck()
+            lock=held
+            recheck.taken = True
+        else:
+            lock = guard.AccountLock(started["account_identity"], args.mode).acquire()
+        armed = guard.arm_live_guard(lock, context)
+        if incident:
+            if (not isinstance(armed, dict) or armed.get('state') != 'ARMED'
+                    or armed.get('_id') != lock.scope or armed.get('run_id') != args.run_id
+                    or armed.get('candidate_digest') != digest
+                    or armed.get('risk_window_id') != args.risk_window_id
+                    or armed.get('authorization_ref') != args.authorization_ref):
+                raise Refused('RESTART_APPROVAL_DRIFT','guard','LIVE_CONTEXT')
+            recheck(armed)
         root.mkdir(parents=True, exist_ok=True)
+        if incident:
+            recheck(armed)
         store = live.LiveEventStore(directory, started, data, context)
+        if incident:
+            recheck(armed, {'started.json': started, 'public-config.json': data, 'live-context.json': context})
         from btc5m_pre_send_exit_recovery import ChildExitCapture
         capture = ChildExitCapture()
         # All actual trading-secret reads follow the persistent barrier and durable metadata.
@@ -2179,11 +2240,31 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
                (datetime.datetime.now(datetime.timezone.utc) - started_at).total_seconds()) >= seconds:
             facts["stop_reason"] = "DEADLINE"
         else:
+            if incident:
+                import fcntl
+                recheck(armed)
+                fcntl.flock(recheck.pin, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                recheck.check()
             process = popen(command, cwd=BOT, env=child_env, shell=False, close_fds=True,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             pass_fds=())
-            facts, final = supervise(process, store, started_at, started_boot,
-                                     run_seconds=seconds, capture=capture)
+            if incident:
+                try:
+                    import stat
+                    if not stat.S_ISFIFO(os.fstat(process.stdin.fileno()).st_mode):
+                        raise ValueError('CONTROL_CHANNEL')
+                    recheck(armed)
+                except Exception:
+                    recheck.request(signal.SIGINT, None)
+                    process.stdin.close()
+                finally:
+                    fcntl.flock(recheck.pin, fcntl.LOCK_UN)
+            token = _incident_supervision.set(recheck if incident else None)
+            try:
+                facts, final = supervise(process, store, started_at, started_boot,
+                                         run_seconds=seconds, capture=capture)
+            finally:
+                _incident_supervision.reset(token)
     except Refused:
         raise
     except guard.GuardRefused as error:

@@ -331,6 +331,43 @@ struct ApiCategory {
     tags: Vec<ApiTag>,
 }
 
+/// The protocols of other categories (including tags) are not evidence for this market.
+#[derive(Deserialize)]
+struct IncidentCategory {
+    id: i64,
+    slug: String,
+    protocol: Option<String>,
+    #[serde(flatten)]
+    event: ApiEvent,
+}
+
+fn incident_page<T: DeserializeOwned>(text: &str, path: &str, sent:i64) -> Result<Envelope<T>> {
+    let raw = crate::config::run_parameters::strict_value(text)?;
+    if raw["success"] != true { anyhow::bail!("FACT_INCOMPLETE:R28_RESPONSE_STATUS"); }
+    if path == "/account" && raw["data"].as_object().is_none_or(|account| account.keys().any(|k|
+        !matches!(k.as_str(),"name"|"address"|"imageUrl"|"referral"|"points"))) {
+        anyhow::bail!("FACT_INCOMPLETE:R28_ACCOUNT_DEFINITION_DRIFT");
+    }
+    if !path.starts_with("/orders/matches?") && !raw["cursor"].is_null()
+        && (!path.contains('?') || raw["cursor"].as_str().is_none_or(|s| s.is_empty() || s.len()>1024)) {
+        anyhow::bail!("FACT_INCOMPLETE:R28_INVALID_CURSOR");
+    }
+    if path.contains('?') && raw["data"].as_array().is_none_or(|rows|rows.len()>100) {
+        anyhow::bail!("FACT_INCOMPLETE:R28_PAGE_SIZE");
+    }
+    let page: Envelope<T> = serde_json::from_value(raw)?;
+    account::runtime_claims::record_page(path, text, page.cursor.as_deref(),sent);
+    Ok(page)
+}
+
+impl PredictFunTrader {
+    async fn incident_get<T: DeserializeOwned>(&self, path: &str) -> Result<Envelope<T>> {
+        let sent = chrono::Utc::now().timestamp_millis();
+        let text = self.authed_text(Method::GET, path, None, ReplayPolicy::ReadOnceRefresh).await?;
+        incident_page(&text, path, sent)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct ApiTag {
     name: String,
@@ -899,15 +936,42 @@ pub(crate) fn settlement_read_error(error: anyhow::Error) -> anyhow::Error {
 impl PredictFunClient {
     /// Shared decoding/binding; only authoritative settlement requires the category.
     async fn read_market(&self, id: u64, settlement: bool) -> Result<TradableMarket> {
-        let market = self.get::<ApiMarket>(&format!("/markets/{id}")).await?.data;
+        Ok(self.market_response(id, settlement, false).await?.1)
+    }
+
+    async fn market_response(&self, id: u64, settlement: bool, incident: bool) -> Result<(ApiMarket, TradableMarket)> {
+        let path = format!("/markets/{id}");
+        let market = if incident {
+            let sent = chrono::Utc::now().timestamp_millis();
+            let text = self.request_text(Method::GET, &path, None, None).await?;
+            incident_page::<ApiMarket>(&text, &path, sent)?.data
+        } else { self.get::<ApiMarket>(&path).await?.data };
         let same_binding = self.markets.read().values().filter(|known| known.id == market.id)
             .all(|known| known.outcomes.len() == 2 && market.outcomes.len() == 2
                 && known.outcomes.iter().zip(&market.outcomes)
                     .all(|(old, fresh)| old.on_chain_id == fresh.on_chain_id));
         if !same_binding { anyhow::bail!("FACT_INCOMPLETE:MARKET_TOKEN_IDENTITY"); }
-        self.remember_market(&market);
+        if !incident { self.remember_market(&market); }
         let slug = market.category_slug.clone().unwrap_or_default();
-        let event = if slug.is_empty() { None } else {
+        let event = if incident {
+            let invalid = || crate::service::venue::VenueError::new(
+                crate::service::venue::VenueErrorCode::FactIncomplete, "CATEGORY", "R28_CATEGORY_PROTOCOL");
+            if market.id != id || slug.is_empty() || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+                return Err(invalid().into());
+            }
+            let path = format!("/categories/{slug}");
+            let sent = chrono::Utc::now().timestamp_millis();
+            let text = self.request_text(Method::GET, &path, None, None).await
+                .map_err(|e| request::account_read_error(e, "SETTLEMENT_CATEGORY"))?;
+            let category = incident_page::<IncidentCategory>(&text, &path,sent).map_err(|_| invalid())?.data;
+            if category.id <= 0 || category.slug != slug || category.protocol.as_deref() != Some("LEGACY")
+                || category.event.markets.iter().filter(|row| row["id"] == id).count() != 1
+                || category.event.markets.iter().any(|row| row["id"].as_i64().is_none() || row["categorySlug"] != slug) {
+                return Err(invalid().into());
+            }
+            account::runtime_claims::record_category(&slug, category.id)?;
+            Some(category.event)
+        } else if slug.is_empty() { None } else {
             match self.get::<ApiEvent>(&format!("/categories/{slug}")).await {
                 Ok(event) => Some(event.data),
                 Err(error) if settlement => {
@@ -921,7 +985,8 @@ impl PredictFunClient {
             }
         };
         if settlement { account::runtime_claims::project_native_market(id, &market); }
-        Ok(tradable(&market, event.as_ref(), chrono::Utc::now()))
+        let projection = tradable(&market, event.as_ref(), chrono::Utc::now());
+        Ok((market, projection))
     }
 }
 

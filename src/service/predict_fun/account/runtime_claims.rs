@@ -4,6 +4,9 @@ use super::*;
 pub(in crate::service::predict_fun::account) mod startup_settlement;
 pub(in crate::service::predict_fun::account) mod current_takeover;
 #[cfg(test)]
+#[path = "../../../bin/btc5m_reconcile.rs"]
+mod native_reader;
+#[cfg(test)]
 pub(crate) use startup_settlement::{b25_entry_fixture, b25_fault_trader};
 #[cfg(test)]
 pub(crate) use startup_settlement::{d25_entry_fixture, d25_fault_trader};
@@ -11,6 +14,252 @@ use crate::service::venue::{Accounting, BoundClaimEvidence, ExecutionSnapshot, O
     RuntimeAccountObservation, RuntimeClaimInventory};
 use crate::models::Side;
 use std::{cell::RefCell, future::Future};
+
+// One local scope for the whole read, including pages before the account RPCs.
+// Keep raw replies, credentials and opaque cursor values out of the receipt.
+#[derive(Default)]
+struct IncidentPages {
+    requests: Vec<Value>,
+    sources: Vec<String>,
+    categories: BTreeMap<String, i64>,
+    calls: Vec<Value>,
+    params: Vec<String>,
+    results: Vec<String>,
+}
+
+tokio::task_local! { static PAGES: RefCell<IncidentPages>; }
+
+pub(in crate::service::predict_fun) fn record_page(path: &str, text: &str, cursor: Option<&str>, sent:i64) {
+    use super::manual_restart_1d6a::sha256_hex;
+    let _ = PAGES.try_with(|slot| {
+        let mut pages = slot.borrow_mut();
+        let endpoint = path.split('?').next().unwrap_or(path);
+        pages.requests.push(json!([endpoint,sha256_hex(path.as_bytes()),
+            chrono::Utc::now().timestamp_millis(),cursor.map(|s|sha256_hex(s.as_bytes())),sent]));
+        pages.sources.push(sha256_hex(text.as_bytes()));
+    });
+}
+
+pub(in crate::service::predict_fun) fn record_category(slug: &str, id: i64) -> anyhow::Result<()> {
+    let previous = PAGES.try_with(|slot| slot.borrow_mut().categories.insert(slug.to_owned(),id)).ok().flatten();
+    if previous.is_some_and(|old| old != id) { anyhow::bail!("FACT_INCOMPLETE:R28_CATEGORY_DRIFT"); }
+    Ok(())
+}
+
+fn activity_error(reason: &'static str) -> VenueError {
+    VenueError::new(VenueErrorCode::FactIncomplete, "ACTIVITY", reason)
+}
+
+// LEGACY has no activity order id. Match the exact signed ratio, never the
+// average/executed price. Do not round a non-integral limit into a match.
+fn signed_terms(bound:&super::super::fills::BoundOrder, side:Side) -> Result<(U256,U256),VenueError> {
+    let (cash,shares)=if side==Side::Buy { (bound.maker_amount,bound.taker_amount) }
+        else { (bound.taker_amount,bound.maker_amount) };
+    if shares!=bound.requested || cash.is_zero() || cash>shares {
+        return Err(mismatch("R28_BOUND"));
+    }
+    Ok((cash,shares))
+}
+
+#[derive(Default)]
+struct ActivityOrders {
+    created: HashSet<String>,
+    cancelled: HashSet<String>,
+    matched: HashSet<String>,
+}
+
+impl ActivityOrders {
+    fn check(&mut self,trader:&PredictFunTrader,history:&startup_history::HistoryRead,
+        event:&Value,id:u64,token:&str,stamp:i64,start:i64) -> Result<(),VenueError> {
+        use super::super::fills::{FeeFact,FeeKind,leg_fingerprint};
+        use alloy_primitives::U512;
+        let unknown=||activity_error("R28_ACTIVITY_UNATTRIBUTED");
+        let conflict=||activity_error("R28_ACTIVITY_CONFLICT");
+        let state=||activity_error("R28_ACTIVITY_STATE");
+        let name=event["name"].as_str().ok_or_else(unknown)?;
+        let order=&event["order"];
+        if !matches!(name,"CREATE"|"CANCEL"|"MATCH_SUCCESS") || stamp<start { return Err(unknown()); }
+        if order.as_object().is_none_or(|o|o.keys().any(|k|!matches!(k.as_str(),"quoteType"|"amount"|"price"|"fee")))
+            || name!="MATCH_SUCCESS" && (order.get("fee").is_some() || ["transactionHash","priceExecuted","amountFilled"]
+                .iter().any(|k|event.get(*k).is_some())) { return Err(conflict()); }
+        let limit=order["price"].as_str().and_then(|s|s.parse::<U256>().ok())
+            .filter(|p|order["price"]==p.to_string()).ok_or_else(||activity_error("R28_ACTIVITY_LIMIT"))?;
+        let mut candidate=None;
+        let mut wrong_limit=false;
+        let orders=trader.bound_orders.read();
+        let account=trader.identity();
+        for (hash,legs) in &history.live {
+            let bound=orders.get(hash).ok_or_else(unknown)?;
+            let record=bound.handle.lock();
+            let identity=&record.identity;
+            if bound.market.id!=id || identity.token_id!=token || order["amount"]!=bound.requested.to_string()
+                || order["quoteType"]!=if identity.side==Side::Buy {"Bid"} else {"Ask"} { continue; }
+            let (cash,shares)=signed_terms(bound,identity.side)?;
+            if U512::from(limit)*U512::from(shares)!=U512::from(cash)*U512::from(crate::service::predict_fun::WEI) {
+                wrong_limit=true;
+                continue;
+            }
+            if identity.account!=account || identity.market_id!=id || identity.signed_hash.as_ref()!=Some(hash)
+                || identity.local_attempt_id==0 || identity.venue_order_id.as_deref().is_none_or(str::is_empty)
+                || record.request_gross_atoms!=shares || record.submission!=crate::service::venue::Submission::Accepted
+                || !matches!(record.phase,AttemptPhase::Submitted|AttemptPhase::Closed)
+                || stamp.div_euclid(1000)>=bound.expiration { return Err(state()); }
+            if candidate.replace((hash,legs,record.phase==AttemptPhase::Closed,shares)).is_some() {
+                return Err(activity_error("R28_ACTIVITY_AMBIGUOUS"));
+            }
+        }
+        let (hash,legs,closed,shares)=candidate.ok_or_else(||if wrong_limit {
+            activity_error("R28_ACTIVITY_LIMIT")
+        } else { unknown() })?;
+        // Events are newest first. A cancellation is only corroboration of an
+        // independently closed remainder; it never closes a live order here.
+        if self.created.contains(hash) { return Err(conflict()); }
+        if name!="MATCH_SUCCESS" {
+            let mut remaining=shares;
+            for leg in legs {
+                let executed=chrono::DateTime::parse_from_rfc3339(&leg.executed_at).map_err(|_|state())?.timestamp_millis();
+                if (name=="CREATE" && executed<stamp) || (name=="CANCEL" && executed>stamp) { return Err(state()); }
+                remaining=remaining.checked_sub(leg.q_atoms).ok_or_else(conflict)?;
+            }
+            if name=="CREATE" { self.created.insert(hash.clone()); }
+            else if !closed || remaining.is_zero() { return Err(state()); }
+            else if !self.cancelled.insert(hash.clone()) { return Err(conflict()); }
+            return Ok(());
+        }
+        let mut matches=legs.iter().filter(|leg|leg.order_hash==*hash && leg.token_id==token
+            && leg.tx_hash.is_some() && leg.tx_hash.as_deref()==event["transactionHash"].as_str()
+            && order["quoteType"]==leg.quote_type && event["amountFilled"]==leg.q_atoms.to_string()
+            && event["priceExecuted"]==leg.p_atoms.to_string());
+        let leg=matches.next().ok_or_else(unknown)?;
+        let FeeFact::Known { amount,kind }=leg.fee else { return Err(activity_error("R28_LEG_FEE")) };
+        if matches.next().is_some() || !self.matched.insert(leg_fingerprint(leg))
+            || order.get("fee").is_some_and(|fee|fee.as_object().is_none_or(|f|f.len()!=2)
+                || fee["amount"]!=amount.to_string() || fee["type"]!=if kind==FeeKind::Shares {"SHARES"} else {"COLLATERAL"}) {
+            return Err(conflict());
+        }
+        Ok(())
+    }
+}
+
+impl PredictFunTrader {
+    /// Preserve request order separately from join! completion order. RPC exposes
+    /// decoded results, not the transport envelope. No raw payload leaves the slot.
+    pub(super) async fn evidence_rpc(&self, method:&str, params:Value) -> Result<Value,VenueError> {
+        use super::manual_restart_1d6a::sha256_hex;
+        let index = PAGES.try_with(|scope| {
+            let mut pages = scope.borrow_mut();
+            let index = pages.calls.len();
+            let rest = pages.requests.len();
+            let code = match method {
+                "eth_chainId"=>"I", "eth_getBlockByNumber"=>"B", "eth_getBalance"=>"G",
+                "eth_call"=>"C", "eth_getBlockReceipts"=>"R", "eth_getTransactionReceipt"=>"T", _=>"?",
+            };
+            pages.calls.push(json!([code,rest,chrono::Utc::now().timestamp_millis()]));
+            pages.params.push(sha256_hex(params.to_string().as_bytes()));
+            index
+        });
+        let reply = self.rpc(method,params).await?;
+        if let Ok(index) = index {
+            PAGES.with(|scope| {
+                let mut pages = scope.borrow_mut();
+                let completed = pages.results.len();
+                let row = &mut pages.calls[index];
+                let elapsed = chrono::Utc::now().timestamp_millis()-row[2].as_i64().unwrap();
+                row.as_array_mut().unwrap().extend([json!(elapsed),json!(completed)]);
+                pages.results.push(sha256_hex(reply.to_string().as_bytes()));
+            });
+        }
+        Ok(reply)
+    }
+
+    /// An activity is not a settlement. Without attribution, never classify it as cleared.
+    async fn incident_activity(&self, history: &startup_history::HistoryRead,
+        redemptions: &mut BTreeMap<String,(u64,B256)>) -> anyhow::Result<(Value,Value)> {
+        let proof = history.incident.as_ref().ok_or_else(|| read_error("R28_PARTITION_MISSING"))?;
+        let lower = proof.last_observed.timestamp_millis() - 1;
+        let upper = chrono::Utc::now().timestamp_millis() + 1;
+        let mut previous = upper;
+        let mut expiry = Vec::new();
+        let mut orders=ActivityOrders::default();
+        let invalid = activity_error;
+        let mut located=BTreeMap::new();
+        let request=current_takeover::context_request(self);
+        let start=request.as_ref().and_then(|r|r.incident_final()).and_then(|v|v["started_at"].as_str())
+            .and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()).map(|t|t.timestamp_millis());
+        if lower >= upper { return Err(invalid("R28_ACTIVITY_INTERVAL").into()); }
+        let mut seen = std::collections::HashSet::new();
+        let mut after: Option<String> = None;
+        for _ in 0..super::super::fills::MAX_PAGES {
+            let mut path = format!("/account/activity?first=100&occurredAfter={lower}&occurredBefore={upper}");
+            if let Some(cursor) = &after {
+                path.push_str("&after=");
+                path.extend(url::form_urlencoded::byte_serialize(cursor.as_bytes()));
+            }
+            let page = self.incident_get::<Vec<Value>>(&path).await
+                .map_err(|error| super::super::request::account_read_error(error,"ACTIVITY"))?;
+            if page.data.len()>100 { return Err(invalid("R28_ACTIVITY_PAGE_SIZE").into()); }
+            for event in &page.data {
+                if !matches!(event["name"].as_str(),Some("CREATE"|"MATCH_SUCCESS"|"CANCEL"|"INVALIDATE"|
+                    "NO_MARKET_MATCH"|"EXPIRED"|"REJECTED_POST_ONLY"|"CONVERT"|"MERGE"|"SPLIT"|"REDEEM"|"REFUND"))
+                    || event["createdAt"].as_str().is_none_or(str::is_empty)
+                    || event["market"]["id"].as_i64().is_none()
+                    || event["market"]["categorySlug"].as_str().is_none_or(str::is_empty) {
+                    return Err(invalid("R28_ACTIVITY_SCHEMA").into());
+                }
+                let stamp = chrono::DateTime::parse_from_rfc3339(event["createdAt"].as_str().unwrap())
+                    .map_err(|_|invalid("R28_ACTIVITY_TIME"))?.timestamp_millis();
+                if stamp<=lower || stamp>=upper || stamp>previous { return Err(invalid("R28_ACTIVITY_INTERVAL").into()); }
+                previous = stamp;
+                let id = event["market"]["id"].as_u64().ok_or_else(||invalid("R28_ACTIVITY_MARKET"))?;
+                let (market,_,_) = history.markets.get(&id).ok_or_else(||invalid("R28_ACTIVITY_MARKET"))?;
+                let token = event["outcome"]["onChainId"].as_str().ok_or_else(||invalid("R28_ACTIVITY_TOKEN"))?;
+                if market.category_slug.as_deref()!=event["market"]["categorySlug"].as_str()
+                    || event["market"].get("protocol").is_some_and(|v|v!="LEGACY")
+                    || event["market"].get("isNegRisk").is_some_and(|v|*v!=market.is_neg_risk)
+                    || event["market"].get("isYieldBearing").is_some_and(|v|*v!=market.is_yield_bearing)
+                    || event["market"].get("conditionId").is_some_and(|v|*v!=json!(market.condition_id))
+                    || event["market"].get("outcomes").is_some_and(|v|v.as_array().is_none_or(|rows|
+                        !rows.iter().map(|r|r["onChainId"].as_str()).eq(market.outcomes.iter().map(|o|Some(o.on_chain_id.as_str())))))
+                    || !market.outcomes.iter().any(|outcome|outcome.on_chain_id==token)
+                    || event.as_object().unwrap().keys().any(|k|!matches!(k.as_str(),"name"|"createdAt"|"market"|
+                        "outcome"|"transactionHash"|"amountFilled"|"priceExecuted"|"order")) {
+                    return Err(invalid("R28_ACTIVITY_MARKET").into());
+                }
+                // A terminal, non-monetary clue for this exact object and expiry
+                // instant is not an order identifier or evidence of zero fills.
+                let a = &proof.batch["A"];
+                if event["name"]=="EXPIRED" && event["createdAt"]==a["expires_at"] && a["token"]==token
+                    && a["market_id"]==id.to_string() && expiry.is_empty()
+                    && ["order","transactionHash","amountFilled","priceExecuted"].iter().all(|k|event.get(*k).is_none()) {
+                    expiry.push(json!(["EXPIRED",id,token,event["createdAt"]]));
+                    continue;
+                }
+                if event["name"]=="REDEEM" {
+                    // A locator, never a payment. The live read proves the burn and credit.
+                    let tx = event["transactionHash"].as_str().and_then(|s|s.parse::<B256>().ok())
+                        .filter(|tx|!tx.is_zero()).ok_or_else(||invalid("R28_REDEEM_TX"))?;
+                    if ["order","amountFilled","priceExecuted"].iter().any(|k|event.get(*k).is_some())
+                        || !history.live.keys().any(|hash|self.bound_orders.read().get(hash).is_some_and(|bound|
+                            bound.market.id==id && bound.handle.lock().identity.token_id==token))
+                        || start.is_none_or(|first|stamp<first) || located.insert(token.to_owned(),(id,tx)).is_some() {
+                        return Err(invalid("R28_REDEEM_OWNER").into());
+                    }
+                    continue;
+                }
+                orders.check(self,history,event,id,token,stamp,start.ok_or_else(||invalid("R28_ACTIVITY_UNATTRIBUTED"))?)?;
+            }
+            let Some(next) = page.cursor else {
+                *redemptions=located;
+                return Ok((json!({"occurredAfter":lower,"occurredBefore":upper}),Value::Array(expiry)));
+            };
+            if next.is_empty() || next.len()>1024 || !seen.insert(next.clone()) {
+                return Err(invalid("R28_ACTIVITY_CURSOR").into());
+            }
+            after = Some(next);
+        }
+        Err(invalid("R28_ACTIVITY_PAGE_CAP").into())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FillCashLeg {
@@ -62,7 +311,10 @@ pub(super) fn observe_fill_receipt(receipt: &Value, identity: &OrderIdentity,
         let mut read = slot.borrow_mut();
         if let Some(legs) = &mut read.receipts {
             match project_fill_receipt(receipt, identity, route, token, expected) {
-                Some(leg) => legs.push(leg),
+                Some(leg) => {
+                    remember_incident_receipt(&leg, receipt);
+                    legs.push(leg);
+                }
                 None => read.receipts = None,
             }
         }
@@ -265,14 +517,438 @@ fn check_receipt_identity(raw: &Value, header: &CashHeader, index: usize) -> Pro
     Ok(())
 }
 
+/// One fenced read only. Closed orders carry no payment authority.
+tokio::task_local! {
+    pub(crate) static INCIDENT_LEFT: Option<CashAnchor>;
+    static INCIDENT_RECEIPTS: RefCell<Vec<(FillCashLeg, Value)>>;
+}
+
+// Only the strict projections made by this read may explain its owner transfers.
+fn remember_incident_receipt(leg: &FillCashLeg, receipt: &Value) {
+    let _ = INCIDENT_RECEIPTS.try_with(|rows| {
+        rows.borrow_mut().push((leg.clone(), receipt.clone()));
+    });
+}
+
+struct IncidentCash {
+    incoming: U256,
+    outgoing: U256,
+    payments: BTreeMap<String,FillCashLeg>,
+}
+
+impl IncidentCash {
+    fn new(incoming: U256, outgoing: U256) -> Self {
+        Self { incoming, outgoing, payments:BTreeMap::new() }
+    }
+
+    fn credit(&mut self, token:&str, leg:FillCashLeg) -> Result<(),VenueError> {
+        if !leg.incoming || leg.atoms.is_zero() || self.payments.contains_key(token)
+            || self.payments.values().any(|paid|paid.tx==leg.tx) {
+            return Err(mismatch("R28_DUPLICATE_PAYOUT"));
+        }
+        self.incoming=self.incoming.checked_add(leg.atoms).ok_or_else(||mismatch("R28_FILL_OVERFLOW"))?;
+        self.payments.insert(token.to_owned(),leg);
+        Ok(())
+    }
+
+    fn reconcile(&self,cash:U256) -> Result<(),VenueError> {
+        if cash.checked_add(self.outgoing)!=Some(self.incoming) { return Err(mismatch("R28_LIVE_CASH")); }
+        Ok(())
+    }
+
+    // R22 proves (left, right]; cumulative activity can also contain earlier payments.
+    fn check_segment(&self,left:&CashAnchor,target:&CashTarget,proof:&CashProof) -> Result<(),VenueError> {
+        let expected=self.payments.get(&target.token.to_string())
+            .filter(|leg|leg.block_number>U256::from(left.number));
+        if proof.payout.as_ref()!=expected || expected.is_some_and(|leg|leg.atoms!=target.payout) {
+            return Err(mismatch("R28_CLAIM_SEGMENT"));
+        }
+        Ok(())
+    }
+}
+
 impl ChainRead<'_> {
+    async fn incident_redemption(&self, tx:B256, target:&CashTarget, start:U256, cash:U256) -> ProofResult<FillCashLeg> {
+        let raw=self.trader.evidence_rpc("eth_getTransactionReceipt",json!([tx])).await?;
+        let height=number(&raw["blockNumber"])?;
+        let anchor=self.cash_anchor(cash)?;
+        if anchor.identity.chain_id!=56 || height>anchor.number || tx.is_zero() {
+            return Err(Conflict("R28_REDEEM_BLOCK"));
+        }
+        let block=self.trader.evidence_rpc("eth_getBlockByNumber",json!([format!("{height:#x}"),false])).await?;
+        let timestamp=rpc_quantity(&block["timestamp"])?;
+        let header=self.cash_header(height,[&anchor,&anchor]).await?;
+        if timestamp<start || timestamp>anchor.timestamp || number(&block["number"])?!=height
+            || header.hash.is_zero() || field::<B256>(&block["hash"],"HEADER_HASH")?!=header.hash {
+            return Err(Conflict("R28_REDEEM_BLOCK"));
+        }
+        let index=header.txs.iter().position(|hash|*hash==tx).ok_or(Conflict("RECEIPT_IDENTITY"))?;
+        let mut log_count=0;
+        charge_logs(&raw,&mut log_count)?;
+        let receipt=parse_receipt(&raw,&header,index)?;
+        if receipt.status!=1 || receipt.logs.windows(2).any(|w|w[0].index>=w[1].index) {
+            return Err(Conflict("R28_REDEEM_RECEIPT"));
+        }
+        let transaction=CashTransaction { block_number:height, block_hash:header.hash, tx, receipt };
+        let owner=self.trader.trading_address();
+        let (usdt,ctf,_)=assets(56,false,false);
+        let (index,index_set)=redemption_leg(&transaction,target,owner,usdt,ctf)?
+            .ok_or(Conflict("R28_REDEEM_MISSING"))?;
+        for log in &transaction.receipt.logs {
+            if let Some(transfer)=cash_transfer(log,usdt)? {
+                if (transfer.from==owner || transfer.to==owner) && log.index!=index {
+                    return Err(Conflict("UNATTRIBUTED_CASH"));
+                }
+            }
+        }
+        let collection=self.call(ctf,RedemptionRead::getCollectionIdCall {
+            parentCollectionId:B256::ZERO,conditionId:target.condition,indexSet:index_set }).await?._0;
+        let position=self.call(ctf,RedemptionRead::getPositionIdCall {
+            collateralToken:usdt,collectionId:collection }).await?._0;
+        if position!=target.token || self.cash_header(height,[&anchor,&anchor]).await?.hash!=header.hash {
+            return Err(Conflict("R28_REDEEM_DRIFT"));
+        }
+        let leg = FillCashLeg { tx,log_index:U256::from(index),block_number:U256::from(height),
+            block_hash:header.hash,incoming:true,atoms:target.payout };
+        remember_incident_receipt(&leg, &raw);
+        Ok(leg)
+    }
+
+    async fn check_live_segment(&self, left: &CashAnchor, cash: U256) -> ProofResult<()> {
+        let right = self.cash_anchor(cash)?;
+        let owner = self.trader.trading_address();
+        let (usdt, _, _) = assets(right.identity.chain_id, false, false);
+        let mut expected = HashMap::new();
+        for (leg, raw) in INCIDENT_RECEIPTS.with(|rows| rows.take()) {
+            if leg.block_number > U256::from(right.number) { return Err(Conflict("R28_FUTURE_LEG")); }
+            if leg.block_number <= U256::from(left.number) { continue; }
+            if expected.insert(leg.tx, (leg, raw)).is_some() { return Err(Conflict("R28_DUPLICATE_LEG")); }
+        }
+        let (txs, short) = self.cash_census_inner(left, &right, true).await?;
+        let mut balance = left.collateral;
+        for tx in txs {
+            for log in &tx.receipt.logs {
+                let Some(transfer) = cash_transfer(log, usdt)? else { continue; };
+                if transfer.from != owner && transfer.to != owner { continue; }
+                let (leg, raw) = expected.remove(&tx.tx).ok_or(Conflict("UNATTRIBUTED_CASH"))?;
+                let header = self.cash_header(tx.block_number, [left, &right]).await?;
+                let index = header.txs.iter().position(|hash| *hash == tx.tx).ok_or(Conflict("RECEIPT_IDENTITY"))?;
+                if transfer.from == transfer.to || leg.incoming != (transfer.to == owner)
+                    || leg.atoms != transfer.value || leg.log_index != U256::from(log.index)
+                    || leg.block_number != U256::from(tx.block_number) || leg.block_hash != tx.block_hash
+                    || header.hash != tx.block_hash || parse_receipt(&raw, &header, index)? != tx.receipt {
+                    return Err(Conflict("CASH_LEG_ATTRIBUTION"));
+                }
+                balance = if leg.incoming { balance.checked_add(leg.atoms) } else { balance.checked_sub(leg.atoms) }
+                    .ok_or(Conflict("CASH_OVERFLOW"))?;
+            }
+        }
+        if short || !expected.is_empty() { return Err(Unavailable("RECEIPT_CENSUS_SHORT")); }
+        if balance != cash { return Err(Conflict("CASH_DELTA")); }
+        Ok(())
+    }
+
+    /// Height-pinned calls must still refer to the same block after the last await.
+    async fn check_incident_anchor(&self) -> anyhow::Result<()> {
+        let head = self.trader.evidence_rpc("eth_getBlockByNumber",json!([self.block,false])).await?;
+        if head["number"]!=self.block || head["hash"]!=json!(self.hash)
+            || rpc_quantity(&head["timestamp"])?!=self.timestamp {
+            return Err(mismatch("R28_ANCHOR_DRIFT").into());
+        }
+        Ok(())
+    }
+
+    /// Re-use the original same-chain settlement decoder, not an order-detail
+    /// poll. Live state still owns applied deltas and the R22 claim decision.
+    async fn check_incident_live(&self, history:&startup_history::HistoryRead, open:&[String],
+        closed:&[RuntimeClaimInventory], cash:U256, redemptions:BTreeMap<String,(u64,B256)>)
+        -> anyhow::Result<IncidentCash> {
+        use super::super::fills;
+        let trader = self.trader;
+        let request = current_takeover::context_request(trader).ok_or_else(||mismatch("R28_CONTEXT_MISSING"))?;
+        let outer = request.incident_final().ok_or_else(||mismatch("R28_FINAL_MISSING"))?;
+        let opening = outer["cash_atoms"].as_str().ok_or_else(||mismatch("R28_CASH_DRIFT"))?.parse::<U256>()?;
+        let start=chrono::DateTime::parse_from_rfc3339(outer["started_at"].as_str()
+            .ok_or_else(||mismatch("R28_LIVE_TIME"))?)?;
+        let first_second=U256::from(u64::try_from(start.timestamp())?);
+        // Reopen only the located pre-window movements against K0, never
+        // against a later balance which includes live fills and payouts.
+        let proof=history.incident.as_ref().ok_or_else(||mismatch("R28_PARTITION_MISSING"))?;
+        Box::pin(self.incident_changes(proof,opening)).await.map_err(|error|match error {
+            CashProofError::Read(error)=>error,
+            Conflict(reason)=>mismatch(reason),
+            Unavailable(reason)=>read_error(reason),
+        })?;
+        let mut incoming = opening;
+        let mut outgoing = U256::ZERO;
+        let mut resting = HashSet::new();
+        let mut receipts = HashSet::new();
+        let mut owners = HashSet::new();
+        let mut inventory=BTreeMap::new();
+        let mut attempts=HashSet::new();
+        let mut venue_ids=HashSet::new();
+        let mut occupied=U256::ZERO;
+        let mut reserved=BTreeMap::<String,U256>::new();
+        for (hash,legs) in &history.live {
+            let bound = trader.bound_orders.read().get(hash).cloned().ok_or_else(||mismatch("R28_BOUND"))?;
+            let record = bound.handle.lock().clone();
+            let identity = &record.identity;
+            if identity.account!=trader.identity() || identity.signed_hash.as_ref()!=Some(hash)
+                || identity.local_attempt_id==0 || record.request_gross_atoms!=bound.requested
+                || record.submission!=crate::service::venue::Submission::Accepted
+                || !matches!(record.phase,AttemptPhase::Submitted|AttemptPhase::Closed)
+                || !attempts.insert(identity.local_attempt_id) || identity.market_id!=bound.market.id {
+                return Err(mismatch("R28_BOUND").into());
+            }
+            let id = identity.venue_order_id.as_ref().filter(|s|!s.is_empty()).ok_or_else(||mismatch("R28_BOUND"))?;
+            if !venue_ids.insert(id.clone()) { return Err(mismatch("R28_BOUND").into()); }
+            if open.contains(id) && (record.phase==AttemptPhase::Closed || !resting.insert(id.clone())
+                || bound.expiration<=0 || self.timestamp>=U256::from(bound.expiration as u64)) {
+                return Err(mismatch("R28_OPEN_ORDER").into());
+            }
+            if record.phase!=AttemptPhase::Closed && !open.contains(id) { return Err(mismatch("R28_IN_FLIGHT").into()); }
+            let (limit_cash,shares)=signed_terms(&bound,identity.side)?;
+            if identity.side==Side::Buy && limit_cash>record.r0 { return Err(mismatch("R28_BOUND").into()); }
+            for leg in legs {
+                use alloy_primitives::U512;
+                let executed=chrono::DateTime::parse_from_rfc3339(&leg.executed_at)?;
+                let cost=U512::from(leg.p_atoms)*U512::from(shares);
+                let limit=U512::from(limit_cash)*U512::from(crate::service::predict_fun::WEI);
+                if executed<start || executed.timestamp()>=bound.expiration
+                    || U256::from(u64::try_from(executed.timestamp())?)>self.timestamp
+                    || leg.order_hash!=*hash || leg.token_id!=identity.token_id
+                    || leg.quote_type!=if identity.side==Side::Buy {"Bid"} else {"Ask"}
+                    || if identity.side==Side::Buy {cost>limit} else {cost<limit} {
+                    return Err(mismatch("R28_FILL_CONSTRAINT").into());
+                }
+            }
+            let facts = fills::cumulative(legs,U256::ZERO)?;
+            if open.contains(id) {
+                let remaining=shares.checked_sub(facts.gross_q_atoms).filter(|q|!q.is_zero())
+                    .ok_or_else(||mismatch("R28_OPEN_ORDER"))?;
+                let required=if identity.side==Side::Buy {
+                    use alloy_primitives::U512;
+                    let value=(U512::from(remaining)*U512::from(limit_cash)).div_ceil(U512::from(shares));
+                    occupied=occupied.checked_add(value.to::<U256>()).ok_or_else(||mismatch("R28_FILL_OVERFLOW"))?;
+                    if occupied>cash { return Err(mismatch("R28_OPEN_OCCUPANCY").into()); }
+                    occupied
+                } else {
+                    if record.reserved_sell<remaining { return Err(mismatch("R28_OPEN_OCCUPANCY").into()); }
+                    let total=reserved.entry(identity.token_id.clone()).or_default();
+                    *total=total.checked_add(remaining).ok_or_else(||mismatch("R28_FILL_OVERFLOW"))?;
+                    remaining
+                };
+                self.authorize(&bound.market,identity.token_id.parse()?,identity.side,required).await?;
+            }
+            if facts.gross_q_atoms>bound.requested || facts.tx_hashes.iter().any(|tx|!receipts.insert(tx.clone())) {
+                return Err(mismatch("R28_FILL_CONFLICT").into());
+            }
+            let accounting = fills::accounting(identity.side,facts.gross_q_atoms,facts.gross_cash_atoms,
+                facts.collateral_fee_atoms,facts.share_fee_atoms);
+            // Require the original per-receipt projection as well as settled's
+            // aggregate check. Opposing unrelated transfers cannot cancel out.
+            let projected=FILL_READ.scope(RefCell::new(FillRead { receipts:Some(vec![]),evidence:None }),async {
+                if !Box::pin(self.settled(&bound,identity,legs,&accounting)).await? {
+                    return Err(mismatch("R28_UNSETTLED_FILL"));
+                }
+                FILL_READ.with(|slot|slot.borrow_mut().receipts.take()).ok_or_else(||mismatch("R28_FILL_ROUTE"))
+            }).await?;
+            if projected.len()!=facts.tx_hashes.len() {
+                return Err(mismatch("R28_UNSETTLED_FILL").into());
+            }
+            for payment in &projected {
+                let block=trader.evidence_rpc("eth_getBlockByNumber",json!([format!("{:#x}",payment.block_number),false])).await?;
+                let stamp=rpc_quantity(&block["timestamp"])?;
+                if payment.tx.is_zero() || payment.block_hash.is_zero() || block["hash"]!=json!(payment.block_hash)
+                    || rpc_quantity(&block["number"])?!=payment.block_number || stamp<first_second || stamp>self.timestamp
+                    || block["transactions"].as_array().is_none_or(|txs|txs.iter().filter(|tx|**tx==json!(payment.tx)).count()!=1) {
+                    return Err(mismatch("R28_FILL_BLOCK").into());
+                }
+            }
+            // A consumed claim may no longer be in `closed`. Reconstruct only
+            // current-window holdings from verified executions, never from H.
+            {
+                if redemptions.get(&identity.token_id).is_some_and(|(market,_)|
+                    identity.market_id!=*market || record.phase!=AttemptPhase::Closed) {
+                    return Err(mismatch("R28_REDEEM_OWNER").into());
+                }
+                let (buys,sells,last,id)=inventory.entry(identity.token_id.clone())
+                    .or_insert((U256::ZERO,U256::ZERO,U256::ZERO,identity.market_id));
+                if *id!=identity.market_id { return Err(mismatch("R28_BOUND_MARKET").into()); }
+                let total=if identity.side==Side::Buy {buys} else {sells};
+                let amount=*accounting.net_inventory.value().ok_or_else(||mismatch("R28_FILL_AMOUNT"))?;
+                *total=total.checked_add(amount).ok_or_else(||mismatch("R28_FILL_OVERFLOW"))?;
+                for leg in projected { *last=(*last).max(leg.block_number); }
+            }
+            let net = *accounting.net_cash.value().ok_or_else(||mismatch("R28_FILL_AMOUNT"))?;
+            let total = if identity.side==Side::Buy { &mut outgoing } else { &mut incoming };
+            *total = total.checked_add(net).ok_or_else(||mismatch("R28_FILL_OVERFLOW"))?;
+            for item in closed.iter().filter(|item|item.identity.signed_hash.as_ref()==Some(hash)) {
+                if &item.identity!=identity || !owners.insert(hash) || record.phase!=AttemptPhase::Closed
+                    || accounting.net_inventory.value()!=Some(&item.inventory_atoms) {
+                    return Err(mismatch("R28_CLAIM_OWNER").into());
+                }
+            }
+        }
+        if resting.len()!=open.len() || owners.len()!=closed.len() { return Err(mismatch("R28_LIVE_OWNER").into()); }
+        let mut ledger=IncidentCash::new(incoming,outgoing);
+        for (token,(id,tx)) in redemptions {
+            let (buys,sells,last_fill,_)=inventory.remove(&token).ok_or_else(||mismatch("R28_REDEEM_OWNER"))?;
+            let quantity=buys.checked_sub(sells).filter(|q|!q.is_zero()).ok_or_else(||mismatch("R28_REDEEM_OWNER"))?;
+            let mut candidates=closed.iter().filter(|item|item.identity.token_id==token);
+            if candidates.next().is_some_and(|owner|owner.identity.market_id!=id || owner.identity.side!=Side::Buy
+                || owner.inventory_atoms!=quantity) { return Err(mismatch("R28_REDEEM_OWNER").into()); }
+            let (route,market,_)=history.markets.get(&id).ok_or_else(||mismatch("R28_REDEEM_OWNER"))?;
+            if candidates.next().is_some() || route.is_neg_risk || route.is_yield_bearing
+                || receipts.iter().any(|hash|hash.parse::<B256>().ok()==Some(tx))
+                || !self.position_balance(route,&token).await?.is_zero() {
+                return Err(mismatch("R28_REDEEM_OWNER").into());
+            }
+            let claim=PredictFunTrader::settlement_from_market(&token,route,market.clone())?
+                .and_then(|settled|settled.claimed_win(&token,quantity))
+                .ok_or_else(||mismatch("R28_REDEEM_UNSETTLED"))?;
+            let target=CashTarget { condition:route.condition_id.filter(|id|!id.is_zero())
+                .ok_or_else(||mismatch("R28_REDEEM_CONDITION"))?,token:token.parse()?,
+                quantity,payout:claim.claim_atoms };
+            let leg=Box::pin(self.incident_redemption(tx,&target,first_second,cash)).await
+                .map_err(|error|match error {
+                    CashProofError::Read(error)=>error,
+                    Conflict(reason)=>mismatch(reason),
+                    Unavailable(reason)=>read_error(reason),
+                })?;
+            if leg.block_number<=last_fill { return Err(mismatch("R28_REDEEM_TIME").into()); }
+            ledger.credit(&token,leg)?;
+        }
+        // A missing REST row does not prove zero. Include open sells in the
+        // per-token check even if no order for this token has filled yet.
+        for (token,(buys,sells,_,id)) in inventory {
+            let expected=buys.checked_sub(sells).ok_or_else(||mismatch("R28_LIVE_INVENTORY"))?;
+            let (route,market,_)=history.markets.get(&id).ok_or_else(||mismatch("R28_BOUND_MARKET"))?;
+            let actual=self.position_balance(route,&token).await?;
+            if reserved.get(&token).is_some_and(|held|*held>actual) {
+                return Err(mismatch("R28_OPEN_OCCUPANCY").into());
+            }
+            if actual!=expected && !(actual.is_zero() && PredictFunTrader::settlement_from_market(
+                &token,route,market.clone())?.is_some_and(|result|result.payout==0.0)) {
+                return Err(mismatch("R28_LIVE_INVENTORY").into());
+            }
+        }
+        ledger.reconcile(cash)?;
+        Ok(ledger)
+    }
+
+    /// Only an independently settled, directly attributable token movement can
+    /// explain this discontinuity. Never turn the old reservation into cash.
+    async fn incident_changes(&self, proof: &super::manual_restart_1d6a::current_takeover::IncidentHistory,
+        cash: U256) -> ProofResult<Value> {
+        let expected = proof.first_changes.as_ref();
+        if cash == proof.old_cash && expected.is_none_or(|rows| rows == &json!([])) {
+            return Ok(json!([]));
+        }
+        let owner = self.trader.trading_address();
+        let mut right = self.cash_anchor(cash)?;
+        let (usdt, _, _) = assets(right.identity.chain_id, false, false);
+        // A later slot reopens the located interval. It must never move the
+        // search window forward and silently drop an already known operation.
+        let lower = if let Some(rows) = expected {
+            let rows = rows.as_array().ok_or(Conflict("R28_CHANGE_LOCATION"))?;
+            let mut heights = rows.iter().map(|row|row["block_number"].as_u64()
+                .ok_or(Conflict("R28_CHANGE_LOCATION"))).collect::<ProofResult<Vec<_>>>()?;
+            heights.sort_unstable();
+            let last = *heights.last().ok_or(Conflict("R28_CHANGE_RESIDUAL"))?;
+            let before = heights[0].checked_sub(1).ok_or(Conflict("R28_CHANGE_INTERVAL"))?;
+            if last>right.number || last-before>96 { return Err(Conflict("R28_CHANGE_INTERVAL")); }
+            if last<right.number {
+                let block = format!("{last:#x}");
+                let raw = self.trader.evidence_rpc("eth_getBlockByNumber",json!([block,false])).await?;
+                let end = ChainRead { trader:self.trader,block,hash:field(&raw["hash"],"HEADER_HASH")?,
+                    timestamp:rpc_quantity(&raw["timestamp"])? };
+                if number(&raw["number"])?!=last || end.timestamp>self.timestamp || end.hash.is_zero()
+                    || end.call(usdt,TokenRead::balanceOfCall { owner }).await?._0!=cash {
+                    return Err(Conflict("R28_CHANGE_RESIDUAL"));
+                }
+                right=end.cash_anchor(cash)?;
+            }
+            before
+        } else { right.number.checked_sub(96).ok_or(Unavailable("HEADER_BUDGET"))? };
+        let raw = self.trader.evidence_rpc("eth_getBlockByNumber", json!([format!("{lower:#x}"),false])).await?;
+        let left = ChainRead { trader:self.trader, block:format!("{lower:#x}"),
+            hash:field(&raw["hash"],"HEADER_HASH")?, timestamp:rpc_quantity(&raw["timestamp"])? };
+        if number(&raw["number"])? != lower || left.hash.is_zero() || left.timestamp >= right.timestamp
+            || left.timestamp <= U256::from(proof.last_observed.timestamp().max(0) as u64) {
+            return Err(Conflict("R28_CHANGE_INTERVAL"));
+        }
+        let previous = left.call(usdt, TokenRead::balanceOfCall { owner }).await?._0;
+        if previous != proof.old_cash { return Err(Unavailable("R28_CHANGE_LOCATION")); }
+        let (transactions, short) = self.cash_census_inner(&left.cash_anchor(previous)?, &right, true).await?;
+        if short { return Err(Unavailable("R28_CHANGE_RECEIPTS")); }
+        let mut changes = BTreeMap::new();
+        let mut reflected = previous;
+        let mut transactions=transactions.into_iter().peekable();
+        let mut changed_block=None;
+        while let Some(tx)=transactions.next() {
+            for log in &tx.receipt.logs {
+                let Some(transfer) = cash_transfer(log, usdt)? else { continue; };
+                if transfer.from != owner && transfer.to != owner { continue; }
+                // A contract call, redemption or a bundled fill is not a plain transfer.
+                if tx.receipt.status != 1 || tx.receipt.logs.len() != 1 || transfer.from == transfer.to
+                    || transfer.from.is_zero() || transfer.to.is_zero() || transfer.value.is_zero() || tx.tx.is_zero() {
+                    return Err(Conflict("R28_CHANGE_ATTRIBUTION"));
+                }
+                let block = self.trader.evidence_rpc("eth_getBlockByNumber",json!([format!("{:#x}",tx.block_number),false])).await?;
+                let timestamp = number(&block["timestamp"])?;
+                if number(&block["number"])? != tx.block_number || field::<B256>(&block["hash"],"HEADER_HASH")? != tx.block_hash
+                    || U256::from(timestamp) <= left.timestamp || U256::from(timestamp) > right.timestamp {
+                    return Err(Conflict("R28_CHANGE_BLOCK"));
+                }
+                let raw = self.trader.evidence_rpc("eth_getTransactionReceipt",json!([tx.tx])).await?;
+                let header = CashHeader { number:tx.block_number, hash:tx.block_hash,
+                    txs:field(&block["transactions"],"HEADER_TRANSACTIONS")?,
+                    parent:field(&block["parentHash"],"HEADER_PARENT")?, bloom:field(&block["logsBloom"],"HEADER_BLOOM")? };
+                let index = header.txs.iter().position(|hash| hash == &tx.tx).ok_or(Conflict("RECEIPT_IDENTITY"))?;
+                if parse_receipt(&raw,&header,index)? != tx.receipt || field::<Address>(&raw["to"],"RECEIPT_TO")? != usdt
+                    || field::<Address>(&raw["from"],"RECEIPT_FROM")? != transfer.from {
+                    return Err(Conflict("R28_CHANGE_ATTRIBUTION"));
+                }
+                let incoming = transfer.to == owner;
+                reflected = if incoming { reflected.checked_add(transfer.value) } else { reflected.checked_sub(transfer.value) }
+                    .ok_or(Conflict("R28_CHANGE_OVERFLOW"))?;
+                let key = (timestamp,tx.tx,log.index);
+                let row = json!({"transaction_hash":tx.tx,"log_index":log.index,"block_hash":tx.block_hash,
+                    "block_number":tx.block_number,"timestamp_seconds":timestamp,"kind":"TRANSFER","owner":owner,
+                    "from":transfer.from,"to":transfer.to,"asset":usdt,"direction":if incoming {"IN"} else {"OUT"},
+                    "amount":transfer.value.to_string(),"unit":"USDT_ATOMS_18","fee_atoms":"0",
+                    "settlement":"SUCCESS","reflection":"RECEIPT_AND_BALANCE_DELTA"});
+                if changes.insert(key,row).is_some() { return Err(Conflict("R28_DUPLICATE_CHANGE")); }
+                changed_block=Some(U256::from(timestamp));
+            }
+            // The chain exposes end-of-block balances, not per-log balances.
+            // Check each affected intermediate block before accepting any offset.
+            if transactions.peek().is_none_or(|next|next.block_number!=tx.block_number) {
+                if let Some(timestamp)=changed_block.take().filter(|_|tx.block_number<right.number) {
+                    let point=ChainRead { trader:self.trader,block:format!("{:#x}",tx.block_number),
+                        hash:tx.block_hash,timestamp };
+                    if point.call(usdt,TokenRead::balanceOfCall {owner}).await?._0!=reflected {
+                        return Err(Conflict("R28_CHANGE_INTERMEDIATE"));
+                    }
+                    self.cash_header(tx.block_number,[&point.cash_anchor(reflected)?, &right]).await?;
+                }
+            }
+        }
+        let rows = Value::Array(changes.into_values().collect());
+        if reflected != cash || expected.is_some_and(|first| first != &rows) {
+            return Err(Conflict("R28_CHANGE_RESIDUAL"));
+        }
+        Ok(rows)
+    }
+
     fn cash_anchor(&self, collateral: U256) -> ProofResult<CashAnchor> {
         Ok(CashAnchor { number: number(&json!(self.block))?, hash: self.hash,
             timestamp: self.timestamp, collateral, identity: self.trader.identity() })
     }
 
     async fn cash_header(&self, height: u64, endpoints: [&CashAnchor; 2]) -> ProofResult<CashHeader> {
-        let raw = self.trader.rpc("eth_getBlockByNumber", json!([format!("{height:#x}"), false])).await?;
+        let raw = self.trader.evidence_rpc("eth_getBlockByNumber", json!([format!("{height:#x}"), false])).await?;
         let number = number(&raw["number"])?;
         let hash = field(&raw["hash"], "HEADER_HASH")?;
         if number != height || endpoints.iter().any(|end| end.number == height && end.hash != hash) {
@@ -284,6 +960,11 @@ impl ChainRead<'_> {
     }
 
     async fn cash_census(&self, left: &CashAnchor, right: &CashAnchor) -> ProofResult<(Vec<CashTransaction>, bool)> {
+        self.cash_census_inner(left,right,false).await
+    }
+
+    async fn cash_census_inner(&self, left:&CashAnchor, right:&CashAnchor, incident:bool)
+        -> ProofResult<(Vec<CashTransaction>,bool)> {
         let span = right.number.checked_sub(left.number).ok_or(Conflict("BLOCK_REGRESSION"))?;
         if left.identity != right.identity || right.timestamp < left.timestamp || (span == 0 && (left.hash != right.hash
             || left.collateral != right.collateral || left.timestamp != right.timestamp)) {
@@ -317,7 +998,7 @@ impl ChainRead<'_> {
         let mut census = Vec::with_capacity(tx_count);
         let mut short_logs = false;
         for header in &candidates {
-            let batch = self.trader.rpc("eth_getBlockReceipts", json!([format!("{:#x}", header.number)])).await?;
+            let batch = self.trader.evidence_rpc("eth_getBlockReceipts", json!([format!("{:#x}", header.number)])).await?;
             let batch = batch.as_array().ok_or(Unavailable("BLOCK_RECEIPTS"))?;
             // §R22.2(3) requires an exact no-null batch; a null entry stays
             // missing evidence even when every single receipt read agrees.
@@ -330,17 +1011,20 @@ impl ChainRead<'_> {
                     return Err(Conflict("EXTRA_OR_DUPLICATE_RECEIPT"));
                 }
                 charge_logs(raw, &mut log_count)?;
-                indexed.insert(index, parse_receipt(raw, header, index)?);
+                indexed.insert(index, (raw,parse_receipt(raw, header, index)?));
             }
             let mut singles = stream::iter(header.txs.iter().copied()).map(|tx: B256| async move {
-                self.trader.rpc("eth_getTransactionReceipt", json!([tx])).await
+                self.trader.evidence_rpc("eth_getTransactionReceipt", json!([tx])).await
             }).buffered(4).enumerate();
             let mut next_log = 0u64;
             while let Some((index, single)) = singles.next().await {
                 let single = single?;
                 charge_logs(&single, &mut log_count)?;
                 let full = parse_receipt(&single, header, index)?;
-                if let Some(batch) = indexed.remove(&index) {
+                if let Some((raw,batch)) = indexed.remove(&index) {
+                    if incident && (raw["from"]!=single["from"] || raw["to"]!=single["to"]) {
+                        return Err(Conflict("RECEIPT_READ_DISAGREEMENT"));
+                    }
                     if batch.status != full.status || batch.logs.iter().zip(&full.logs).any(|(a, b)| a != b) {
                         return Err(Conflict("RECEIPT_READ_DISAGREEMENT"));
                     }
@@ -759,6 +1443,53 @@ impl PredictFunTrader {
         drop(generations);
         committed
     }
+    /// Split only after full pagination. A current token must have its own
+    /// account, bound market, and unambiguous route outside the retired set.
+    async fn incident_positions(&self, chain: &ChainRead<'_>, history: &startup_history::HistoryRead)
+        -> anyhow::Result<(startup_history::ExplainedPositions,Value,Vec<(String,U256)>)> {
+        let mut active = Vec::new();
+        let mut retired = Vec::new();
+        for (token, amount, market) in self.position_pages(true).await? {
+            if history.totals.contains_key(&token) {
+                retired.push((token,amount,market));
+                continue;
+            }
+            if !history.live.keys().any(|hash|self.bound_orders.read().get(hash).is_some_and(|bound| {
+                let record = bound.handle.lock();
+                record.identity.token_id==token && record.identity.market_id==market.id
+                    && record.identity.account==self.identity() && bound.market.condition_id==market.condition_id
+                    && bound.market.is_neg_risk==market.is_neg_risk && bound.market.is_yield_bearing==market.is_yield_bearing
+                    && bound.market.outcomes.iter().map(|o|&o.on_chain_id).eq(market.outcomes.iter().map(|o|&o.on_chain_id))
+            })) { return Err(VenueError::new(VenueErrorCode::ReconciliationRequired,"POSITIONS","R28_UNEXPLAINED_INVENTORY").into()); }
+            active.push((token,amount));
+        }
+        let (explanation, rows) = Box::pin(current_takeover::check_incident_retirements(chain,history,retired)).await?;
+        Ok((explanation,rows,active))
+    }
+
+    pub(super) async fn recheck_incident_positions(&self) -> anyhow::Result<Vec<(String,U256)>> {
+        let mut guard = current_takeover::RecoveryGuard::for_context(self);
+        let generations=self.generations.read().clone();
+        let pending = current_takeover::cold_required(self)?;
+        let history = Box::pin(self.reconcile_account_history()).await?;
+        self.check_incident_binding(&history,pending)?;
+        let chain = self.chain_read().await?;
+        let proof = history.incident.as_ref().ok_or_else(||read_error("R28_PARTITION_MISSING"))?;
+        proof.check_execution_boundary(chain.timestamp,chrono::Utc::now())?;
+        let (_,_,active) = Box::pin(self.incident_positions(&chain,&history)).await?;
+        for (token,amount) in &active {
+            chain.position(&self.client.market_for_token(token)?,token,*amount).await?;
+        }
+        chain.check_incident_anchor().await?;
+        self.check_incident_binding(&history,pending)?;
+        if *self.generations.read()!=generations || self.bound_orders.read().len()!=history.live.len()
+            || history.live.keys().any(|key|!self.bound_orders.read().contains_key(key)) {
+            return Err(mismatch("R28_LIVE_GENERATION").into());
+        }
+        guard.disarm();
+        Ok(active)
+    }
+
     /// Read the original account legs once; runtime evidence never polls execution.
     pub(crate) async fn read_runtime_account_observation(
         &self,
@@ -772,7 +1503,10 @@ impl PredictFunTrader {
             // Never consume a position, balance or claim before the complete source
             // and match comparison. This applies to warm reads and lag probes too.
             if self.incident_required()? {
-                let history = self.reconcile_account_history().await?;
+                return PAGES.scope(RefCell::new(IncidentPages::default()), Box::pin(async {
+                let started = chrono::Utc::now().timestamp_millis();
+                let generations = self.generations.read().clone();
+                let history = Box::pin(self.reconcile_account_history()).await?;
                 history.visible_sha()?;
                 let proof = history.incident.as_ref().ok_or_else(|| VenueError::new(
                     VenueErrorCode::FactIncomplete, "MATCHES", "R28_PARTITION_MISSING"))?;
@@ -781,30 +1515,81 @@ impl PredictFunTrader {
                 if chain.hash.is_zero() || chain.block == "0x0" {
                     return Err(VenueError::new(VenueErrorCode::FactIncomplete, "CHAIN", "R28_BLOCK_IDENTITY").into());
                 }
-                let account = self.authed::<ApiAccount>(Method::GET, "/account", None).await
+                let account = self.incident_get::<ApiAccount>("/account").await
                     .map_err(|error| super::super::request::account_read_error(error, "ACCOUNT"))?;
                 check_identity(&account.data.address, &identity)?;
                 let (cash, gas) = chain.balances().await?;
                 if gas.is_zero() || cash.is_zero() {
                     return Err(VenueError::new(VenueErrorCode::FactIncomplete, "CHAIN", "R28_CASH_OR_GAS_ZERO").into());
                 }
-                if current_takeover::cold_required(self)? {
-                    let request = current_takeover::context_request(self).ok_or_else(||
-                        VenueError::new(VenueErrorCode::FactIncomplete, "ACCOUNT", "R28_CONTEXT_MISSING"))?;
+                let request = current_takeover::context_request(self).ok_or_else(||
+                    VenueError::new(VenueErrorCode::FactIncomplete, "ACCOUNT", "R28_CONTEXT_MISSING"))?;
+                let cold = current_takeover::cold_required(self)?;
+                if cold {
+                    if closed.is_some() || !history.live.is_empty() { return Err(mismatch("R28_COLD_SCOPE").into()); }
                     if request.incident_final().is_some_and(|outer| outer["cash_atoms"] != cash.to_string()) {
                         return Err(VenueError::new(VenueErrorCode::ReconciliationRequired, "CHAIN", "R28_CASH_DRIFT").into());
                     }
-                    if !self.read_open_orders().await?.is_empty() {
+                } else { self.check_incident_binding(&history,false)?; }
+                let open_orders = self.open_order_pages((!cold).then_some(&history)).await?;
+                if cold && !open_orders.is_empty() {
                         return Err(VenueError::new(VenueErrorCode::ReconciliationRequired, "ORDERS", "R28_OPEN_ORDER").into());
-                    }
-                    current_takeover::check_incident_route(&chain, proof, &request).await?;
-                    let positions = self.position_pages(true).await?;
-                    current_takeover::check_incident_retirements(&chain, &history, positions).await?;
                 }
-                // AccountData and balanceOf cannot establish venue-wide coverage.
-                // A missing mapping is not evidence of native unobservability.
-                return Err(VenueError::new(VenueErrorCode::FactIncomplete, "MATCHES",
-                    "R28_SLOT_MATCHES_FEES_ASOF_COVERAGE_UNKNOWN").into());
+                let allowance = Box::pin(current_takeover::check_incident_route(&chain, &history, &request)).await?;
+                let mut redemptions=BTreeMap::new();
+                let activity = Box::pin(self.incident_activity(&history,&mut redemptions)).await?;
+                let (explanation,retired,positions) = Box::pin(self.incident_positions(&chain,&history)).await?;
+                if cold {
+                    let changes = Box::pin(chain.incident_changes(proof, cash)).await.map_err(|error| match error {
+                        CashProofError::Read(error) => error,
+                        Conflict(reason) => VenueError::new(VenueErrorCode::ReconciliationRequired,"TRANSFER",reason),
+                        Unavailable(reason) => VenueError::new(VenueErrorCode::FactIncomplete,"TRANSFER",reason),
+                    })?;
+                    chain.check_incident_anchor().await?;
+                    let snapshot = AccountSnapshot { identity: identity.clone(), collateral_atoms: Some(cash),
+                        gas_atoms: Some(gas), positions: vec![], positions_explained: explanation.explained,
+                        settled_zero: explanation.settled_zero, claimed_win: explanation.claimed_win,
+                        open_orders: vec![], complete: true };
+                    let seed = current_takeover::qualify_incident(&request, &chain, &history, &snapshot,
+                        retired, allowance, changes, activity, started)?;
+                    #[cfg(test)]
+                    current_takeover::tests::before_history_stage(self).await;
+                    self.check_history_scope()?;
+                    if current_takeover::context_request(self).as_ref()!=Some(&request)
+                        || !self.incident_required()? || !self.bound_orders.read().is_empty()
+                        || !self.history_proven.read().is_empty() || *self.generations.read()!=generations {
+                        return Err(mismatch("R28_COLD_SCOPE").into());
+                    }
+                    request.check_identity(&identity,chrono::Utc::now())?;
+                    if seed {
+                        self.stage_history(&snapshot, &history, explanation.official)?;
+                        let _ = CASH_READ.try_with(|slot| {
+                            slot.borrow_mut().evidence = Some(chain.cash_anchor(cash).map(|anchor| (anchor, None)));
+                        });
+                    }
+                    recovery_guard.disarm();
+                    return Ok(RuntimeAccountObservation { snapshot, bound_claims: vec![] });
+                }
+                let coverage = proof.first_coverage.as_ref().ok_or_else(||mismatch("R28_COVERAGE"))?;
+                if coverage["measured"]["activity"]!=activity.1 || coverage["measured"]["fees"]!=history.incident_fees()?
+                    || retired!=proof.batch["contributions"] { return Err(mismatch("R28_COVERAGE_DRIFT").into()); }
+                let left = INCIDENT_LEFT.try_with(Clone::clone).ok().flatten()
+                    .ok_or_else(|| mismatch("R28_LEFT_ANCHOR"))?;
+                let ledger = INCIDENT_RECEIPTS.scope(RefCell::new(Vec::new()), Box::pin(async {
+                    let ledger = Box::pin(chain.check_incident_live(&history, &open_orders,
+                        closed.unwrap_or_default(), cash, redemptions)).await?;
+                    Box::pin(chain.check_live_segment(&left, cash)).await.map_err(|error| match error {
+                        CashProofError::Read(error) => error,
+                        Conflict(reason) | Unavailable(reason) => mismatch(reason),
+                    })?;
+                    Ok::<_, anyhow::Error>(ledger)
+                })).await?;
+                self.check_incident_binding(&history,false)?;
+                let result = Box::pin(self.finish_account_read(closed,chain,&history,positions,open_orders,
+                    cash,gas,explanation,Some((&generations,ledger)))).await?;
+                recovery_guard.disarm();
+                Ok(result)
+                })).await;
             }
             // Positions populate the market cache used by declared-order history.
             // Keep other legs concurrent, and keep the original error priority.
@@ -834,9 +1619,37 @@ impl PredictFunTrader {
             let observed: HashMap<_, _> = positions.iter()
                 .filter(|(_, amount)| !amount.is_zero()).cloned().collect();
             let (collateral_atoms, gas_atoms) = chain.balances().await?;
-            let mut explanation = self.explain_positions_mode(
+            let explanation = self.explain_positions_mode(
                 &history.totals, &observed, collateral_atoms, super::manual_restart_1d6a::read_scope(closed.is_some()),
             ).await?;
+            let read = Box::pin(self.finish_account_read(closed,chain,&history,positions,open_orders,
+                collateral_atoms,gas_atoms,explanation,None)).await?;
+            recovery_guard.disarm();
+            Ok(read)
+        }.await.map_err(|error:anyhow::Error| {
+            if error.is::<CashObservationPending>() || error.is::<PositionLag>() { return error; }
+            super::super::request::account_read_error(error, "RUNTIME_ACCOUNT")
+        });
+        self.record_account_result(identity,result)
+    }
+
+    async fn finish_account_read(&self, closed: Option<&[RuntimeClaimInventory]>, chain: ChainRead<'_>,
+        history:&startup_history::HistoryRead, positions:Vec<(String,U256)>, open_orders:Vec<String>,
+        collateral_atoms:U256, gas_atoms:U256, mut explanation:startup_history::ExplainedPositions,
+        incident:Option<(&HashMap<String,u64>,IncidentCash)>) -> anyhow::Result<RuntimeAccountObservation> {
+            let identity = self.identity();
+            let fence = || -> anyhow::Result<()> {
+                if let Some((expected,_)) = incident.as_ref() {
+                    self.check_incident_binding(history,false)?;
+                    let orders = self.bound_orders.read();
+                    if &*self.generations.read()!=*expected || history.live.len()!=orders.len()
+                        || history.live.keys().any(|hash|!orders.contains_key(hash)) {
+                        return Err(mismatch("R28_LIVE_GENERATION").into());
+                    }
+                }
+                Ok(())
+            };
+            let observed: HashMap<_, _> = positions.iter().filter(|(_,amount)|!amount.is_zero()).cloned().collect();
             let inspect_lag = closed.is_some() && POSITION_LAG_READ.try_with(|_| ()).is_ok();
             let frozen_owner = LAG_OWNER.try_with(Clone::clone).ok().flatten();
             let active = frozen_owner.is_some();
@@ -925,7 +1738,13 @@ impl PredictFunTrader {
                         block = %chain.block, "inventory reconciliation refused");
                     return Err(VenueError::new(VenueErrorCode::ReconciliationRequired, "positions", "INVENTORY_MISMATCH").into());
                 }
-                let Some(settlement) = self.official_settlement(&inventory.identity.token_id).await? else {
+                let settlement = if incident.is_some() {
+                    let (route,market,_)=history.markets.get(&inventory.identity.market_id)
+                        .ok_or_else(||mismatch("R28_CLAIM_OWNER"))?;
+                    Self::settlement_from_market(&inventory.identity.token_id,route,market.clone())?
+                } else { self.official_settlement(&inventory.identity.token_id).await? };
+                let Some(settlement) = settlement else {
+                    if incident.is_some() { return Err(mismatch("R28_CLAIM_UNSETTLED").into()); }
                     if !chain_inventory.is_zero() {
                         tracing::warn!(branch = "SETTLEMENT_UNAVAILABLE", token = %inventory.identity.token_id,
                             expected_atoms = %inventory.inventory_atoms, actual_atoms = %chain_inventory,
@@ -959,7 +1778,10 @@ impl PredictFunTrader {
                 }
                 let Some(claim) = settlement.claimed_win(
                     &inventory.identity.token_id, inventory.inventory_atoms,
-                ) else { continue; };
+                ) else {
+                    if incident.is_some() { return Err(mismatch("R28_CLAIM_AMOUNT").into()); }
+                    continue;
+                };
                 bound_claims.push(BoundClaimEvidence {
                     identity: inventory.identity.clone(),
                     execution_generation: inventory.execution_generation,
@@ -968,9 +1790,27 @@ impl PredictFunTrader {
                     claim_atoms: claim.claim_atoms, payout_millionths: claim.payout_millionths,
                 });
             }
+            if let Some((_,ledger))=&incident {
+                let mut consumed=HashSet::new();
+                for claim in &bound_claims {
+                    let token=&claim.identity.token_id;
+                    if !consumed.insert(token) || ledger.payments.get(token).is_none_or(|leg|leg.atoms!=claim.claim_atoms) {
+                        return Err(mismatch("R28_CLAIM_PAYMENT").into());
+                    }
+                }
+                // A rechecked payment outside the claim batch reconciles cash
+                // only. Never manufacture BoundClaimEvidence for an absent owner.
+                if ledger.payments.keys().any(|token|!consumed.contains(token)
+                    && (observed.contains_key(token) || closed.unwrap_or_default().iter().any(|c|c.identity.token_id==*token))
+                    && lag.as_ref().is_none_or(|(stale,_,_)|stale!=token)) {
+                    return Err(mismatch("R28_CLAIM_PAYMENT").into());
+                }
+            }
             // Recheck the whole batch: an earlier owner must not race a later await.
+            if history.incident.is_some() { chain.check_incident_anchor().await?; }
+            fence()?;
             self.commit_at_claim_read_generation(closed.unwrap_or_default(), &mut || Ok(()))?;
-            if closed.is_none() {
+            if closed.is_none() && history.incident.is_none() {
                 current_takeover::qualify(&chain, &history.totals, &history.recovery_orders, &mut explanation,
                     &positions, &open_orders, collateral_atoms, gas_atoms).await?;
                 startup_settlement::qualify_cold_read(&chain, &history.totals, &mut explanation,
@@ -996,18 +1836,41 @@ impl PredictFunTrader {
                     if let Some(owner) = owners.next().filter(|owner| owners.next().is_none()
                         && owner.identity.market_id == route.id && owner.inventory_atoms == lag.quantity) {
                         lag.proof = Some(self.prove_position_lag(&chain, &lag, owner, &route, closed.unwrap_or_default()).await);
+                        if let Some((_,ledger))=&incident {
+                            if let Some(Ok((segment,_)))=&lag.proof {
+                                ledger.check_segment(&segment.left,&segment.target,&segment.cash)?;
+                                for (id,leg) in &segment.cash.claims {
+                                    let other=closed.unwrap_or_default().iter().find(|item|item.identity.local_attempt_id==*id)
+                                        .ok_or_else(||mismatch("R28_CLAIM_OWNER"))?;
+                                    if ledger.payments.get(&other.identity.token_id)!=Some(leg) {
+                                        return Err(mismatch("R28_CLAIM_SEGMENT").into());
+                                    }
+                                }
+                            }
+                            chain.check_incident_anchor().await?;
+                        }
                         self.commit_at_claim_read_generation(closed.unwrap_or_default(), &mut || Ok(()))?;
                     }
                 }
+                fence()?;
                 return Err(lag.into());
             }
-            if closed.is_none() {
+            if closed.is_none() && history.incident.is_none() {
                 #[cfg(test)]
                 current_takeover::tests::before_history_stage(self).await;
                 self.stage_history(&observation.snapshot, &history, explanation.official)?;
             } else if let Ok(probing) = CASH_READ.try_with(|slot| slot.borrow().request.is_some()) {
                 if probing {
+                    let segment=CASH_READ.with(|slot|slot.borrow().request.as_ref()
+                        .map(|(left,target,_)|(left.clone(),target.clone())));
                     let evidence = chain.observe_cash(collateral_atoms).await;
+                    if let Some((_,ledger))=&incident {
+                        if let (Some((left,target)),Ok((_,Some(proof))))=(segment,&evidence) {
+                            ledger.check_segment(&left,&target,proof)?;
+                        }
+                        chain.check_incident_anchor().await?;
+                    }
+                    fence()?;
                     self.commit_at_claim_read_generation(closed.unwrap_or_default(), &mut || Ok(()))?;
                     CASH_READ.with(|slot| slot.borrow_mut().evidence = Some(evidence));
                     // An observation carrying an R22 proof is not an account success.
@@ -1018,14 +1881,11 @@ impl PredictFunTrader {
                     slot.borrow_mut().evidence = Some(chain.cash_anchor(collateral_atoms).map(|anchor| (anchor, None)));
                 });
             }
-            recovery_guard.disarm();
             Ok(observation)
-        }.await.map_err(|error| {
-            if error.is::<CashObservationPending>() || error.is::<PositionLag>() { return error; }
-            // Auxiliary official-settlement reads belong to this account
-            // observation too; preserve typed causes before the public boundary.
-            super::super::request::account_read_error(error, "RUNTIME_ACCOUNT")
-        });
+    }
+
+    fn record_account_result(&self,identity:AccountIdentity,result:anyhow::Result<RuntimeAccountObservation>)
+        -> anyhow::Result<RuntimeAccountObservation> {
         match &result {
             Ok(_) => self.gate.record_read_success(&identity, "snapshot"),
             Err(error) if error.is::<CashObservationPending>() || error.is::<PositionLag>() => {},

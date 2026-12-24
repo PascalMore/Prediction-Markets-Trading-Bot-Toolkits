@@ -318,10 +318,104 @@ impl SyntheticTransport for HistoryTransport {
     }
 }
 
+// SyntheticRpc's /account is a literal. Bind just this input before the original
+// account checks; all faults, synthetic signing and receipt generation stay delegated.
+struct RestartOwner(Arc<dyn SyntheticTransport>, Address);
+impl SyntheticTransport for RestartOwner {
+    fn auth_token(&self) -> String { self.0.auth_token() }
+    fn pending_post(&self) -> bool { self.0.pending_post() }
+    fn sign(&self, order: &super::super::Order) -> anyhow::Result<(B256, String)> {
+        self.0.sign(order)
+    }
+    fn rpc(&self, method: &str, params: &Value) -> Result<Value, VenueError> {
+        self.0.rpc(method, params)
+    }
+    fn rest(&self, method: &Method, path: &str, bearer: Option<&str>, body: Option<&Value>) -> anyhow::Result<String> {
+        let raw = self.0.rest(method, path, bearer, body)?;
+        if path != "/account" || method != Method::GET { return Ok(raw); }
+        let mut dto: Value = serde_json::from_str(&raw)?;
+        assert_eq!(dto["data"]["address"], "0x1234567890123456789012345678901234567890");
+        dto["data"]["address"] = json!(self.1);
+        Ok(dto.to_string())
+    }
+}
+
+impl PredictFunTrader {
+    pub(crate) fn rr_public_owner(&mut self) {
+        self.account = Some(address!("fc9eb66e6f22f96608058c0a711ed048eed8c2e2"));
+        self.gate.confirm_budget(&self.identity());
+    }
+
+    pub(crate) fn rr_owner_transport(&mut self) {
+        let inner = self.client.synthetic.as_ref().unwrap().clone();
+        let transport = RestartOwner(inner, self.trading_address());
+        Arc::get_mut(&mut self.client).unwrap().synthetic = Some(Arc::new(transport));
+    }
+
+    pub(crate) fn rr_cold_owner(mut self, source: &Self) -> Self {
+        assert!(self.bound_orders.read().is_empty() && self.history_proven.read().is_empty());
+        self.account = source.account;
+        self.gate.confirm_budget(&self.identity());
+        assert_eq!(self.identity(), source.identity());
+        self
+    }
+}
+
+// Same two inputs as fills::tests::historical_trader. Its private planned/handle
+// helpers bind the default account before submission; here bind the RR owner first
+// so the synthetic venue itself produces matching orders, legs and receipt topics.
+pub(crate) async fn rr_history_fixture() -> (PredictFunTrader, Arc<HistoryTransport>, [String; 2]) {
+    use crate::models::{OrderType, PlannedOrder, Side, VenueId};
+    let (mut trader, inner) = fills::tests::scenario("fills", "");
+    trader.rr_public_owner();
+    trader.rr_owner_transport();
+    inner.base.stage.store(1, std::sync::atomic::Ordering::SeqCst);
+    let plan = PlannedOrder { venue: VenueId::PredictFun, token_id: "77".into(), side: Side::Buy,
+        shares: 10.0, limit_price: 0.5, usd_notional: 5.0, order_type: OrderType::Fak, source_trade_hash: None };
+    let attempt = Arc::new(Lock::new(AttemptRecord {
+        identity: OrderIdentity { local_attempt_id: 1, signed_hash: None, venue_order_id: None,
+            market_id: 0, token_id: String::new(), side: Side::Buy, account: trader.identity() },
+        request_gross_atoms: U256::ZERO, r0: trader.reservation_atoms(&plan).unwrap(),
+        reserved_sell: U256::ZERO, phase: AttemptPhase::Prepared,
+        submission: Submission::NotSubmitted, last_reason: None,
+    }));
+    let ticket = trader.place_tracked(&plan, 0, true, attempt).await.unwrap();
+    assert!(ticket.execution.unwrap().accounting_complete());
+    let hash = trader.bound_orders.read().keys().next().unwrap().clone();
+    let get = |path: &str| -> Value {
+        let raw = inner.base.rest(&Method::GET, path, None, None).unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()["data"].take()
+    };
+    let order = get(&format!("/orders/{hash}"));
+    let matches = get(&format!("/orders/matches?orderHashes={hash}"));
+    record_history(&inner, &hash, json!({"order":order,"matches":matches}));
+    let zero_hash = format!("0x{}", "d".repeat(64));
+    let mut zero = order;
+    zero["id"] = json!("historical-zero");
+    zero["order"]["hash"] = json!(zero_hash);
+    zero["amountFilled"] = json!("0");
+    zero["status"] = json!("CANCELLED");
+    record_history(&inner, &zero_hash, json!({"order":zero,"matches":[]}));
+    trader.bound_orders.write().clear();
+    trader.gate.resolve(&trader.identity(), 1, AttemptPhase::Closed);
+    let hashes = [hash, zero_hash];
+    trader.run_context.write().as_mut().unwrap().reconciled_orders = hashes.to_vec();
+    trader.run_context.write().as_mut().unwrap().budget_atoms = Some(U256::from(85_480_000_000_000_000_000u128));
+    *inner.mode.lock() = "history_claimed_win";
+    let (mut trader, history, hashes) = history_transport(trader, inner, hashes);
+    trader.rr_owner_transport();
+    (trader, history, hashes)
+}
+
 pub(crate) async fn history_fixture(
     mode: &'static str,
 ) -> (PredictFunTrader, Arc<HistoryTransport>, [String; 2]) {
-    let (mut trader, inner, hashes) = historical_trader(mode).await;
+    let (trader, inner, hashes) = historical_trader(mode).await;
+    history_transport(trader, inner, hashes)
+}
+
+fn history_transport(mut trader: PredictFunTrader, inner: Arc<Scenario>, hashes: [String; 2])
+    -> (PredictFunTrader, Arc<HistoryTransport>, [String; 2]) {
     let transport = Arc::new(HistoryTransport {
         inner,
         calls: Lock::new(vec![]),
@@ -1087,13 +1181,21 @@ impl SyntheticTransport for R25PaidTransport {
 
 pub(crate) async fn r25_paid_entry_fixture() -> (PredictFunTrader, Value,
     Arc<crate::service::predict_fun::controlled::r16_fixture::Facts>, [String; 2]) {
+    paid_entry_for_restart(false).await
+}
+
+pub(crate) async fn paid_entry_for_restart(reusable: bool) -> (PredictFunTrader, Value,
+    Arc<crate::service::predict_fun::controlled::r16_fixture::Facts>, [String; 2]) {
     use crate::service::predict_fun::controlled::r16_fixture::{self, RedemptionFixture, RedemptionStage};
-    let (mut trader, _, hashes) = history_fixture("history_claimed_win").await;
+    let (mut trader, _, hashes) = if reusable { rr_history_fixture().await }
+        else { history_fixture("history_claimed_win").await };
     let history = trader.reconcile_account_history().await.unwrap();
     let explained = trader.explain_positions_mode(&history.totals, &HashMap::new(), U256::ZERO,
         manual_restart_1d6a::PositionRead::Startup).await.unwrap();
     let claim = &explained.claimed_win[0];
-    let (cash_trader, _, _, cash_facts) = r16_fixture::trader();
+    let (cash_trader, _, _, cash_facts) = if reusable { r16_fixture::rr_trader() }
+        else { r16_fixture::trader() };
+    if reusable { assert_eq!(cash_trader.identity(), trader.identity()); }
     cash_facts.script_redemption(RedemptionFixture::for_target(RedemptionStage::After, 0xcc, claim.claim_atoms));
     let raw_account = trader.client.synthetic.as_ref().unwrap().clone();
     let raw_cash = cash_trader.client.synthetic.as_ref().unwrap().clone();

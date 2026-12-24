@@ -46,6 +46,15 @@ mod percent;
 use percent::RiskBasis;
 #[path = "manual_restart_1d6a/current_takeover.rs"]
 pub(in crate::service::predict_fun::account) mod current_takeover;
+
+/// The child uses the original no-LF Python identity codec, not recovery JSON.
+pub(crate) fn live_identity_digest(value: &serde_json::Value) -> Result<String, Refusal> {
+    Ok(sha256_hex(&current_takeover::old_recovery_source_canonical(value)?))
+}
+
+pub(crate) fn live_image_digest(executable: &[u8]) -> String {
+    sha256_hex(executable)
+}
 #[cfg(test)]
 pub(crate) use current_takeover::tests::{current_group_fixture, capacity_fixture, n25_fault_trader, n25_on_block};
 use current_takeover::Qualification;

@@ -964,9 +964,6 @@ pub(super) fn apply_official_result(
     active_batch: bool,
     retry: bool,
 ) -> Result<Option<Vec<super::live_events::PreparedLiveEvent>>, String> {
-    use super::live_control::LiveOutcome;
-    use super::live_events::{self, LivePayload, PayoutPayload};
-    use super::paper::{self, Settlement};
     let run = state.live.controlled.as_mut().ok_or("CONTEXT_MISSING")?;
     let now = match run.phase1.clock.now() {
         Ok(now) => now,
@@ -981,6 +978,19 @@ pub(super) fn apply_official_result(
     if active_batch && !run.advance_recheck_at(now) {
         return Ok(None);
     }
+    let (identity,result,prices,closed_execution,eligible,payloads) =
+        official_plan(state,market,retry,now.utc)?;
+    install_official(state,market,retry,now,identity,result,prices,closed_execution,eligible,payloads)
+}
+
+type OfficialRow = (u64,String,&'static str,Option<f64>,Option<U256>);
+
+/// Calculate the same outcomes without recording any of them.
+pub(super) fn official_plan(state: &crate::bot::runtime::State, market: &crate::service::venue::TradableMarket,
+    retry: bool, at: chrono::DateTime<chrono::Utc>) -> Result<(super::paper::RoundIdentity,
+    super::paper::Settlement,Option<(f64,f64)>,bool,bool,Vec<OfficialRow>),String> {
+    use super::paper::{self, Settlement};
+    let run = state.live.controlled.as_ref().ok_or("CONTEXT_MISSING")?;
     let original = run.traded.get(&market.id).ok_or("CONTEXT_MISSING")?;
     let (identity, result, prices, payout) = judge_official_round(original, market);
     let mut attempts: Vec<_> = state.live.attempts.iter().filter_map(|(id, handle)| {
@@ -1005,7 +1015,7 @@ pub(super) fn apply_official_result(
     let eligible = !retry && closed_execution && run.settlement_recheck.is_none()
         && run.order_wait.is_none() && run.cash_wait.is_none() && !run.loss_latched
         && state.entry_stop_reason.is_none() && !run.must_end()
-        && market.ends_at.is_some_and(|end| now.utc >= end)
+        && market.ends_at.is_some_and(|end| at >= end)
         && market.end_price.is_none() && market.payout_yes.is_none() && !market.contested
         && market.round_facts.as_ref().is_some_and(|facts| {
             facts.oracle_status.as_deref() == Some("REGISTERED")
@@ -1047,6 +1057,16 @@ pub(super) fn apply_official_result(
         payloads.push((id, record.identity.token_id,
             if claim.is_zero() { "CONFIRMED" } else { "CASH_PENDING" }, payout, Some(claim)));
     }
+    Ok((identity,result,prices,closed_execution,eligible,payloads))
+}
+
+fn install_official(state: &mut crate::bot::runtime::State, market: &crate::service::venue::TradableMarket,
+    retry: bool, now: crate::service::observation::CheckTime, identity: super::paper::RoundIdentity,
+    result: super::paper::Settlement, prices: Option<(f64,f64)>, closed_execution: bool, eligible: bool,
+    payloads: Vec<OfficialRow>) -> Result<Option<Vec<super::live_events::PreparedLiveEvent>>,String> {
+    use super::live_control::LiveOutcome;
+    use super::live_events::{self, LivePayload, PayoutPayload};
+    use super::paper::{self, Settlement};
     let run = state.live.controlled.as_mut().unwrap();
     let conflict = payloads.iter().any(|(_, _, status, _, _)| *status == "CONFLICT");
     if !conflict && result == Settlement::Pending {

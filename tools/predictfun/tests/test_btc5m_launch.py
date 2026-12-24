@@ -1782,8 +1782,8 @@ def _rr27_refusal(*, missing=False):
     import btc5m_live_events as live
     expected = live.LiveInvalid if missing else launch.Refused
     reason = 'OUTPUT_INVALID' if missing else 'HISTORY_REQUIRES_TAKEOVER'
-    sites = [(launch._stopped_window, 1314), (live.check_ended, 1049),
-             (live.exact, 78), (live.require, 73)] if missing else [(launch._stopped_window, 1378)]
+    sites = [(launch._stopped_window, 1325), (live.check_ended, 1049),
+             (live.exact, 78), (live.require, 73)] if missing else [(launch._stopped_window, 1389)]
     with pytest.raises(expected) as caught:
         yield
     assert caught.type is expected and caught.value.reason == reason

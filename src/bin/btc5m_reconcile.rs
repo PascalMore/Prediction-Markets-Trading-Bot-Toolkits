@@ -759,12 +759,45 @@ async fn run(args: Args) -> Result<(String, bool), Failure> {
     };
     let after = chain.head().await?;
     let finished_at = Utc::now();
-    verify_read(&identity, &snapshot)?;
-    verify_heads(&before, &after)?;
-    let projection = project(&identity, &snapshot, &args.reconciled_orders, &before, &after, started_at, finished_at);
-    let projection = attach_restart_preparation(projection, prepared.map(|p| p.preparation().clone()));
-    write_projection(&args.output, &projection)?;
+    publish_read(&identity, &snapshot, &args.reconciled_orders, &before, &after, started_at,
+        finished_at, prepared.as_ref().map(|p| p.preparation()), &args.output)?;
     Ok((args.output.display().to_string(), snapshot.positions_explained))
+}
+
+fn publish_read(identity: &AccountIdentity, snapshot: &AccountSnapshot, declared: &[String],
+    before: &BlockIdentity, after: &BlockIdentity, started_at: DateTime<Utc>, finished_at: DateTime<Utc>,
+    preparation: Option<&Value>, output: &Path) -> Result<(), Failure> {
+    verify_read(identity, snapshot)?;
+    verify_heads(before, after)?;
+    if let Some(prep) = preparation
+        .filter(|p| p["schema_version"] == "btc5m-unknown-recovery-preparation/2") {
+        let evidence = &prep["observation_evidence"];
+        let block = &evidence["block"];
+        let invalid = || Failure::read("R28_ANCHOR_DRIFT");
+        let number = block["number"].as_u64().ok_or_else(invalid)?;
+        let timestamp = block["timestamp"].as_u64().ok_or_else(invalid)?;
+        let start = evidence["interval"]["start_ms"].as_i64().ok_or_else(invalid)?;
+        let end = evidence["interval"]["end_ms"].as_i64().ok_or_else(invalid)?;
+        if start < started_at.timestamp_millis() || end > finished_at.timestamp_millis() || start > end
+            || !(before.number..=after.number).contains(&number)
+            || !(before.timestamp..=after.timestamp).contains(&timestamp)
+            || [before,after].iter().any(|head| number == head.number &&
+                (block["hash"] != head.hash || timestamp != head.timestamp)) {
+            return Err(invalid());
+        }
+    }
+    let projection = project(identity, snapshot, declared, before, after, started_at, finished_at);
+    write_projection(output, &attach_restart_preparation(projection, preparation.cloned()))
+}
+
+#[cfg(test)]
+pub(crate) fn checked_projection(identity: &AccountIdentity, snapshot: &AccountSnapshot,
+    declared: &[String], preparation: &Value, stamp: i64, started: DateTime<Utc>,
+    finished: DateTime<Utc>, output: &Path) -> Result<(), String> {
+    let head = BlockIdentity { number: 0x123, hash: format!("0x{:064x}", 0x123),
+        timestamp: stamp.try_into().unwrap() };
+    publish_read(identity, snapshot, declared, &head, &head, started, finished, Some(preparation), output)
+        .map_err(|failure| failure.reason)
 }
 
 #[tokio::main]

@@ -247,6 +247,7 @@ fn rr27_negative_delivery(capture: &Value, fault: &str, operation: &str, output:
 #[ignore = "isolated RR27 original-entry public bridge only"]
 async fn rr27_public_account_pair_probe() {
     let (metadata, _, _, seed_orders) = PredictFunTrader::rr27_public_cash_fixture().await;
+    let seed_identity = metadata.identity();
     println!("R25_RESPONSE={}",json!({"trading_address":metadata.identity().trading_address,
         "signer_address":metadata.identity().signer_address,"orders":seed_orders,"entry":Value::Null}));
     std::io::stdout().flush().unwrap();
@@ -256,6 +257,7 @@ async fn rr27_public_account_pair_probe() {
         let test_utc = request["test_utc"].as_str().map(|value| value.parse().unwrap());
         restart::with_restart_test_utc(test_utc, Box::pin(async {
         let (source, facts, trace, orders) = PredictFunTrader::rr27_public_cash_fixture().await;
+        assert_eq!(source.identity(), seed_identity);
         assert_eq!(orders, seed_orders);
         let fault = request["fault"].as_str().unwrap_or("");
         let delivery = fault.strip_prefix("r27-e10-");
@@ -277,7 +279,7 @@ async fn rr27_public_account_pair_probe() {
         } else {
             fault
         };
-        let trader = restart::n25_fault_trader(&source, &orders, native_fault);
+        let trader = restart::n25_fault_trader(&source, &orders, native_fault).rr_cold_owner(&source);
         if cash_step != 0 {
             *facts.cash_offset.lock().unwrap() = cash_step;
         }

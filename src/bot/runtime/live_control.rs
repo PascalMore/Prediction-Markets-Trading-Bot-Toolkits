@@ -177,6 +177,8 @@ pub struct ControlledLiveState {
     pub cash_wait: Option<cash_wait::CashWait>,
     // Bound whole-read admission and the pre-commit check independently.
     pub(super) r22_wait: Option<super::live::claims::R22Wait>,
+    /// R28 opening block, not an R22 runtime reconciliation receipt.
+    pub(super) seed_anchor: Option<crate::service::predict_fun::account::runtime_claims::CashAnchor>,
     /// Last full reconciliation committed and audited on this run's lane.
     pub(super) cash_anchor: Option<(crate::service::predict_fun::account::runtime_claims::CashAnchor,
         crate::service::observation::CheckTime)>,
@@ -572,8 +574,9 @@ enum FrozenInput {
 impl LiveCandidateGuard {
     /// Reuse preparation predicates and run only a synchronous operation while
     /// State is still locked. No future or await may escape this boundary.
-    fn with_preparation_permit(&self, operation: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    fn with_preparation_permit(&self, operation: &mut dyn FnMut() -> Result<()>, signing: bool) -> Result<()> {
         let binding = self.binding.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
+        let gate = prepare_crossing(&binding.state,false)?;
         let mut state = binding.state.lock();
         refresh_live_risk(&mut state);
         let run = state.live.controlled.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
@@ -589,6 +592,7 @@ impl LiveCandidateGuard {
             );
             bail!("RUN_STOPPED");
         }
+        let _signing_guard = cross(run,gate,if signing { Boundary::Sign } else { Boundary::Prepare })?;
         operation()
     }
 
@@ -885,14 +889,14 @@ impl ControlledSendGuard for LiveCandidateGuard {
         if let Some(now) = self.check_time() { self.record_check_at(now, stage, detail); }
     }
     fn check_preparation(&self) -> Result<()> {
-        self.with_preparation_permit(&mut || Ok(()))?;
+        self.with_preparation_permit(&mut || Ok(()), false)?;
         #[cfg(test)]
         candidate_tests::preparation_checkpoint(self);
         Ok(())
     }
 
     fn with_signing_permit(&self, sign: &mut dyn FnMut() -> Result<()>) -> Result<()> {
-        self.with_preparation_permit(sign)
+        self.with_preparation_permit(sign, true)
     }
 
     /// The receipt-bound account read this attempt prepares from.
@@ -1102,6 +1106,8 @@ impl ControlledSendGuard for LiveCandidateGuard {
         let binding = self.binding.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
         let result = (|| {
             if !Arc::ptr_eq(handle, &binding.handle) || !self.is_acked() { bail!("AUDIT_UNAVAILABLE"); }
+            let permit_gate = prepare_crossing(&binding.state,false)?;
+            let mut poll_gate = prepare_crossing(&binding.state,false)?;
             let bound = self.bound.lock().clone().ok_or_else(|| anyhow::anyhow!("SIGNED_BOUND_UNPROVEN"))?;
             let mut state = binding.state.lock();
             self.check_locked(&mut state, &bound, FrozenInput::Window,
@@ -1128,7 +1134,9 @@ impl ControlledSendGuard for LiveCandidateGuard {
             }
             let mut permit = self.permit.lock();
             if *permit != Some(PermitState::Ready) { bail!("SUBMISSION_UNKNOWN"); }
+            let permit_guard = cross(state.live.controlled.as_ref().unwrap(),permit_gate,Boundary::Permit)?;
             *permit = Some(PermitState::Consumed);
+            drop(permit_guard);
             // State -> handle -> AccountGate -> first transport poll. No IO,
             // await or post-poll state reconstruction is inserted here.
             let run = state.live.controlled.as_ref().unwrap();
@@ -1139,6 +1147,7 @@ impl ControlledSendGuard for LiveCandidateGuard {
             // happens once the closure is done with it.
             let mut permit_detail: Option<crate::service::venue::SendCheckDetail> = None;
             let mut permit_checked = None;
+            let mut poll_guard = None;
             let mut last_clock_check = || {
                 use crate::bot::arbitrage::phase1::{recheck_diagnostic, Phase};
                 let now = run.phase1.clock.now()?;
@@ -1162,9 +1171,20 @@ impl ControlledSendGuard for LiveCandidateGuard {
                     } else { detail });
                     bail!("INPUT_CHANGED");
                 }
+                if poll_gate.is_some() {
+                    poll_guard = cross(run,poll_gate.take(),Boundary::Poll)?;
+                    let last = run.phase1.clock.now()?;
+                    if recheck_diagnostic(&binding.candidate,last,Phase::FinalSend,min_edge,min_secs_left).1.is_none()
+                        || !run.may_add_risk() || !run.entry_clock_in_window(last)
+                        || bound.expiration <= last.utc.timestamp() || !binding.candidate.inputs_unchanged()
+                        || !fresh_receipt(run.account_read.as_ref().unwrap().checked,last) {
+                        bail!("INPUT_CHANGED");
+                    }
+                }
                 Ok(())
             };
             let handoff = first_poll(&mut record, &mut last_clock_check);
+            drop(poll_guard);
             let actual = record.clone();
             drop(permit);
             drop(record);
@@ -1302,6 +1322,7 @@ impl ControlledLiveState {
             account_read: None,
             cash_wait: None,
             r22_wait: None,
+            seed_anchor: None,
             cash_anchor: None,
             applied_fill_cash: HashMap::new(),
             order_wait: None,
@@ -1585,19 +1606,31 @@ pub(super) fn record_account_read(
     snapshot: &crate::service::venue::AccountSnapshot,
     checked: Option<crate::service::observation::CheckTime>,
 ) -> Result<()> {
-    if let Some(checked) = checked {
-        crate::service::predict_fun::account::check_snapshot_complete(snapshot)?;
-        let read = LiveAccountRead {
-            snapshot: snapshot.clone(), checked,
-            next_attempt_id: state.live.next_attempt_id,
-            generations: state.live.generation.clone(),
-        };
-        let run = state.live.controlled.as_mut().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
-        if snapshot.identity != run.identity { bail!("ACCOUNT_MISMATCH"); }
-        run.account_read = Some(read.clone());
-        let _ = FINISH_ACCOUNT_READ.try_with(|slot| *slot.borrow_mut() = Some(read));
-    }
+    let read = prepare_account_read(state, snapshot, checked)?;
+    install_account_read(state, read);
     Ok(())
+}
+
+pub(super) fn prepare_account_read(
+    state: &State, snapshot: &crate::service::venue::AccountSnapshot,
+    checked: Option<crate::service::observation::CheckTime>,
+) -> Result<Option<(LiveAccountRead, LiveAccountRead)>> {
+    let Some(checked) = checked else { return Ok(None); };
+    crate::service::predict_fun::account::check_snapshot_complete(snapshot)?;
+    let run = state.live.controlled.as_ref().ok_or_else(|| anyhow::anyhow!("CONTEXT_MISSING"))?;
+    if snapshot.identity != run.identity { bail!("ACCOUNT_MISMATCH"); }
+    let read = LiveAccountRead {
+        snapshot: snapshot.clone(), checked,
+        next_attempt_id: state.live.next_attempt_id, generations: state.live.generation.clone(),
+    };
+    Ok(Some((read.clone(), read)))
+}
+
+pub(super) fn install_account_read(state: &mut State, prepared: Option<(LiveAccountRead, LiveAccountRead)>) {
+    if let Some((read, finish)) = prepared {
+        state.live.controlled.as_mut().expect("validated under State").account_read = Some(read);
+        let _ = FINISH_ACCOUNT_READ.try_with(|slot| *slot.borrow_mut() = Some(finish));
+    }
 }
 
 /// Publish A0 only after the original reconciliation events were flushed.
@@ -1609,6 +1642,7 @@ pub(super) fn promote_cash_anchor(
     checked: crate::service::observation::CheckTime,
     anchor: crate::service::predict_fun::account::runtime_claims::CashAnchor,
 ) {
+    let Ok(mut gate) = prepare_crossing(&broker.state,false) else { return; };
     let mut state = broker.state.lock();
     if version.0 != state.live.next_attempt_id || version.1 != state.live.generation
         || super::live::claims::closed_inventory(&state) != closed || state.entry_stop_reason.is_some()
@@ -1637,6 +1671,7 @@ pub(super) fn promote_cash_anchor(
             })
         { return Ok(()); }
         let run = state.live.controlled.as_mut().unwrap();
+        let _anchor_guard = cross(run,gate.take(),Boundary::Anchor)?;
         if closing_r22 {
             run.advance_r22_boundary()?;
             run.r22_wait = None;
@@ -1922,6 +1957,81 @@ pub(super) fn install_from_config(broker: Broker, cfg: &crate::config::AppConfig
     }
     broker.with_controlled_live(options, identity,
         cfg.strategies.btc_arb.min_edge, cfg.strategies.btc_arb.min_secs_left as f64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Boundary {
+    Read, Install, Commit, Anchor, Reserve, Prepare, Sign, Permit, Poll,
+}
+
+/// One open file description per crossing: dropping one guard must never
+/// unlock a concurrent reader. No IO on the original documents under State.
+pub(super) struct Crossing {
+    approval: crate::service::predict_fun::account::manual_restart_1d6a::RestartApproval,
+    channel: Arc<channel::ControlChannel>,
+    file: std::fs::File,
+    start: DateTime<Utc>,
+    expiry: DateTime<Utc>,
+}
+
+pub(super) fn prepare_crossing(state: &Mutex<State>, startup: bool) -> Result<Option<Crossing>> {
+    let (approval, channel, control) = {
+        let state = state.lock();
+        let Some(run) = state.live.controlled.as_ref() else { return Ok(None); };
+        let Some(approval) = run.options.restart_approval.as_ref().filter(|a| a.incident_seed())
+            else { return Ok(None); };
+        (approval.clone(), run.channel.clone(), run.control.clone())
+    };
+    let result = (|| {
+        let (file,start,expiry) = approval.incident_control()?;
+        if startup {
+            // Parent releases its startup exclusive lock only after handoff.
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            loop {
+                if !channel.connected() || std::time::Instant::now() >= until { bail!("CONTROL_CHANNEL"); }
+                match file.try_lock_shared() {
+                    Ok(()) => { file.unlock()?; break; }
+                    Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                    Err(_) => bail!("CONTROL_CHANNEL"),
+                }
+            }
+        }
+        Ok(Some(Crossing { approval,channel,file,start,expiry }))
+    })();
+    if result.is_err() { control.lock().stop("RECONCILIATION_REQUIRED",true,Utc::now()); }
+    result
+}
+
+/// Take last, release by closing the independent file after the synchronous action.
+pub(super) fn cross(run: &ControlledLiveState, prepared: Option<Crossing>, boundary: Boundary)
+    -> Result<Option<std::fs::File>> {
+    if prepared.is_none() && !run.options.restart_approval.as_ref().is_some_and(|a| a.incident_seed()) {
+        return Ok(None);
+    }
+    let result = (|| {
+        let gate = prepared.ok_or_else(|| anyhow::anyhow!("CONTROL_CHANNEL"))?;
+        let risk = matches!(boundary, Boundary::Reserve | Boundary::Prepare | Boundary::Sign
+            | Boundary::Permit | Boundary::Poll);
+        if !Arc::ptr_eq(&gate.channel,&run.channel) || run.options.restart_approval.as_ref() != Some(&gate.approval)
+            || run.must_end() || run.loss_latched
+            || run.emitter.is_finished() || (risk && !run.may_add_risk()) { bail!("RUN_STOPPED"); }
+        #[cfg(test)]
+        let gate = candidate_tests::interrupt_at(boundary, run, gate);
+        gate.file.try_lock_shared().map_err(|_| anyhow::anyhow!("CONTROL_CHANNEL"))?;
+        if !gate.channel.connected() { bail!("CONTROL_CHANNEL"); }
+        let now = run.phase1.clock.now()?;
+        if now.utc < gate.start || now.utc >= gate.expiry || !run.entry_clock_in_window(now)
+            || !run.deadline_origin.is_some_and(|origin| now.utc >= origin.utc && now.elapsed_ms >= origin.elapsed_ms
+                && now.elapsed_ms < run.run_deadline_elapsed_ms
+                && i64::try_from(now.elapsed_ms - origin.elapsed_ms).is_ok_and(|elapsed|
+                    elapsed < (gate.expiry - origin.utc).num_milliseconds()))
+            || risk && !run.account_read.as_ref().is_some_and(|r| r.snapshot.complete && fresh_receipt(r.checked,now)) {
+            bail!("INPUT_CHANGED");
+        }
+        Ok(Some(gate.file))
+    })();
+    if result.is_err() { run.control.lock().stop("RECONCILIATION_REQUIRED",true,Utc::now()); }
+    result
 }
 
 /// Register exactly one stdin reader, using the channel owned by this same run.
