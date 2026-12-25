@@ -43,6 +43,12 @@ def test_rr27_archived_complete_main(monkeypatch, fault):
     _archived_main(monkeypatch, fault)
 
 
+@pytest.mark.parametrize('stage', ['verify-invalid-bound', 'seed-invalid-bound'])
+def test_r28_archived_late_refusal(monkeypatch, stage):
+    """Exercise a real cold-slot fault separately from the retired entry."""
+    _archived_main(monkeypatch, 'r28-empty', broker_probe=stage)
+
+
 @pytest.mark.parametrize('case', ['r28-empty','r28-transfer','r28-open'])
 def test_r28_native_first(monkeypatch, case):
     """Exercise both native cold slots up to the controller boundary, never start a child."""
@@ -411,6 +417,11 @@ def _incident_first(monkeypatch, case, args, data, source, archive, started, pub
     selector='service::predict_fun::account::runtime_claims::current_takeover::tests::r28_entry_native_probe'
     class EndOfRead(Exception):
         pass
+    verify_fault = broker_probe == 'verify-invalid-bound'
+    seed_fault = broker_probe == 'seed-invalid-bound'
+    receipts = []
+    if verify_fault or seed_fault:
+        broker_probe = seed_fault
     def reconcile(config,rpc_url,orders,output,*,environment,observation_intent=None):
         if observation_intent is None:
             final=control.read_public_config(config)
@@ -431,9 +442,21 @@ def _incident_first(monkeypatch, case, args, data, source, archive, started, pub
             calls.append('observe')
         assert not early
         native_case = 'r28-transfer' if fault == 'lateoperations' else 'r28-empty' if late else case
+        if verify_fault and observation_intent is None:
+            native_case = 'r28-open'
         bridge=NativeBridge(case=native_case,selector=selector)
         try:
             assert orders==bridge.metadata['orders']==batch['D']
+            if verify_fault and observation_intent is None:
+                assert receipts == ['OBSERVATION'] and not output.exists()
+                try:
+                    bridge.read('verify', config, output, orders=orders)
+                except ValueError:
+                    assert bridge.refusal == 'R28_OPEN_ORDER' and not bridge.receipts
+                    assert not output.exists()
+                    bridge.finish_refusal()
+                    raise
+                pytest.fail('verify accepted an open order')
             if case=='r28-open':
                 assert observation_intent is not None
                 with pytest.raises(ValueError,match='^NATIVE_REFUSED:R28_OPEN_ORDER$'):
@@ -444,6 +467,7 @@ def _incident_first(monkeypatch, case, args, data, source, archive, started, pub
                     observation_intent.frame if observation_intent else None,orders=orders)
                 prep=projection['restart_preparation']
                 assert prep['phase']==('OBSERVATION' if observation_intent else 'FINAL')
+                receipts.append(prep['phase'])
                 assert prep['schema_version']=='btc5m-unknown-recovery-preparation/2'
                 assert bool(prep['business_facts']['changes'])==(native_case=='r28-transfer')
                 if not observation_intent and fault == 'latereturn':
@@ -614,6 +638,9 @@ def _incident_first(monkeypatch, case, args, data, source, archive, started, pub
             calls.append('test-child')
             kwargs['env'] = dict(os.environ,R28_TEST_CONFIG=str(received),R28_TEST_CASE=case,
                                  PM_PREDICT_ACCOUNT=safety['account_identity']['trading_address'])
+            if seed_fault:
+                assert receipts == ['OBSERVATION', 'FINAL'] and case == 'r28-empty'
+                kwargs['env']['R28_TEST_CASE'] = 'r28-transfer'
             # The first-poll trace observes the original synchronous synthetic transport,
             # not the optional benchmark sleep before it. Cold readers keep their RTT.
             kwargs['env'].pop('YQUANT_SYNTH_RTT_MS', None)
@@ -639,6 +666,14 @@ def _incident_first(monkeypatch, case, args, data, source, archive, started, pub
                 stderr = drains.submit(process.stderr.read)
                 code = process.wait(timeout=150)
                 output, errors = stdout.result(), stderr.result()
+            if seed_fault:
+                assert not re.search(rb'Permission denied|Operation not permitted|Read-only file system', errors + output, re.I), 'PermissionError'
+                assert code == 101 and b'R28_BROKER_COMPLETE' not in output
+                assert errors.count(b'panicked at') == 1 and b'current_takeover.rs:372:' in errors
+                assert re.findall(rb'R28_[A-Z_]+', errors) == [b'R28_CASH_DRIFT']
+                print('T7_CHECK:R28_CASH_DRIFT')
+                calls.append('seed-refused')
+                raise EndOfRead
             if code or b'R28_BROKER_COMPLETE' not in output:
                 sites = re.findall(rb'panicked at (?:src/)?[a-zA-Z0-9_./-]+\.rs:(\d+)', errors)
                 reasons = ('STARTUP_SCOPE','CONTROL_CHANNEL','INPUT_CHANGED','RUN_STOPPED','BUDGET_UNCONFIRMED',
@@ -687,6 +722,16 @@ def _incident_first(monkeypatch, case, args, data, source, archive, started, pub
             return
         with pytest.raises(EndOfRead):
             launch._main(args)
+        if seed_fault:
+            assert calls == deliveries+['materialize','final','verify','rotate','arm','test-child','seed-refused']
+            assert collection.record['run_id'] == args.run_id and collection.record['state'] == 'ARMED'
+            assert guard.ACTIVATION_PATH.read_bytes() != old_bytes
+            assert created.count('launch-dispatch.json') == 1
+            assert (source.parent/args.run_id/'events.jsonl').read_bytes() == b''
+            assert control._incident_handoff.get() is None
+            _other_process_lock(False)
+            print('T7_CHECK:SEED_REFUSED_ARMED')
+            return
         assert calls == deliveries+['materialize','final','verify','rotate','arm','test-child','seed-runtime']
         assert created.count('launch-dispatch.json') == 1
         assert control._incident_handoff.get() is None
@@ -695,6 +740,14 @@ def _incident_first(monkeypatch, case, args, data, source, archive, started, pub
             assert collection.record['run_id'] == args.run_id
         return
     monkeypatch.setattr(control,'run',controller)
+    if verify_fault:
+        with pytest.raises(ValueError, match='^NATIVE_REFUSED:R28_OPEN_ORDER$'):
+            launch._main(args)
+        assert calls == deliveries+['materialize','final','verify'] and receipts == ['OBSERVATION']
+        assert collection.record == record and guard.ACTIVATION_PATH.read_bytes() == old_bytes
+        assert 'launch-dispatch.json' not in created and not (source.parent/args.run_id).exists()
+        print('T7_CHECK:VERIFY_OPEN_UNROTATED')
+        return
     if early or late:
         hold = (guard.AccountLock(safety['account_identity'], control.MODE_SIGNED_FUTURE_LIVE)
                 if fault == 'earlybusy' else contextlib.nullcontext())
@@ -946,109 +999,75 @@ def _archived_main(monkeypatch, fault, broker_probe=False):
     if incident:
         return _incident_first(monkeypatch, fault, args, data, source, archive, started, public,
                                events, safety, record, collection, calls, old_bytes, broker_probe)
-    bridge=NativeBridge(case='current-recovery')
-    if fault in ('verify-invalid-bound','seed-invalid-bound'):
-        bridge.fault=(fault.split('-')[0],'r27-bound-atom')
-    assert bridge.metadata['orders']==equity.recovery_declaration(public,events)
-    real_run=control.run
-    def reconcile(config,rpc_url,orders,output,*,environment,observation_intent=None):
-        assert orders==bridge.metadata['orders']
-        value=bridge.read('observe' if observation_intent else 'verify',config,output,
-            observation_intent.frame if observation_intent else None)
-        return {'exit_code':0,'projection':value}
-    monkeypatch.setattr(control.local_signer,'reconcile_account',reconcile)
-    def child(command,**kwargs):
-        calls.append('seed')
-        final=Path(command[command.index('--config')+1])
-        bridge.read('seed',final,root/'rr27-l1-next-seed.json')
-        bridge.finish()
-        wire=root/'rr27-l1-next-native-events.txt'
-        put(wire,''.join(line for line in bridge.lines if line.startswith('BTC5M_EVENT ') and
-            live.strict_json(line.removeprefix('BTC5M_EVENT '))['run_id']=='rr27-l1-next').encode())
-        return subprocess.Popen([sys.executable,'-B','-c','import pathlib,sys;sys.stdout.buffer.write(pathlib.Path(sys.argv[1]).read_bytes())',str(wire)],
-            stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    monkeypatch.setattr(control,'run',real_run if fault == 'ordinary-e' else
-                        lambda argv,**kw:real_run(argv,popen=child,**kw))
-    stages={'activate-first-read':3,'rotate-first-read':4,'dispatch-first-read':5}
-    checked=[]
-    original_recheck=launch._recheck_manual_inputs
-    def recheck(*values,**kwargs):
-        checked.append(len(checked)+1)
-        if fault == 'first-read-before-record' and len(checked) == 1:
-            target = args.startup_source_root / args.takeover_ref / 'reconciliation-pass-1.json'
-            target.write_bytes(target.read_bytes()+b'\n')
-        if fault in stages and len(checked)==stages[fault]:
-            target=next(path for path,_,_ in args.startup_verified_files
-                if path.name=='reconciliation-pass-1.json')
-            target.write_bytes(target.read_bytes()+b'\n')
-        return original_recheck(*values,**kwargs)
-    monkeypatch.setattr(launch,'_recheck_manual_inputs',recheck)
+    # A /3 safety envelope cannot authorize this incident. Never start a reader here.
+    before = guard.ACTIVATION_PATH.read_bytes()
+    frozen = {p:p.read_bytes() for p in source.iterdir()}
+    def unexpected(*args, **kwargs):
+        pytest.fail('retired incident reached reader or controller')
+    with monkeypatch.context() as stop:
+        stop.setattr(control.local_signer, 'reconcile_account', unexpected)
+        stop.setattr(control, 'run', unexpected)
+        with pytest.raises(launch.Refused) as refused:
+            launch._main(args)
+    expected = {'ancestor-activation':'UNEXPECTED_ACTIVATION', 'source-byte':'RESTART_APPROVAL_DRIFT'}
+    assert refused.value.reason == expected.get(fault, 'RESTART_APPROVAL_REQUIRED')
+    assert not calls and not producer_calls and collection.record == record
+    assert guard.ACTIVATION_PATH.read_bytes() == before
+    assert {p:p.read_bytes() for p in source.iterdir()} == frozen
+    assert not (root/'launch-attempts'/args.run_id).exists() and not (root/args.run_id).exists()
+    assert {p:p.read_bytes() for p in originals} == originals
     if fault == 'producer-index':
-        assert os.environ.get('RR27_PINS_FIXTURE_COPY') == '1'
         pins = live.strict_json(paths[-1].read_bytes())
-        pins['files'][0]['path'] = 'src/not-a-recognized-producer.rs'
-        paths[-1].write_bytes(live.canonical(pins)+b'\n')
+        equity.recognize_old_producer(started, pins)
+        changed = copy.deepcopy(pins)
+        changed['files'][0]['path'] = 'src/not-a-recognized-producer.rs'
+        with pytest.raises(ValueError, match='^UNRECOGNIZED_OLD_PRODUCER$'):
+            equity.recognize_old_producer(started, changed)
+        assert len(producer_calls) == 2 and live.strict_json(paths[-1].read_bytes()) == pins
+    if fault is None:
+        _strict_bound_pair(args, source, record, old_bytes, safety, data, now)
+        assert not calls and collection.record == record and guard.ACTIVATION_PATH.read_bytes() == before
+
+
+def _strict_bound_pair(args, source, record, old_bytes, safety, data, now):
+    """Exercise only the legacy native /3 reader, never an incident authorization."""
+    identity = args.startup_candidate_identity
+    binding = dict(run_id=args.run_id, attempt_id=args.run_id, risk_window_id=args.risk_window_id,
+                   authorization_ref=args.authorization_ref,
+                   candidate_identity={'binary_sha256':identity['binary_sha256']})
+    request = dict(binding=binding, candidate_identity=identity, source_root=source)
+    _, recovery = launch._read_predecessor_protection(record, old_bytes, safety, now, recovery=request)
+    raw = equity.canonical(data) + b'\n'
+    frame = equity.bind_observation(data, safety, binding, raw, now, recovery_input=recovery).frame
+    bridge = NativeBridge(case='current-recovery')
     try:
-        if fault in ('verify-invalid-bound','seed-invalid-bound'):
-            with pytest.raises(ValueError,match='NATIVE_REFUSED:'): launch._main(args)
-            assert len(bridge.receipts)==(1 if fault=='verify-invalid-bound' else 2)
-            assert calls==([] if fault=='verify-invalid-bound' else ['rotate','arm','seed'])
-            assert collection.record==record if fault=='verify-invalid-bound' else collection.record['run_id']=='rr27-l1-next'
-        elif fault == 'first-read-before-record':
-            with pytest.raises(launch.Refused,match='RESTART_APPROVAL_DRIFT'): launch._main(args)
-            assert len(checked) == len(bridge.receipts) == 1
-            assert calls == [] and collection.record == record
-            assert guard.ACTIVATION_PATH.read_bytes() == old_bytes
-            assert not (root/'launch-attempts'/args.run_id).exists()
-        elif fault in stages:
-            with pytest.raises(launch.Refused,match='RESTART_APPROVAL_DRIFT'): launch._main(args)
-            assert len(checked)==stages[fault] and len(bridge.receipts)==2
-            assert calls==(['rotate'] if fault=='dispatch-first-read' else [])
-            assert collection.record==(None if fault=='dispatch-first-read' else record)
-            assert (guard.ACTIVATION_PATH.read_bytes()==old_bytes)==(fault=='activate-first-read')
-        elif fault == 'ordinary-e':
-            assert not Path('/proc/self/fd/0').exists()
-            result = launch._main(args)
-            assert result['facts']['launcher_exit'] == result['facts']['child_returncode'] == 1
-            assert calls == ['rotate','arm'] and len(bridge.receipts) == 2
-            assert collection.record is not None
-            qualified = launch._qualify_predecessor(collection.record, account,
-                guard.ACTIVATION_PATH.read_bytes(), dt.datetime.now(dt.timezone.utc))
-            assert qualified['qualification']['kind'] == 'PRE_NATIVE_CONTROL_CHANNEL_EXIT'
-            assert (root/args.run_id/'events.jsonl').read_bytes() == b''
-            assert {path:path.read_bytes() for path in originals} == originals
-            return SimpleNamespace(root=root,account=account,template=live.strict_json(
-                (root/'rr27-l1-next-intent.json').read_bytes()),collection=collection,
-                calls=calls,guard_reads=reads,bridges=[],native_case='current-recovery')
-        elif fault is not None:
-            with pytest.raises(launch.Refused) as refused: launch._main(args)
-            assert calls==[] and bridge.receipts==[] and collection.record==record
-            if fault == 'producer-index': assert len(producer_calls) == 1
-            print('RR27_MAIN_REFUSED',fault,str(refused.value),'producer_calls',len(producer_calls))
-        else:
-            result=launch._main(args)
-            assert result['facts']['launcher_exit']==0
-            assert calls==['rotate','arm','seed']
-            assert len(bridge.receipts)==3
-            assert collection.record is not None
-            assert len(reads)>=4 and collection.record['run_id']=='rr27-l1-next'
-            recovery=bridge.receipts[0]['restart_preparation']['recovery_result']
-            assert recovery['input_sha256']==equity._sha(args.startup_recovery_input)
-            proofs=[receipt['restart_preparation'] for receipt in bridge.receipts[:2]]+[bridge.receipts[2]['reusable_slot']['seed_preparation']]
-            assert all(proof['recovery_result']['business_facts_sha256']==recovery['business_facts_sha256'] for proof in proofs)
-            for receipt in bridge.receipts:
-                slot=receipt['reusable_slot']
-                assert slot['signatures']==slot['posts']==slot['reserves']==0
-                assert slot['stats']['rpc']>0 and slot['stats']['rest']>0
-                assert slot['stats']['history_orders']==len(bridge.metadata['orders']) and slot['stats']['cache_hits']==0
-            final=control.read_public_config(Path(args.config))
-            directory=Path(args.config).parent
-            orders,_=launch._current_history_record(final,live.strict_json((root/'rr27-l1-next/started.json').read_bytes()),
-                live.strict_json((directory/'attempt-reserved.json').read_bytes()),
-                (directory/'attempt-reserved.json').read_bytes(),directory)
-            assert orders==bridge.metadata['orders']
-        assert {path:path.read_bytes() for path in originals}==originals
-    finally: bridge.close()
+        assert bridge.metadata['orders'] == safety['declared_orders']
+        for name in ('equal', 'plus-one'):
+            folder = source.parent/name
+            folder.mkdir()
+            config = folder/'account-read-config.json'
+            output = folder/'reconciliation-pass-1.json'
+            put(config, raw)
+            if name == 'equal':
+                value = bridge.read('observe', config, output, frame)
+                assert value['restart_preparation']['recovery_result']['input_sha256'] == equity._sha(recovery)
+                slot = value['reusable_slot']
+                assert slot['signatures'] == slot['posts'] == slot['reserves'] == 0
+                assert slot['stats']['history_orders'] == len(safety['declared_orders'])
+                assert slot['stats']['cache_hits'] == 0 and output.is_file()
+                print('T7_CHECK:STRICT_EQUAL')
+            else:
+                bridge.fault = ('observe','r27-bound-atom')
+                with pytest.raises(ValueError) as rejected:
+                    bridge.read('observe', config, output, frame)
+                # HistoryFailureContext retains the original display above the cause.
+                assert str(rejected.value) == (
+                    'NATIVE_REFUSED:RESTART_APPROVAL_DRIFT: RESTART_APPROVAL_DRIFT')
+                assert not output.exists() and len(bridge.receipts) == 1
+                bridge.finish_refusal()
+                print('T7_CHECK:STRICT_PLUS_ONE')
+    finally:
+        bridge.close()
 
 
 RR27_HANDOFF_CASES = {
@@ -2621,7 +2640,7 @@ def rr27_public_next(env, monkeypatch, capsys, run, *, ordinary=False, before_ma
             elif len(reader.receipts) == 2:
                 reader.finish()
             elif (run == 'rr27-public-late-rejected' and result == 1 and predicates
-                    and 'line 615, in _reusable_bound' in predicates[0] and '_recheck_manual_inputs' in predicates[0]
+                    and 'line 696, in _reusable_bound' in predicates[0] and '_recheck_manual_inputs' in predicates[0]
                     and [r['operation'] for r in reader.requests] == ['observe']
                     and [r['restart_preparation']['phase'] for r in reader.receipts] == ['OBSERVATION']):
                 reader.process.stdin.close()
@@ -2846,6 +2865,9 @@ def test_rr27_public_second_read_time_gate(monkeypatch, capsys, second_offset):
 def rr27_public_ordinary_e(monkeypatch, capsys):
     """Produce a new E from a new native normal origin, never from an archive."""
     anchor, timeline = rr27_test_timeline(monkeypatch)
+    # The ordinary child checks confirmation against real UTC, outside the test clock.
+    anchor -= dt.timedelta(hours=6, seconds=1)
+    timeline[:] = [anchor, anchor + dt.timedelta(hours=6)]
     env = bootstrap_public_history(monkeypatch)
     timeline[0] = anchor + dt.timedelta(hours=6, seconds=1)
     timeline[1] = anchor + dt.timedelta(hours=12, seconds=1)
@@ -2941,8 +2963,11 @@ def test_rr27_public_e_n2_n3(monkeypatch, capsys):
 
 @pytest.mark.parametrize('case', ['source','truncated','extra_log','signal','forced',
     'symlink','hardlink','dispatch-extra','dispatch-duplicate'])
-def test_rr27_public_nine_early_refusals(monkeypatch, capsys, case):
+def test_rr27_public_nine_early_refusals(monkeypatch, capsys, case, request):
     """Reject each independently mutated real ordinary E before first cold read."""
+    if case == 'source':
+        # Only the private single-case overlay supplies a writer; never open host sources.
+        drift = request.getfixturevalue('r28_isolated_main_drift')
     env, anchor, timeline = rr27_public_ordinary_e(monkeypatch, capsys)
     timeline[0] = anchor + dt.timedelta(hours=6, seconds=2)
     timeline[1] = anchor + dt.timedelta(hours=12, seconds=2)
@@ -2952,9 +2977,7 @@ def test_rr27_public_nine_early_refusals(monkeypatch, capsys, case):
     def mutate():
         log = e_dir/'run-log.txt'
         if case == 'source':
-            source = ROOT/'home/rr27-source-main.rs'
-            assert source.is_file() and not source.is_symlink()
-            source.write_bytes(source.read_bytes()+b'\n// isolated R27 source drift\n')
+            drift(control.BOT/'src/main.rs')
         elif case in ('truncated','extra_log'):
             raw = log.read_bytes()
             assert raw
@@ -2988,15 +3011,15 @@ def test_rr27_public_nine_early_refusals(monkeypatch, capsys, case):
     response = json.loads(record['stdout'].strip().splitlines()[-1])
     assert response['status'] in ('REFUSED_NO_RETRY','STOPPED_NO_RETRY'), result
     checks = {
-        'source': ('HISTORY_REQUIRES_TAKEOVER', '_require(len(matches) == 1, HISTORY)'),
+        'source': ('HISTORY_REQUIRES_TAKEOVER', 'line 533, in _r28_pair_inputs'),
         'truncated': ('HISTORY_REQUIRES_TAKEOVER', '_require(raw("events.jsonl") == b"" and raw("run-log.txt")'),
         'extra_log': ('HISTORY_REQUIRES_TAKEOVER', '_require(raw("events.jsonl") == b"" and raw("run-log.txt")'),
         'signal': ('HISTORY_REQUIRES_TAKEOVER', '_require(_equal(ended, dict('),
         'forced': ('HISTORY_REQUIRES_TAKEOVER', '_require(_equal(ended, dict('),
-        'symlink': ('HISTORY_IDENTITY', 'line 1026, in _read_direct_source'),
-        'hardlink': ('HISTORY_IDENTITY', 'line 1033, in _read_direct_source'),
-        'dispatch-extra': ('HISTORY_IDENTITY', 'line 1077, in _reusable_exit_window'),
-        'dispatch-duplicate': ('HISTORY_IDENTITY', 'line 1077, in _reusable_exit_window'),
+        'symlink': ('HISTORY_IDENTITY', 'line 1030, in _read_direct_source'),
+        'hardlink': ('HISTORY_IDENTITY', 'line 1037, in _read_direct_source'),
+        'dispatch-extra': ('HISTORY_IDENTITY', 'line 1081, in _reusable_exit_window'),
+        'dispatch-duplicate': ('HISTORY_IDENTITY', 'line 1081, in _reusable_exit_window'),
     }
     expected_reason, predicate = checks[case]
     assert response['reason'] == expected_reason, result
@@ -3030,7 +3053,7 @@ def test_rr27_public_direct_drift_after_cold_read(monkeypatch, capsys, slot):
         record = rr27_public_next(env, step, capsys, 'rr27-public-late-rejected')
     put(env.root/('rr27-public-late-'+slot+'.json'), {'reached':reached,'public':record})
     count = 1 if slot == 'observe' else 2
-    assert record['native_reader_exits'] == [0] and 'line 615, in _reusable_bound' in record['predicate_failures'][0]
+    assert record['native_reader_exits'] == [0] and 'line 696, in _reusable_bound' in record['predicate_failures'][0]
     assert [req['operation'] for req in record['native_requests'][0]] == ['observe', 'verify'][:count]
     assert [row['reusable_slot']['operation'] for row in record['native_receipts'][0]] == ['observe', 'verify'][:count]
     assert len(reached) == 1 and reached[0]['receipts'] == count
