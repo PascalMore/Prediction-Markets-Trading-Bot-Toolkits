@@ -13,13 +13,20 @@ import re
 import stat
 from typing import Any, BinaryIO, Callable
 
-from btc5m_control import candidate_input_error
-
 SCHEMA_VERSION = "btc5m-controlled-live.v1"
 EVENT_PREFIX = b"BTC5M_EVENT "
 MAX_LINE_BYTES = 65536
 # Activation policy is shared by metadata, guard and controller.
 _ACTIVATION_WINDOWS = {"supervised": dt.timedelta(hours=6), "unattended": dt.timedelta(hours=24)}
+
+
+def __getattr__(name: str) -> Any:
+    """Expose the original candidate validator without loading it for audit reads."""
+    if name == "candidate_input_error":
+        from btc5m_control import candidate_input_error
+
+        return candidate_input_error
+    raise AttributeError(name)
 
 
 def activation_window_allowed(mode: str, duration: dt.timedelta) -> bool:
@@ -434,6 +441,8 @@ class LiveRelations:
                                                   "phase": "EVALUATE", "attempt": None}
                 else:
                     require(prior is not None)
+                    from btc5m_control import candidate_input_error
+
                     require(candidate_input_error(prior["frozen"], decision, event["market_id"],
                                                   prior["market"]) is None)
                     if decision["phase"] == "PRE_SUBMIT":

@@ -377,6 +377,10 @@ async fn bare_buy_in_controlled_phase1_live_never_reaches_original_adapter() {
 
 /// Local risk-seam fixture only: no client, signer, transport or second ledger.
 pub(super) fn risk_fixture() -> (Broker, Arc<crate::service::observation::FixtureClock>) {
+    risk_fixture_with_cash(100 * SCALE)
+}
+
+pub(super) fn risk_fixture_with_cash(cash: u128) -> (Broker, Arc<crate::service::observation::FixtureClock>) {
     use crate::config::{ControlledMode, ControlledRun, StrategyLimits};
     use crate::service::observation::FixtureClock;
     let now = Utc::now();
@@ -402,7 +406,7 @@ pub(super) fn risk_fixture() -> (Broker, Arc<crate::service::observation::Fixtur
         },
     };
     let baseline = crate::service::venue::AccountSnapshot {
-        identity: identity.clone(), collateral_atoms: Some(U256::from(100 * SCALE)),
+        identity: identity.clone(), collateral_atoms: Some(U256::from(cash)),
         gas_atoms: Some(U256::from(1000)), positions: vec![], positions_explained: true,
         settled_zero: vec![],
         claimed_win: vec![],
@@ -421,7 +425,10 @@ pub(super) fn risk_fixture() -> (Broker, Arc<crate::service::observation::Fixtur
 }
 
 fn apply_risk_fill(broker: &Broker, market_id: u64, cash: u128, final_fill: bool) {
-    let mut reading = snapshot(1, 5 * SCALE, cash, SCALE / 10);
+    apply_risk_reading(broker, market_id, snapshot(1, 5 * SCALE, cash, SCALE / 10), final_fill);
+}
+
+fn apply_risk_reading(broker: &Broker, market_id: u64, mut reading: ExecutionSnapshot, final_fill: bool) {
     let mut state = broker.state.lock();
     reading.identity.local_attempt_id = live::next_attempt_id(&mut state.live);
     reading.identity.market_id = market_id;
@@ -3170,6 +3177,126 @@ pub(super) fn interruption(broker: &Broker, at: Boundary, cause: &'static str)
     (reader, Arc::new(Interruption { at, cause, pin, writer: Mutex::new(Some(writer)),
         reached: AtomicBool::new(false) }))
 }
+
+// Local account-read seam only. No restart approval, incident control or seed.
+async fn r28_funding_pair(axis: &str) {
+    use crate::bot::runtime::live_accounting::{check_caps, risk_exposure};
+    use crate::models::{OrderType, PlannedOrder};
+    let mut reference = None;
+    for short in [false, true] {
+        let (broker, _, market, book, candidate, transport, trace) =
+            sending_fixture_with_trace("terminal").await;
+        let venue = broker.taker.as_ref().unwrap();
+        let order = PlannedOrder {
+            venue: venue.id(), token_id: candidate.token().into(), side: Side::Buy,
+            shares: candidate.gross_shares(), limit_price: candidate.limit_price(),
+            usd_notional: candidate.gross_shares() * candidate.limit_price(),
+            order_type: OrderType::Fak, source_trade_hash: None,
+        };
+        let wanted = venue.controlled_reservation_atoms(&order).unwrap();
+        assert!(wanted > U256::ZERO);
+        assert_eq!(*reference.get_or_insert(wanted), wanted);
+        let atom = U256::from(u8::from(short));
+        let opening = U256::from(100 * SCALE);
+        let prior = U256::from(SCALE / 2);
+        let (cash, budget, spent) = match axis {
+            "F" => (wanted - atom, wanted + prior, U256::ZERO),
+            "B" => (opening, wanted - atom, U256::ZERO),
+            "S" => (opening - prior - atom, wanted + prior, prior + atom),
+            _ => unreachable!(),
+        };
+        {
+            let mut state = broker.state.lock();
+            let mut baseline = state.live.baseline.clone().unwrap();
+            assert_eq!(baseline.collateral_atoms, Some(opening));
+            state.live.controlled.as_mut().unwrap().options.params.budget = budget;
+            if axis == "F" {
+                // Supply one synthetic opening snapshot to both consumers; never
+                // edit an installed receipt or imply this came from the fixed RPC.
+                baseline.collateral_atoms = Some(cash);
+                state.live.baseline = Some(baseline.clone());
+                let receipt = account_receipt(&state).unwrap();
+                record_account_read(&mut state, &baseline, receipt).unwrap();
+            }
+        }
+        if axis == "S" {
+            let mut fill = snapshot(1, 5 * SCALE, spent.to::<u128>(), SCALE / 10);
+            fill.identity.account = broker.identity.clone().unwrap();
+            apply_risk_reading(&broker, 2, fill, true);
+        }
+        let before = {
+            let state = broker.state.lock();
+            let run = state.live.controlled.as_ref().unwrap();
+            let read = run.account_read.as_ref().unwrap();
+            assert!(read.matches(&state.live, run.phase1.clock.now().unwrap()));
+            assert_eq!(read.snapshot.identity, run.identity);
+            assert_eq!(read.snapshot.collateral_atoms, Some(cash));
+            assert_eq!(state.live.net_cash.values().copied().sum::<U256>(), spent);
+            assert!(run.may_add_risk() && !run.must_end() && !run.loss_latched);
+            assert_eq!(market.id, 1);
+            assert_eq!(state.live.attempts.len(), usize::from(axis == "S"));
+            for handle in state.live.attempts.values() {
+                let record = handle.lock();
+                assert_eq!(record.phase, AttemptPhase::Closed);
+                assert_eq!(record.identity.market_id, 2);
+                assert_eq!(record.identity.account, run.identity);
+            }
+            let risk = risk_exposure(&state.live).unwrap();
+            assert_eq!(risk.reserved, U256::ZERO);
+            let available = cash.min(run.options.params.budget - spent);
+            assert_eq!(available, wanted - atom);
+            let caps = check_caps(&run.options.params, wanted, U256::ZERO, U256::ZERO,
+                risk.cost, risk.reserved, available);
+            assert!(caps.order_ok && caps.market_ok && caps.total_ok);
+            assert_eq!(caps.available_ok, !short);
+            (state.live.next_attempt_id, state.live.attempts.len(), state.live.reservations.clone())
+        };
+        assert_eq!(transport.signs.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.posts.load(Ordering::SeqCst), 0);
+        let locked = broker.state.clone();
+        *trace.first_post.lock().unwrap() = Some(Box::new(move || assert!(locked.try_lock().is_none())));
+        let ack = (!short).then(|| ack_next_with(broker.clone(), move |broker| {
+            let state = broker.state.lock();
+            assert_eq!(state.live.reservations[&(before.0 + 1)], wanted);
+        }));
+        let outcome = broker.take_live_candidate(taker::LiveCandidateRequest {
+            market: &market, yes_book: &book, candidate: &candidate }).await.unwrap();
+        if let Some(ack) = ack { ack.join().unwrap(); }
+        let state = broker.state.lock();
+        assert!(!state.live.controlled.as_ref().unwrap().loss_latched);
+        assert_eq!(transport.signs.load(Ordering::SeqCst), usize::from(!short));
+        assert_eq!(transport.posts.load(Ordering::SeqCst), usize::from(!short));
+        assert_eq!(trace.first_post.lock().unwrap().is_some(), short);
+        assert_eq!(trace.posted.lock().unwrap().len(), usize::from(!short));
+        if short {
+            assert_eq!(outcome.result, TakeResult::Blocked(Blocked::InsufficientCash));
+            assert!(outcome.guard.is_none() && outcome.attempt_id.is_none());
+            assert_eq!(state.live.next_attempt_id, before.0);
+            assert_eq!(state.live.attempts.len(), before.1);
+            assert_eq!(state.live.reservations, before.2);
+        } else {
+            let id = before.0 + 1;
+            assert_eq!(outcome.attempt_id, Some(id));
+            assert_eq!(state.live.next_attempt_id, id);
+            assert_eq!(state.live.attempts.len(), before.1 + 1);
+            let guard = outcome.guard.as_ref().unwrap();
+            assert!(guard.is_acked() && guard.was_consumed());
+            let record = state.live.attempts[&id].lock();
+            assert_eq!(record.r0, wanted);
+            assert_eq!(record.identity.market_id, market.id);
+            let posts = trace.posted.lock().unwrap();
+            assert_eq!(posts[0]["data"]["order"]["hash"], record.identity.signed_hash.as_ref().unwrap().as_str());
+        }
+        println!("T9 {axis} short={short} W={wanted} F={cash} B={budget} S={spent}");
+    }
+}
+
+#[tokio::test]
+async fn r28_local_cash_pair() { Box::pin(r28_funding_pair("F")).await; }
+#[tokio::test]
+async fn r28_budget_pair() { Box::pin(r28_funding_pair("B")).await; }
+#[tokio::test]
+async fn r28_closed_spend_pair() { Box::pin(r28_funding_pair("S")).await; }
 
 pub(super) async fn incident_send_boundaries(
     approval: &crate::service::predict_fun::account::manual_restart_1d6a::RestartApproval,

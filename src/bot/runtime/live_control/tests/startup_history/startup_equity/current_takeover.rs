@@ -3,6 +3,51 @@ use super::*;
 
 use restart::n25_fault_trader;
 
+#[test]
+fn r28_first_cash_loss_boundary_is_sticky() {
+    use crate::bot::runtime::live_accounting::SignedAtoms;
+    use crate::bot::runtime::live_events::{flush_events, prepare_lifecycle, state_accounting};
+    use crate::config::run_parameters::startup_equity_loss;
+    for loss in [1_999_999_999_999_999_999u128, 2_000_000_000_000_000_000, 2_000_000_000_000_000_001] {
+        let (broker, _) = candidate_tests::risk_fixture_with_cash(10_000_004_999_999_999_999);
+        let limit = {
+            let mut state = broker.state.lock();
+            let run = state.live.controlled.as_mut().unwrap();
+            let opening = run.account_read.as_ref().unwrap().snapshot.collateral_atoms.unwrap();
+            let limit = startup_equity_loss(opening, 2000).unwrap();
+            assert_eq!(limit, U256::from(2_000_000_000_000_000_000u128));
+            run.options.params.budget = U256::from(9_000_000_000_000_000_000u128);
+            run.options.params.loss = limit;
+            assert!(run.loss_trigger.is_none() && !run.loss_latched && run.may_add_risk());
+            limit
+        };
+        super::super::r24_apply_loss_fill(&broker, loss + 2_450_000_000_000_000_000, 0.5);
+        let mut state = broker.state.lock();
+        let pnl = SignedAtoms::negative(U256::from(loss));
+        assert_eq!(state_accounting(&state).net_pnl, Some(pnl));
+        let hit = U256::from(loss) >= limit;
+        let run = state.live.controlled.as_ref().unwrap();
+        assert_eq!(run.loss_latched, hit);
+        assert_eq!(run.loss_trigger, hit.then_some(pnl));
+        assert_eq!(run.must_end(), hit);
+        println!("T9 loss={loss} limit={limit} hit={hit}");
+        if !hit { assert!(run.may_add_risk()); continue; }
+        assert_eq!(run.control.lock().stop.as_ref().unwrap().reason, "LOSS_LATCH");
+        assert!(!run.may_add_risk());
+        let events = prepare_lifecycle(&mut state).unwrap();
+        assert_eq!(events.len(), 2);
+        flush_events(events).unwrap();
+        state.marks.insert("1".into(), 0.99);
+        refresh_live_risk(&mut state);
+        assert!(!state_accounting(&state).net_pnl.unwrap().is_negative());
+        assert!(prepare_lifecycle(&mut state).unwrap().is_empty());
+        let run = state.live.controlled.as_ref().unwrap();
+        assert_eq!(run.loss_trigger, Some(pnl));
+        assert!(run.loss_latched && run.must_end() && !run.may_add_risk());
+        assert_eq!(run.control.lock().stop.as_ref().unwrap().reason, "LOSS_LATCH");
+    }
+}
+
 // Start after acceptance, before any execution read. No submission path is exercised here.
 async fn r28_claim_replay(broker: &Broker, source: &PredictFunTrader, wrong: bool,
     observe: impl FnOnce(&PredictFunTrader, crate::service::venue::AttemptHandle) -> Box<dyn FnOnce(bool)>,
@@ -1025,4 +1070,277 @@ async fn n25_loss_and_send(params: &crate::config::RunParameters, approval: &res
         assert!(result.is_ok());
     }
     println!("N25_A3_REAL_SEND healthy_POST=1 equal_POST=0 sticky=true");
+}
+
+fn r28_latch_events(loss: u128) {
+    use crate::bot::runtime::live_accounting::SignedAtoms;
+    use crate::bot::runtime::live_events::{flush_events, prepare_lifecycle, state_accounting};
+    use crate::config::run_parameters::startup_equity_loss;
+
+    let (broker, _) = candidate_tests::risk_fixture_with_cash(10_000_004_999_999_999_999);
+    let limit = {
+        let mut state = broker.state.lock();
+        let run = state.live.controlled.as_mut().unwrap();
+        let opening = run.account_read.as_ref().unwrap().snapshot.collateral_atoms.unwrap();
+        assert_eq!(opening, U256::from(10_000_004_999_999_999_999u128));
+        let limit = startup_equity_loss(opening, 2000).unwrap();
+        assert_eq!(limit, U256::from(2_000_000_000_000_000_000u128));
+        run.options.params.budget = U256::from(9_000_000_000_000_000_000u128);
+        run.options.params.loss = limit;
+        assert!(run.loss_trigger.is_none() && !run.loss_latched && run.may_add_risk());
+        assert!(run.control.lock().stop.is_none());
+        assert_eq!(run.emitter.last_seq(), 0);
+        limit
+    };
+    super::super::r24_apply_loss_fill(&broker, loss + 2_450_000_000_000_000_000, 0.5);
+    let pnl = SignedAtoms::negative(U256::from(loss));
+    let hit = U256::from(loss) >= limit;
+    for recovered in [false, true] {
+        let mut state = broker.state.lock();
+        if recovered {
+            state.marks.insert("1".into(), 0.99);
+            refresh_live_risk(&mut state);
+        }
+        let accounting = state_accounting(&state);
+        assert_eq!(accounting.status, "COMPLETE");
+        assert_eq!(accounting.loss_latched, hit);
+        if recovered {
+            assert!(!accounting.net_pnl.unwrap().is_negative());
+        } else {
+            assert_eq!(accounting.net_pnl, Some(pnl));
+        }
+        let run = state.live.controlled.as_ref().unwrap();
+        let stop = run.control.lock().stop.as_ref().map(|stop| stop.reason.clone());
+        assert_eq!(stop.as_deref(), hit.then_some("LOSS_LATCH"));
+        assert_eq!(run.loss_trigger, hit.then_some(pnl));
+        assert_eq!(run.loss_latched, hit);
+        assert_eq!(run.must_end(), hit);
+        assert_eq!(run.may_add_risk(), !hit);
+        let emitter = run.emitter.clone();
+        let before = emitter.last_seq();
+        // Keep ledger observations distinct from the emitter's own wire frames.
+        let ledger = serde_json::json!({
+            "loss": loss.to_string(), "limit": limit.to_string(), "recovered": recovered,
+            "window": run.options.risk_window_id, "net": accounting.net_pnl.unwrap().to_text(),
+            "status": accounting.status, "latched": accounting.loss_latched,
+            "trigger": run.loss_trigger.map(|value| value.to_text()), "stop": stop,
+            "end": run.must_end(), "may_add": run.may_add_risk(), "before": before,
+        });
+        let events = prepare_lifecycle(&mut state).unwrap();
+        assert_eq!(events.len(), if hit && !recovered { 2 } else { 0 });
+        drop(state);
+        flush_events(events).unwrap();
+        assert!(!emitter.output_failed());
+        assert_eq!(emitter.last_seq(), if hit { 2 } else { 0 });
+        println!("R28_LEDGER {ledger} after={}", emitter.last_seq());
+        if !hit {
+            break;
+        }
+    }
+}
+
+#[test]
+fn r28_latch_events_below() {
+    r28_latch_events(1_999_999_999_999_999_999);
+}
+
+#[test]
+fn r28_latch_events_equal() {
+    r28_latch_events(2_000_000_000_000_000_000);
+}
+
+#[test]
+fn r28_latch_events_above() {
+    r28_latch_events(2_000_000_000_000_000_001);
+}
+
+// Money mirrors only: no restart authorization, signing or send path.
+fn r28_capped_parameters(opening: U256) -> crate::config::RunParameters {
+    use crate::config::run_parameters::{startup_equity_loss, RunParameters, StartupEquityIntent};
+    let mut public = serde_json::json!({
+        "controlled_run": {"budget_usdt": 9, "operations_mode": "supervised",
+            "duration_seconds": 3600, "loss_policy": "startup_equity_percent_v1", "max_loss_bps": 2000},
+        "strategies": {"btc_arb": {"order_usd": 1}, "limits": {
+            "max_order_usd": 1, "max_market_usd": 1, "max_total_usd": 6}}
+    });
+    let intent = StartupEquityIntent::from_raw(&public.to_string()).unwrap();
+    let loss = startup_equity_loss(opening, intent.bps).unwrap();
+    let one = U256::from(1_000_000_000_000_000_000u128);
+    assert_eq!(loss, one * U256::from(2));
+    public["strategies"]["limits"]["max_loss_usd"] = 2.into();
+    public["manual_restart_1d6a"] = serde_json::json!({
+        "schema_version": "btc5m-manual-restart/2", "cash_atoms": opening.to_string(),
+        "budget_atoms": intent.budget.to_string(), "remaining_loss_atoms": loss.to_string(),
+        "operations_mode": intent.operations_mode, "duration_seconds": intent.duration_seconds,
+        "loss_policy": "startup_equity_percent_v1", "max_loss_bps": intent.bps
+    });
+    let params = RunParameters::from_raw(&public.to_string()).unwrap();
+    assert_eq!(params, RunParameters { budget: intent.budget, target: intent.target,
+        order: intent.order, market: intent.market, total: intent.total, loss });
+    assert!(params.target > U256::ZERO && params.ordered() && params.budget <= opening);
+    assert_eq!((params.target, params.order, params.market), (one, one, one));
+    assert_eq!((params.total, params.budget), (one * U256::from(6), one * U256::from(9)));
+    params
+}
+
+fn r28_capped_protection(last_fee: u128, expected_loss: u128) {
+    use crate::bot::runtime::live_accounting::{self as ledger, SignedAtoms};
+    use crate::bot::runtime::live_events::{flush_events, prepare_lifecycle, state_accounting};
+    use crate::models::Side;
+    use crate::service::venue::{Accounting, AttemptPhase, AttemptRecord, Closure, ExecutionSnapshot,
+        Field, OrderIdentity, Quantity, QuantityClass, Submission};
+
+    const OPENING: u128 = 10_000_004_999_999_999_999;
+    let (broker, _) = candidate_tests::risk_fixture_with_cash(OPENING);
+    let mut state = broker.state.lock();
+    let run = state.live.controlled.as_mut().unwrap();
+    let mut account = run.account_read.as_ref().unwrap().snapshot.clone();
+    let opening = account.collateral_atoms.unwrap();
+    assert_eq!(opening, U256::from(OPENING));
+    let params = r28_capped_parameters(opening);
+    run.options.params = params;
+    let now = run.phase1.clock.now().unwrap();
+    let unit = U256::from(1_000_000_000_000_000_000u128);
+    let gross = U256::from(2) * unit;
+    let price = unit / U256::from(2);
+    let cash = gross * price / unit;
+    let expected_cost = U256::from(5) * unit;
+    let r0 = ledger::controlled_buy_max_cash(cash);
+    assert_eq!(r0, params.target);
+    assert!(r0 >= U256::from(ledger::MIN_ORDER_ATOMS) && r0 <= params.order);
+    let mut value = U256::ZERO;
+    let mut recovered_value = U256::ZERO;
+    for market in 1..=5u64 {
+        let token = market.to_string();
+        let run = state.live.controlled.as_ref().unwrap();
+        assert_eq!(run.options.params, params);
+        assert!(run.may_add_risk() && !run.loss_latched && run.loss_trigger.is_none());
+        assert!(run.control.lock().stop.is_none());
+        assert_eq!(run.emitter.last_seq(), 0);
+        let spent = cash * U256::from(market - 1);
+        let official = run.account_read.as_ref().unwrap().snapshot.collateral_atoms.unwrap();
+        assert_eq!(official, opening - spent);
+        let prior = ledger::risk_exposure(&state.live).unwrap();
+        assert_eq!((prior.cost, prior.reserved), (spent, U256::ZERO));
+        assert!(!prior.markets.contains_key(&market) && r0 <= params.market);
+        assert!(spent + r0 <= params.total && spent + r0 <= params.budget && r0 <= official);
+        // A bounded share fee, not a cash surcharge. Only the last fill varies.
+        let fee = U256::from(if market == 5 { last_fee } else { 80_000_000_000_000_000 });
+        let net = gross - fee;
+        assert!(net >= ledger::minimum_net_shares(gross, 500).unwrap());
+        let id = live::next_attempt_id(&mut state.live);
+        assert_eq!(id, market);
+        let identity = OrderIdentity { local_attempt_id: id, signed_hash: None, venue_order_id: None,
+            market_id: market, token_id: token.clone(), side: Side::Buy, account: account.identity.clone() };
+        let handle = live::reserve_attempt(&mut state.live, AttemptRecord {
+            identity: identity.clone(), request_gross_atoms: gross, r0, reserved_sell: U256::ZERO,
+            phase: AttemptPhase::MayHaveSubmitted, submission: Submission::Accepted, last_reason: None });
+        let pending = ledger::risk_exposure(&state.live).unwrap();
+        assert_eq!(state.live.reservations[&id], r0);
+        assert_eq!((pending.cost, pending.reserved), (spent, r0));
+        assert_eq!(pending.markets[&market], (U256::ZERO, r0));
+        state.marks.insert(token.clone(), 0.3125);
+        state.live.controlled.as_mut().unwrap().mark_receipts.insert(token.clone(), now);
+        let fill = ExecutionSnapshot {
+            identity, submission: Submission::Accepted,
+            quantity: Quantity::Known { gross_q_atoms: gross, class: QuantityClass::Full },
+            accounting: Accounting { gross_cash: Field::Known(cash), collateral_fee: Field::Known(U256::ZERO),
+                share_fee: Field::Known(fee), net_cash: Field::Known(cash),
+                net_inventory: Field::Known(net), vwap: Field::Known(price) },
+            accounting_gross_q: Some(gross), generation: 1, pages_complete: true,
+            closure: Closure::Final { final_gross_q: gross, evidence: "synthetic-full".into() },
+            gross_q_before: gross, gross_q_after: gross, observed_at: now.utc,
+            source: "offline-capped-buy".into(), tx_hash: None,
+        };
+        let applied = live::apply_snapshot_detailed(&mut state, &fill).unwrap();
+        assert!(applied.applied && handle.lock().phase == AttemptPhase::Closed);
+        assert_eq!(state.live.applied_q[&id], gross);
+        assert_eq!(state.live.applied_cash[&id], cash);
+        assert!(matches!(fill.accounting.vwap, Field::Known(v) if v * state.live.applied_q[&id] == cash * unit));
+        assert_eq!(state.live.applied_collateral_fee[&id], U256::ZERO);
+        assert_eq!(state.live.applied_share_fee[&id], fee);
+        assert_eq!((state.live.net_cash[&id], state.live.net_inventory[&id]), (cash, net));
+        assert_eq!(state.live.reservations[&id], U256::ZERO);
+        let closed = ledger::risk_exposure(&state.live).unwrap();
+        assert_eq!(closed.markets[&market], (cash, U256::ZERO));
+        assert_eq!((closed.cost, closed.reserved), (spent + cash, U256::ZERO));
+        assert!(closed.cost + closed.reserved < params.total);
+        account.positions.push((token, net));
+        account.collateral_atoms = Some(opening - closed.cost);
+        let receipt = account_receipt(&state).unwrap();
+        record_account_read(&mut state, &account, receipt).unwrap();
+        // Exact per-position floors at 5/16, then 3/4, independent of the float projection.
+        value += net * U256::from(5) / U256::from(16);
+        recovered_value += net * U256::from(3) / U256::from(4);
+        let book = state_accounting(&state);
+        assert_eq!(book.status, "COMPLETE");
+        assert_eq!(book.net_pnl, SignedAtoms::checked_sub(value, closed.cost));
+        assert_eq!(book.cash, Some(params.budget - closed.cost));
+        assert_eq!(book.available, book.cash);
+        println!("CAP_FILL {id} {gross} {price} {cash} {fee} {net} {r0} {} {} {} {}",
+            pending.reserved, closed.reserved, closed.cost, book.net_pnl.unwrap().to_text());
+    }
+    drop(state);
+    let first = SignedAtoms::negative(U256::from(expected_loss));
+    let hit = U256::from(expected_loss) >= params.loss;
+    for recovered in [false, true] {
+        let mut state = broker.state.lock();
+        if recovered {
+            for mark in state.marks.values_mut() { *mark = 0.75; }
+            refresh_live_risk(&mut state);
+            assert!(recovered_value > expected_cost);
+            value = recovered_value;
+        }
+        let book = state_accounting(&state);
+        assert_eq!((book.status.as_str(), book.reason.as_str()), ("COMPLETE", "NONE"));
+        assert_eq!(book.cash, Some(params.budget - expected_cost));
+        assert_eq!(book.available, book.cash);
+        assert_eq!((book.reserved, book.cost), (Some(U256::ZERO), Some(expected_cost)));
+        assert_eq!(book.realized, Some(SignedAtoms::zero()));
+        assert_eq!(book.unrealized, SignedAtoms::checked_sub(value, expected_cost));
+        assert_eq!(book.net_pnl, book.unrealized);
+        assert_eq!(book.nav, Some(SignedAtoms::positive(params.budget - expected_cost + value)));
+        if !recovered { assert_eq!(book.net_pnl, Some(first)); }
+        let run = state.live.controlled.as_ref().unwrap();
+        assert_eq!(run.loss_trigger, hit.then_some(first));
+        assert_eq!((book.loss_latched, run.loss_latched), (hit, hit));
+        assert_eq!((run.must_end(), run.may_add_risk()), (hit, !hit));
+        let stop = run.control.lock().stop.as_ref().map(|stop| stop.reason.clone());
+        assert_eq!(stop.as_deref(), hit.then_some("LOSS_LATCH"));
+        let emitter = run.emitter.clone();
+        let observation = serde_json::json!({
+            "opening": opening.to_string(), "budget": params.budget.to_string(), "bps": 2000,
+            "target": params.target.to_string(), "order": params.order.to_string(),
+            "market": params.market.to_string(), "total": params.total.to_string(),
+            "limit": params.loss.to_string(), "window": run.options.risk_window_id,
+            "time": now.utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "book": book.to_json(), "before": emitter.last_seq(), "recovered": recovered,
+            "trigger": run.loss_trigger.map(|v| v.to_text()), "stop": stop,
+            "end": run.must_end(), "may_add": run.may_add_risk()
+        });
+        println!("CAP_BOOK {observation}");
+        let events = prepare_lifecycle(&mut state).unwrap();
+        assert_eq!(events.len(), if hit && !recovered { 2 } else { 0 });
+        drop(state);
+        flush_events(events).unwrap();
+        assert!(!emitter.output_failed());
+        assert_eq!(emitter.last_seq(), if hit { 2 } else { 0 });
+        println!("CAP_END {}", emitter.last_seq());
+        if !hit { break; }
+    }
+}
+
+#[test]
+fn r28_capped_protection_below() {
+    r28_capped_protection(79_999_999_999_999_996, 1_999_999_999_999_999_999);
+}
+
+#[test]
+fn r28_capped_protection_equal() {
+    r28_capped_protection(80_000_000_000_000_000, 2_000_000_000_000_000_000);
+}
+
+#[test]
+fn r28_capped_protection_above() {
+    r28_capped_protection(80_000_000_000_000_001, 2_000_000_000_000_000_001);
 }
