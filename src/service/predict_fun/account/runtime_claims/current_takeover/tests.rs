@@ -3302,3 +3302,267 @@ async fn rr27_constraints_closed_rows_and_complete_declaration() {
     assert!(trader.reconcile_recovery_constraints(Some(&constraints)).await.is_err());
     assert!(trader.history_proven.read().is_empty());
 }
+
+// Input to the census only: no historical location, attribution or balance reconciliation.
+#[tokio::test]
+async fn r28_incident_census_first_fault() {
+    for fault in ["transfer", "failed", "reorg", "receipt", "route_conflict", "delta"] {
+        PAGES.scope(RefCell::new(IncidentPages::default()), census_case(fault)).await;
+    }
+}
+
+async fn census_case(fault: &'static str) {
+    use crate::service::predict_fun::account::{manual_restart_1d6a::sha256_hex, TokenRead};
+    use crate::service::predict_fun::controlled::r16_fixture;
+    use alloy_sol_types::{SolCall, SolEvent};
+
+    const HEAD: i64 = 1_750_000_000;
+    let (trader, _, _, _) = r16_fixture::trader();
+    let (trader, transport) = runtime_transport_at(trader, HEAD);
+    let owner = trader.trading_address();
+    let opening = U256::from(1000);
+    let increase = if fault == "delta" { 8 } else { 7 };
+    let closing = opening + U256::from(increase);
+    *transport.incident_cash.lock() = Some((owner, opening));
+    *transport.incident_fault.lock() = fault;
+    assert!(!startup_settlement::active());
+    let (usdt, _, _) = assets(56, false, false);
+    let head = trader.chain_read().await.unwrap();
+    let raw = trader.evidence_rpc("eth_getBlockByNumber", json!(["0x122", false])).await.unwrap();
+    assert_eq!(raw["number"], "0x122");
+    let prior = ChainRead {
+        trader: &trader, block: raw["number"].as_str().unwrap().to_owned(),
+        hash: field(&raw["hash"], "HEADER_HASH").unwrap(),
+        timestamp: rpc_quantity(&raw["timestamp"]).unwrap(),
+    };
+    let balance = || TokenRead::balanceOfCall { owner };
+    let left = prior.cash_anchor(prior.call(usdt, balance()).await.unwrap()._0).unwrap();
+    let right = head.cash_anchor(head.call(usdt, balance()).await.unwrap()._0).unwrap();
+    let hash = |height: u64| format!("0x{height:064x}");
+    for (anchor, height, time, cash) in [(&left, 0x122, HEAD - 1, opening), (&right, 0x123, HEAD, closing)] {
+        assert_eq!(anchor.number, height);
+        assert_eq!(anchor.hash, hash(height).parse::<B256>().unwrap());
+        assert_eq!(anchor.timestamp, U256::from(time as u64));
+        assert_eq!(anchor.collateral, cash);
+        assert!(anchor.identity == trader.identity());
+    }
+    let result = head.cash_census_inner(&left, &right, true).await;
+    let methods = transport.calls.lock().clone();
+    PAGES.with(|slot| {
+        let pages = slot.borrow();
+        println!("CENSUS {}", json!({"case":fault,"methods":methods,"calls":pages.calls,
+            "params":pages.params,"results":pages.results,"error":result.as_ref().err().map(|e|format!("{e:?}")),
+            "anchors":[left.number,right.number],"increase":increase}));
+    });
+    let expected_error = match fault {
+        "transfer" | "delta" => None,
+        "failed" => Some(Conflict("RECEIPT_STATUS")),
+        "reorg" => Some(Conflict("RECEIPT_IDENTITY")),
+        "receipt" => Some(Unavailable("RECEIPT_LOGS")),
+        "route_conflict" => Some(Conflict("RECEIPT_READ_DISAGREEMENT")),
+        _ => unreachable!(),
+    };
+    assert_eq!(result.as_ref().err(), expected_error.as_ref(), "{fault}");
+
+    // Match decoded responses, not just the last method. Only the block route changes from.
+    let tx = B256::repeat_byte(0x44);
+    let sender = Address::repeat_byte(0x33);
+    assert_ne!(sender, owner);
+    let block_hash = hash(if fault == "reorg" { 0x124 } else { 0x123 });
+    let single = json!({"blockNumber":"0x123", "blockHash":block_hash,
+        "transactionIndex":"0x0", "transactionHash":tx, "status":if fault == "failed" {"0x0"} else {"0x1"},
+        "from":sender, "to":usdt, "logs":[{"blockNumber":"0x123", "blockHash":block_hash,
+            "transactionIndex":"0x0", "transactionHash":tx, "removed":false, "logIndex":"0x0",
+            "address":usdt, "topics":[Transfer::SIGNATURE_HASH,sender.into_word(),owner.into_word()],
+            "data":hash(7)}]});
+    let mut batch = json!([single]);
+    if fault == "route_conflict" { batch[0]["from"] = json!(owner); }
+    let digest = |value: Value| sha256_hex(value.to_string().as_bytes());
+    let rpc = |method, code, params, reply| (method, code, digest(params), digest(reply));
+    let header = |tag: &str, height: u64| {
+        let last = height == 0x123;
+        rpc("eth_getBlockByNumber", "B", json!([tag,false]), json!({
+            "number":format!("{height:#x}"), "hash":hash(height), "parentHash":hash(height-1),
+            "timestamp":format!("{:#x}",if last { HEAD } else { HEAD-1 }),
+            "logsBloom":format!("0x{}",if last { "ff" } else { "00" }.repeat(256)),
+            "transactions":if last { vec![tx] } else { vec![] }}))
+    };
+    let call = |tag: &str, cash: U256| rpc("eth_call", "C", json!([{
+        "to":usdt,"data":format!("0x{}",hex::encode(balance().abi_encode()))},tag]),
+        json!(format!("0x{cash:064x}")));
+    let first = header("0x122", 0x122);
+    let last = header("0x123", 0x123);
+    let mut phases = vec![
+        vec![rpc("eth_chainId", "I", json!([]), json!("0x38")), header("latest", 0x123)],
+        vec![first.clone()], vec![call("0x122", opening)], vec![call("0x123", closing)],
+        vec![first.clone(), last.clone()], vec![rpc("eth_getBlockReceipts", "R", json!(["0x123"]), batch)],
+    ];
+    if !matches!(fault, "failed" | "reorg") {
+        phases.push(vec![rpc("eth_getTransactionReceipt", "T", json!([tx]),
+            if fault == "receipt" { Value::Null } else { single })]);
+    }
+    if expected_error.is_none() { phases.extend([vec![first], vec![last]]); }
+    PAGES.with(|slot| {
+        let pages = slot.borrow();
+        assert!(pages.requests.is_empty());
+        let count: usize = phases.iter().map(Vec::len).sum();
+        assert_eq!([methods.len(), pages.calls.len(), pages.params.len(), pages.results.len()], [count; 4]);
+        let mut start = 0;
+        for mut phase in phases {
+            // join! and buffered reads can start and finish in different orders.
+            let end = start + phase.len();
+            let mut completed = HashSet::new();
+            for index in start..end {
+                let row = &pages.calls[index];
+                assert_eq!(row.as_array().unwrap().len(), 5);
+                assert_eq!(row[1], 0);
+                let done = row[4].as_u64().unwrap() as usize;
+                assert!((start..end).contains(&done) && completed.insert(done));
+                let pos = phase.iter().position(|(method, code, params, reply)| {
+                    methods[done] == *method && row[0] == *code && pages.params[index] == *params
+                        && pages.results[done] == *reply
+                }).unwrap_or_else(|| panic!("{fault}: RPC {index} -> {done}"));
+                phase.swap_remove(pos);
+            }
+            start = end;
+        }
+    });
+    if let Ok((transactions, short)) = result {
+        assert!(!short);
+        assert_eq!(transactions.len(), 1);
+        let entry = &transactions[0];
+        assert_eq!((entry.block_number, entry.block_hash, entry.tx), (right.number, right.hash, tx));
+        assert_eq!(entry.receipt.status, 1);
+        assert_eq!(entry.receipt.logs.len(), 1);
+        let log = &entry.receipt.logs[0];
+        assert_eq!(log.index, 0);
+        let leg = cash_transfer(log, usdt).unwrap().unwrap();
+        assert_eq!((leg.from, leg.to, leg.value), (sender, owner, U256::from(7)));
+    }
+    println!("CENSUS_OK {fault}");
+}
+
+#[tokio::test]
+async fn r28_synthetic_incident_changes_only() {
+    use crate::service::predict_fun::account::{
+        manual_restart_1d6a::{current_takeover::IncidentHistory, sha256_hex}, TokenRead,
+    };
+    use crate::service::predict_fun::controlled::r16_fixture;
+    use alloy_sol_types::{SolCall, SolEvent};
+
+    const HEAD: i64 = 1_750_000_000;
+    const LEFT: i64 = HEAD - 96;
+    for (case, increase) in [("transfer", 7u64), ("delta", 8)] {
+        PAGES.scope(RefCell::new(IncidentPages::default()), async {
+            let (trader, _, _, _) = r16_fixture::trader();
+            let (trader, transport) = runtime_transport_at(trader, HEAD);
+            let owner = trader.trading_address();
+            let opening = U256::from(1000);
+            *transport.incident_cash.lock() = Some((owner, opening));
+            *transport.incident_fault.lock() = case;
+            assert!(!startup_settlement::active());
+            let (usdt, _, _) = assets(56, false, false);
+            let balance = || TokenRead::balanceOfCall { owner };
+            let head = trader.chain_read().await.unwrap();
+            let cash = head.call(usdt, balance()).await.unwrap()._0;
+            let hash = |height: u64| format!("0x{height:064x}");
+            assert_eq!(head.block, "0x123");
+            assert_eq!(head.hash, hash(0x123).parse::<B256>().unwrap());
+            assert_eq!(head.timestamp, U256::from(HEAD as u64));
+            assert_eq!(cash.checked_sub(opening), Some(U256::from(increase)));
+
+            // 纯合成、无来源绑定、非历史证明。仅作算法入参，不进入首读或恢复链。
+            let synthetic_unbound = IncidentHistory {
+                old_cash: opening,
+                last_observed: chrono::DateTime::from_timestamp(HEAD - 97, 0).unwrap(),
+                first_changes: None,
+                first_visible: None,
+                first_coverage: None,
+                input_sha: "NOT-A-DIGEST/SYNTHETIC-ONLY".into(),
+                batch: Value::Null,
+            };
+            assert!(synthetic_unbound.last_observed.timestamp() < LEFT && LEFT < HEAD);
+            let result = head.incident_changes(&synthetic_unbound, cash).await;
+            let methods = transport.calls.lock().clone();
+            let digest = |value: Value| sha256_hex(value.to_string().as_bytes());
+            PAGES.with(|slot| {
+                let pages = slot.borrow();
+                println!("CHANGES {}", json!({"case":case,"increase":increase,"methods":methods,
+                    "calls":pages.calls,"params":pages.params,"results":pages.results,
+                    "rows_sha":result.as_ref().ok().cloned().map(digest),
+                    "error":result.as_ref().err().map(|e|format!("{e:?}"))}));
+            });
+
+            let tx = B256::repeat_byte(0x44);
+            let sender = Address::repeat_byte(0x33);
+            assert_ne!(owner, sender);
+            let single = json!({"blockNumber":"0x123","blockHash":hash(0x123),
+                "transactionIndex":"0x0","transactionHash":tx,"status":"0x1","from":sender,
+                "to":usdt,"logs":[{"blockNumber":"0x123","blockHash":hash(0x123),
+                    "transactionIndex":"0x0","transactionHash":tx,"removed":false,"logIndex":"0x0",
+                    "address":usdt,"topics":[Transfer::SIGNATURE_HASH,sender.into_word(),owner.into_word()],
+                    "data":hash(7)}]});
+            let rpc = |method, code, params, reply| (method, code, digest(params), digest(reply));
+            let header = |tag: &str, height: u64| {
+                let last = height == 0x123;
+                rpc("eth_getBlockByNumber", "B", json!([tag,false]), json!({
+                    "number":format!("{height:#x}"),"hash":hash(height),"parentHash":hash(height-1),
+                    "timestamp":format!("{:#x}",LEFT + (height - 0xc3) as i64),
+                    "logsBloom":format!("0x{}",if last { "ff" } else { "00" }.repeat(256)),
+                    "transactions":if last { vec![tx] } else { vec![] }}))
+            };
+            let call = |tag: &str, amount: U256| rpc("eth_call", "C", json!([{
+                "to":usdt,"data":format!("0x{}",hex::encode(balance().abi_encode()))},tag]),
+                json!(format!("0x{amount:064x}")));
+            let first = header("0xc3", 0xc3);
+            let last = header("0x123", 0x123);
+            let receipt = rpc("eth_getTransactionReceipt", "T", json!([tx]), single.clone());
+            let phases = [
+                vec![rpc("eth_chainId", "I", json!([]), json!("0x38")), header("latest", 0x123)],
+                vec![call("0x123", cash)], vec![first.clone()], vec![call("0xc3", opening)],
+                (0xc3..=0x123).map(|n| header(&format!("{n:#x}"), n)).collect(),
+                vec![rpc("eth_getBlockReceipts", "R", json!(["0x123"]), json!([single]))],
+                vec![receipt.clone()], vec![first], vec![last.clone()], // endpoint rechecks
+                vec![last], vec![receipt], // attribution rereads
+            ];
+            assert_eq!(phases[4].len(), 97);
+            PAGES.with(|slot| {
+                let pages = slot.borrow();
+                assert!(pages.requests.is_empty());
+                let count: usize = phases.iter().map(Vec::len).sum();
+                assert_eq!([methods.len(), pages.calls.len(), pages.params.len(), pages.results.len()], [count; 4]);
+                let mut start = 0;
+                for mut phase in phases {
+                    // Pair starts with completions, allowing both orders within concurrent phases.
+                    let end = start + phase.len();
+                    let mut completed = HashSet::new();
+                    for index in start..end {
+                        let row = &pages.calls[index];
+                        assert_eq!(row.as_array().unwrap().len(), 5);
+                        assert_eq!(row[1], 0);
+                        let done = row[4].as_u64().unwrap() as usize;
+                        assert!((start..end).contains(&done) && completed.insert(done));
+                        let pos = phase.iter().position(|(method, code, params, reply)| {
+                            methods[done] == *method && row[0] == *code && pages.params[index] == *params
+                                && pages.results[done] == *reply
+                        }).unwrap_or_else(|| panic!("{case}: RPC {index} -> {done}"));
+                        phase.swap_remove(pos);
+                    }
+                    start = end;
+                }
+            });
+            if case == "transfer" {
+                assert_eq!(result.unwrap(), json!([{
+                    "transaction_hash":tx,"log_index":0,"block_hash":hash(0x123),
+                    "block_number":291,"timestamp_seconds":HEAD,"kind":"TRANSFER","owner":owner,
+                    "from":sender,"to":owner,"asset":usdt,"direction":"IN","amount":"7",
+                    "unit":"USDT_ATOMS_18","fee_atoms":"0","settlement":"SUCCESS",
+                    "reflection":"RECEIPT_AND_BALANCE_DELTA"
+                }]));
+            } else {
+                assert_eq!(result, Err(Conflict("R28_CHANGE_RESIDUAL")));
+            }
+            println!("CHANGES_OK {case}");
+        }).await;
+    }
+}

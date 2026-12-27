@@ -1344,3 +1344,214 @@ fn r28_capped_protection_equal() {
 fn r28_capped_protection_above() {
     r28_capped_protection(80_000_000_000_000_001, 2_000_000_000_000_000_001);
 }
+
+// Ordinary controlled account only. The venue supplies observations, never ledger state.
+#[tokio::test]
+async fn r28_nonincident_bound_payout_component() {
+    use crate::bot::runtime::{live_accounting, live_events, paper};
+    use crate::models::{PlannedOrder, Side, VenueId};
+    use crate::service::venue::{
+        AccountSnapshot, AttemptHandle, AttemptPhase, BoundClaimEvidence, ControlledSendGuard,
+        ExecutionSnapshot, MarketData, OrderTicket, OrderVenue, RuntimeAccountObservation,
+        RuntimeClaimInventory, Submission,
+    };
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering::SeqCst}};
+
+    struct PayoutRead {
+        owner: RuntimeClaimInventory,
+        observation: RuntimeAccountObservation,
+        reads: AtomicUsize,
+        fences: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl OrderVenue for PayoutRead {
+        fn id(&self) -> VenueId { VenueId::PredictFun }
+
+        async fn runtime_account_observation(&self, closed: &[RuntimeClaimInventory])
+            -> anyhow::Result<RuntimeAccountObservation> {
+            assert_eq!(closed, std::slice::from_ref(&self.owner));
+            let index = self.reads.fetch_add(1, SeqCst);
+            assert_eq!(self.fences.load(SeqCst), index);
+            println!("PAYOUT_READ {index} rows={}", self.observation.bound_claims.len());
+            Ok(self.observation.clone())
+        }
+
+        fn with_runtime_claim_read_fence(&self, closed: &[RuntimeClaimInventory],
+            commit: &mut dyn FnMut() -> anyhow::Result<()>) -> anyhow::Result<()> {
+            assert_eq!(closed, std::slice::from_ref(&self.owner));
+            assert_eq!(self.fences.fetch_add(1, SeqCst) + 1, self.reads.load(SeqCst));
+            commit()
+        }
+
+        async fn place(&self, _: &PlannedOrder, _: u64, _: bool) -> anyhow::Result<OrderTicket> {
+            panic!("unexpected order")
+        }
+        async fn place_controlled_tracked(&self, _: &PlannedOrder, _: u64, _: bool,
+            _: AttemptHandle, _: &dyn ControlledSendGuard) -> anyhow::Result<OrderTicket> {
+            panic!("unexpected controlled order")
+        }
+        async fn execution_snapshot(&self, _: &str) -> anyhow::Result<ExecutionSnapshot> {
+            panic!("unexpected execution read")
+        }
+        async fn account_snapshot(&self) -> anyhow::Result<AccountSnapshot> {
+            panic!("unexpected unbound read")
+        }
+    }
+
+    const UNIT: u128 = 1_000_000_000_000_000_000;
+    let cost = U256::from(2 * UNIT);
+    let net = U256::from(49 * UNIT / 10);
+    let opening = U256::from(100 * UNIT);
+    for case in ["valid", "duplicate", "cash", "quantity", "identity"] {
+        let (mut broker, data) = candidate_tests::official_result_fixture(1.0);
+        let market = data.market(1).await.unwrap();
+        assert_eq!(market.id, 1);
+        assert_eq!((market.yes_token.as_str(), market.no_token.as_str()), ("1", "88"));
+        let (owner, mut snapshot, budget) = {
+            let state = broker.state.lock();
+            let run = state.live.controlled.as_ref().unwrap();
+            assert!(run.options.restart_approval.is_none() && run.r22_wait.is_none());
+            assert!(run.seed_anchor.is_none() && run.cash_anchor.is_none());
+            assert!(run.control.lock().stop.is_none() && run.cash_wait.is_none());
+            assert!(state.live.claims.is_empty() && state.live.pending_claims.is_empty());
+            assert!(run.attempt_outcomes.is_empty());
+            assert_eq!(run.traded.len(), 1);
+            let original = &run.traded[&market.id];
+            assert_eq!(original.yes_token, market.yes_token);
+            assert_eq!(original.no_token, market.no_token);
+            assert_eq!(state.live.attempts.len(), 1);
+            let (&id, handle) = state.live.attempts.iter().next().unwrap();
+            let record = handle.lock().clone();
+            assert_eq!(record.phase, AttemptPhase::Closed);
+            assert_eq!(record.submission, Submission::Accepted);
+            assert_eq!(record.identity.local_attempt_id, id);
+            assert_eq!(record.identity.account, run.identity);
+            assert_eq!(record.identity.market_id, market.id);
+            assert_eq!(record.identity.token_id, market.yes_token);
+            assert_eq!(record.identity.side, Side::Buy);
+            assert_eq!(state.live.generation[&id], 1);
+            assert_eq!(state.live.reservations[&id], U256::ZERO);
+            assert_eq!(state.live.applied_q[&id], U256::from(5 * UNIT));
+            assert_eq!(state.live.net_inventory[&id], net);
+            assert_eq!(state.live.net_cash[&id], cost);
+            let baseline = state.live.baseline.clone().unwrap();
+            assert_eq!(baseline.identity, run.identity);
+            assert_eq!(baseline.collateral_atoms, Some(opening));
+            assert!(baseline.positions.is_empty() && baseline.open_orders.is_empty());
+            assert!(baseline.settled_zero.is_empty() && baseline.claimed_win.is_empty());
+            assert_eq!(run.account_read.as_ref().unwrap().snapshot.collateral_atoms, Some(opening - cost));
+            let (round, result, prices, closed, _, rows) = live_accounting::official_plan(
+                &state, &market, false, run.phase1.clock.now().unwrap().utc).unwrap();
+            assert_eq!(round, paper::RoundIdentity::Match);
+            assert_eq!(result, paper::Settlement::Confirmed);
+            assert_eq!(prices, Some((100.0, 101.0)));
+            assert!(closed);
+            assert_eq!(rows, vec![(id, market.yes_token.clone(), "CASH_PENDING", Some(1.0), Some(net))]);
+            let owner = RuntimeClaimInventory { identity: record.identity, execution_generation: 1,
+                validated_read_generation: 1, inventory_atoms: net };
+            (owner, baseline, run.options.params.budget)
+        };
+        let id = owner.identity.local_attempt_id;
+        snapshot.collateral_atoms = Some(opening - cost + net);
+        let claim = BoundClaimEvidence {
+            identity: owner.identity.clone(), execution_generation: owner.execution_generation,
+            yes_token: market.yes_token.clone(), no_token: market.no_token.clone(),
+            inventory_atoms: net, claim_atoms: net, payout_millionths: 1_000_000,
+        };
+        let mut bound_claims = vec![claim.clone()];
+        // Keep the token owner unique; identity changes only the complementary token.
+        let rejection = match case {
+            "valid" => None,
+            "duplicate" => { bound_claims.push(claim); Some("CASH_CONFLICT") }
+            "cash" => { bound_claims[0].claim_atoms += U256::from(1); Some("CASH_CONFLICT") }
+            "quantity" => { bound_claims[0].inventory_atoms += U256::from(1); Some("CASH_CONFLICT") }
+            "identity" => { bound_claims[0].no_token = "89".into(); Some("CLAIM_IDENTITY") }
+            _ => unreachable!(),
+        };
+        let venue = Arc::new(PayoutRead { owner, observation: RuntimeAccountObservation {
+            snapshot, bound_claims }, reads: AtomicUsize::new(0), fences: AtomicUsize::new(0) });
+        broker.taker = Some(venue.clone());
+        let lane = broker.live_operation_lane().unwrap();
+        let _operation = lane.lock().await;
+        let before = budget - cost;
+        assert_eq!(live_events::state_accounting(&broker.state.lock()).cash, Some(before));
+        println!("PAYOUT {case} id={id} net={net} before={before}");
+        let first = Box::pin(live::check_runtime_account(&broker, false)).await;
+        assert_eq!(venue.reads.load(SeqCst), 1);
+        if let Some(code) = rejection {
+            let error = first.unwrap_err().to_string();
+            assert_eq!(error, code);
+            assert_eq!(venue.fences.load(SeqCst), 0);
+            let state = broker.state.lock();
+            let run = state.live.controlled.as_ref().unwrap();
+            assert!(run.account_read.is_none() && run.attempt_outcomes.is_empty());
+            assert!(state.live.claims.is_empty() && state.live.pending_claims.is_empty());
+            assert_eq!(state.live.net_cash[&id], cost);
+            assert_eq!(state.live.net_inventory[&id], net);
+            assert_eq!(state.live.reservations[&id], U256::ZERO);
+            let accounting = live_events::state_accounting(&state);
+            assert_eq!((accounting.cash, accounting.available), (None, None));
+            let window = live_accounting::project_window(
+                &live_accounting::StateFacts { state: &state.live },
+                &crate::bot::runtime::live_control::fresh_marks(&state),
+                None,
+            );
+            assert_eq!(window.cash, before);
+            assert!(!run.may_add_risk());
+            let control = run.control.lock();
+            let stop = control.stop.as_ref().unwrap();
+            assert_eq!(stop.reason, "RECONCILIATION_REQUIRED");
+            assert!(stop.takeover_required);
+            assert_eq!(stop.detail.as_deref(), Some(code));
+            println!("PAYOUT_OK {case} {error} no_commit");
+            continue;
+        }
+        first.unwrap();
+        assert_eq!(venue.fences.load(SeqCst), 1);
+        let check_pending = |installed: bool| {
+            let state = broker.state.lock();
+            let run = state.live.controlled.as_ref().unwrap();
+            assert_eq!(run.account_read.as_ref().unwrap().snapshot, venue.observation.snapshot);
+            assert_eq!(state.live.pending_claims.len(), 1);
+            assert_eq!(state.live.pending_claims[&id], (net, net));
+            assert!(state.live.claims.is_empty());
+            assert_eq!(live_events::state_accounting(&state).cash, Some(before));
+            assert_eq!(run.control.lock().stop.as_ref().unwrap().reason, "CASH_PENDING");
+            assert_eq!(run.attempt_outcomes.len(), usize::from(installed));
+            if installed {
+                let outcome = &run.attempt_outcomes[&id];
+                assert_eq!(outcome.position_net_atoms, net);
+                assert_eq!(outcome.claim_value_atoms, Some(net));
+                assert!(!outcome.cash_confirmed);
+            }
+            println!("PAYOUT_PENDING installed={installed}");
+        };
+        check_pending(false);
+        let events = live_accounting::apply_official_result(&mut broker.state.lock(), &market,
+            false, false).unwrap().unwrap();
+        live_events::flush_events(events).unwrap();
+        check_pending(true);
+        for count in [2, 3] {
+            Box::pin(live::check_runtime_account(&broker, false)).await.unwrap();
+            assert_eq!(venue.reads.load(SeqCst), count);
+            assert_eq!(venue.fences.load(SeqCst), count);
+            let state = broker.state.lock();
+            let run = state.live.controlled.as_ref().unwrap();
+            let read = run.account_read.as_ref().unwrap();
+            assert_eq!(read.snapshot, venue.observation.snapshot);
+            assert_eq!(read.generations, state.live.generation);
+            assert_eq!(read.next_attempt_id, state.live.next_attempt_id);
+            assert!(state.live.pending_claims.is_empty());
+            assert_eq!(state.live.claims.len(), 1);
+            assert_eq!(state.live.claims[&id], (net, net));
+            assert_eq!(run.attempt_outcomes.len(), 1);
+            assert!(run.attempt_outcomes[&id].cash_confirmed);
+            assert!(run.cash_wait.is_none() && run.control.lock().stop.is_none());
+            let cash = live_events::state_accounting(&state).cash.unwrap();
+            assert_eq!(cash, before + net);
+            println!("PAYOUT_BOOKED {count} cash={cash}");
+        }
+        println!("PAYOUT_OK {case} promoted_once");
+    }
+}

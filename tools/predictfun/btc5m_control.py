@@ -30,10 +30,35 @@ from contextlib import nullcontext
 from decimal import Decimal
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import local_signer
-from local_signer import BOT, Failure, INHERIT_ENV
+if TYPE_CHECKING:
+    import local_signer
+    from local_signer import Failure, INHERIT_ENV
+
+
+def _require_signer() -> None:
+    """Publish the original exports together, before any operational work."""
+    if "local_signer" in globals():
+        return
+    import local_signer
+    # Require the original BOT export too, but never reset the controller's root.
+    from local_signer import BOT as _BOT, Failure, INHERIT_ENV  # noqa: F401
+
+    globals().update(local_signer=local_signer, Failure=Failure, INHERIT_ENV=INHERIT_ENV)
+
+
+def __getattr__(name: str) -> Any:
+    if name not in ("local_signer", "Failure", "INHERIT_ENV"):
+        raise AttributeError(name)
+    _require_signer()
+    return globals()[name]
+
+
+if __name__ == "__main__":
+    _require_signer()
+
+BOT = Path(__file__).resolve().parents[2]
 
 SCHEMA_VERSION = "btc5m-controlled-paper.v1"
 # The wire version of the unsigned phase1 protocol. The signed run keeps v1:
@@ -246,6 +271,7 @@ def _finite(value: Any) -> bool:
 
 def read_public_config(path: Path) -> dict[str, Any]:
     """Read the public configuration strictly: no duplicates, no secrets."""
+    _require_signer()
     try:
         raw = path.read_text(encoding="utf-8")
         data = json.loads(raw, object_pairs_hook=_unique_object,
@@ -570,6 +596,7 @@ def _parse_api_source(text: str) -> str:
 
 def read_api_source_file(path: Path | None = None) -> str:
     """Read the one permitted key from the fixed project file."""
+    _require_signer()
     target = API_SOURCE_FILE if path is None else path
     try:
         text = target.read_text(encoding="utf-8")
@@ -580,6 +607,7 @@ def read_api_source_file(path: Path | None = None) -> str:
 
 def check_environment(environment: dict[str, str]) -> str:
     """Refuse a wallet or a token in the environment, and find the API key."""
+    _require_signer()
     for name in FORBIDDEN_ENV:
         if name in environment:
             raise Refused("ENV_CONFLICT", "env", "SECRET_PRESENT")
@@ -597,6 +625,7 @@ def check_environment(environment: dict[str, str]) -> str:
 
 def child_environment(environment: dict[str, str], api_key: str) -> dict[str, str]:
     """Build the child's environment: the OS basics and the market API key."""
+    _require_signer()
     child = {name: environment[name] for name in INHERIT_ENV if name in environment}
     child.update(PATH="/usr/bin:/bin", RUST_LOG="warn", PM_PREDICT_API_KEY=api_key)
     return child
@@ -604,6 +633,7 @@ def child_environment(environment: dict[str, str], api_key: str) -> dict[str, st
 
 def check_paths(config: Path, paper72: bool = False) -> tuple[Path, Path]:
     """Find the fixed child and refuse a credentials file that exists."""
+    _require_signer()
     binary = PAPER72_BINARY if paper72 else BOT / "target/debug/polymarket-toolkits"
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise Refused("CONTROLLED_MODE", "paths", "CHILD_PATH")
@@ -626,6 +656,7 @@ class Evidence:
 
     def write(self, name: str, payload: dict[str, Any]) -> None:
         """Create one evidence file, exclusively."""
+        _require_signer()
         path = self.directory / name
         with open(path, "x", encoding="utf-8") as handle:
             json.dump(payload, handle, sort_keys=True, ensure_ascii=True)
@@ -635,6 +666,7 @@ class Evidence:
 
 def public_identity(environment: dict[str, str], paper72: bool = False, *, live: bool = False) -> dict[str, Any]:
     """Resolve fixed Git identities and actual public candidate bytes."""
+    _require_signer()
     paths = ("src/config.rs", "src/main.rs", "src/bot/runtime.rs", "src/bot/runtime/paper.rs",
              "src/bot/arbitrage.rs", "src/bot/arbitrage/replay/driver.rs", "src/service/venue.rs",
              "src/service/predict_fun.rs", "tools/predictfun/cli.py", "tools/predictfun/sdk_ops.py",
@@ -678,6 +710,7 @@ def start_evidence(directory: Path, run_id: str, started_at: str, deadline_at: s
                    mode: str, config: dict[str, Any], config_sha: str,
                    identity: dict[str, Any]) -> Evidence:
     """Create the run's evidence directory and its start record."""
+    _require_signer()
     directory.mkdir(parents=True, exist_ok=False)
     evidence = Evidence(directory=directory, run_id=run_id, started_at=started_at,
                         deadline_at=deadline_at, mode=mode)
@@ -906,6 +939,7 @@ class _EventRelations:
 def supervise(process, evidence, started_at, started_boot, observer=None, *, run_seconds=None,
               capture=None):
     """Keep the sole control writer alive while draining both bounded streams."""
+    _require_signer()
     facts = {"launcher_exit": 0, "child_returncode": None, "stop_reason": None,
              "forced_cleanup": False, "events": 0, "discarded": 0}
     deadline_sent = False
@@ -2010,6 +2044,7 @@ def stop_output_record(fragment: dict[str, Any], facts: dict[str, Any],
 
 def write_stop_output(store: Any, fragment: dict[str, Any], facts: dict[str, Any]) -> None:
     """Create this run's stop-output record once, before its terminal record."""
+    _require_signer()
     import btc5m_live_events as live
     record = stop_output_record(fragment, facts, store.started["run_id"])
     live._create_file(store.directory / "stop-output.json", live.canonical(record) + b"\n")
@@ -2031,6 +2066,7 @@ def append_run_log(directory: Path, stream: str, raw: bytes, budget: list[int]) 
     A failed write is swallowed: the log is evidence, never a cause, so it may
     not change the run's own stop.
     """
+    _require_signer()
     try:
         text = redact_output(raw.decode("utf-8", "backslashreplace"))
         line = f"[{stream}] {text[:STOP_OUTPUT_LIMIT]}\n"
@@ -2046,6 +2082,7 @@ def append_run_log(directory: Path, stream: str, raw: bytes, budget: list[int]) 
 
 def finish_live_evidence(store: Any, facts: dict[str, Any], final: dict[str, Any] | None) -> None:
     """Record native exits and the producer's independent completeness flags."""
+    _require_signer()
     import btc5m_live_events as live
     native = {key: facts[key] for key in
               ("launcher_exit", "child_returncode", "child_signal", "forced_cleanup", "stop_reason")}
@@ -2141,6 +2178,7 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
              started_at: datetime.datetime, started_boot: float,
              evidence_root: Path | None, popen: Any) -> dict[str, Any]:
     """Thin explicit 07-007 lifecycle; the original supervisor owns the sole child."""
+    _require_signer()
     import btc5m_live_events as live
     import btc5m_live_guard as guard
     entry_utc = started_at
@@ -2301,6 +2339,7 @@ def run_live(args: argparse.Namespace, data: dict[str, Any], environment: dict[s
 def run(argv: list[str] | None = None, *, environment: dict[str, str] | None = None,
         evidence_root: Path | None = None, popen: Any = subprocess.Popen) -> dict[str, Any]:
     """Validate, freeze and supervise one fixed child; never automatically restart."""
+    _require_signer()
     started_at = datetime.datetime.now(datetime.timezone.utc)
     started_boot = boottime()
     args = build_parser().parse_args(argv if argv is not None else sys.argv[1:])
@@ -2457,6 +2496,7 @@ def run(argv: list[str] | None = None, *, environment: dict[str, str] | None = N
 
 def main(argv: list[str] | None = None) -> int:
     """Emit the fixed public result; a refusal is a nonzero exit."""
+    _require_signer()
     try:
         facts = run(argv)
     except Refused as error:

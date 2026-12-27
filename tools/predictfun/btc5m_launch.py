@@ -119,6 +119,7 @@ def _anchor_budget_atoms(public_config: Any) -> int | None:
     no budget (a legacy fixture) has no anchor and keeps its old behaviour.
     """
     import btc5m_control as control
+    control._require_signer()
     if not isinstance(public_config, dict):
         raise Refused("HISTORY_IDENTITY")
     if not isinstance(public_config.get("controlled_run"), dict):
@@ -145,6 +146,7 @@ def _restart_approval(data: dict, now: dt.datetime) -> dict | None:
     signature service or an inference from account cash or historical net loss.
     """
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     if RESTART_KEY not in data:
         return None
@@ -250,6 +252,7 @@ def preflight(config_path: Path, reconciliation_path: Path, *,
     history, or none at all, is refused instead of being papered over.
     """
     import btc5m_control as control
+    control._require_signer()
 
     data = control.read_public_config(Path(config_path))
     control.check_fixed_values(data, control.MODE_SIGNED_FUTURE_LIVE)
@@ -1064,6 +1067,7 @@ def _reusable_exit_window(previous: Path, metadata: dict[str, bytes], existing: 
     """Read a bounded direct-run E bundle and measure its fixed release inputs."""
     import stat
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     import btc5m_pre_send_exit_recovery as reusable
     try:
@@ -1569,6 +1573,7 @@ def _restart_fresh(result: dict, output: Path, config: Path, orders: list[str],
     if (finished - started).total_seconds() > 300:
         raise Refused("STALE_RECONCILIATION")
     import btc5m_control as control
+    control._require_signer()
     import btc5m_startup_equity as equity
     data = control.read_public_config(config)
     phase = equity.classify_public_run(data)
@@ -1591,6 +1596,7 @@ def _read_startup_safety(root: Path, args, existing: dict, old_bytes: bytes,
                          account: dict, now: dt.datetime) -> dict:
     """Read only the fixed operator record and its finite, jointly bounded sources."""
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     import btc5m_startup_equity as equity
     import stat
@@ -1794,6 +1800,7 @@ def _incident_unused(source: Path, safety: dict, own_context=None) -> None:
 def _incident_read_gate(args, frozen, now) -> tuple:
     """Recheck the independent intake against the physical reader and original INTENT."""
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     import btc5m_startup_equity as equity
     safety = frozen['safety']
@@ -2020,6 +2027,7 @@ def _read_predecessor_protection(existing: dict, old_bytes: bytes, safety: dict,
         if recovery is not None and exit_facts["stop_reason"] == "OUTPUT_INVALID":
             import btc5m_startup_equity as equity
             import btc5m_control as control
+            control._require_signer()
             incident = safety["schema_version"] == equity.INCIDENT_SAFETY
             live.require(incident or safety["schema_version"] == "btc5m-restart-safety-facts/3")
             params = control.parameters(public)
@@ -2076,6 +2084,7 @@ def _recheck_manual_inputs(args, frozen: dict, read_guard, expected_guard: dict 
                            expected_activation: bytes) -> None:
     """Compare actual stage inputs with the immutable first-check values."""
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     import btc5m_live_guard as guard
     if read_guard() != expected_guard:
@@ -2198,6 +2207,7 @@ def _incident_confirm(args, source, first, raw, safety, record) -> tuple:
 def _prepare_startup_equity(args, directory: Path, environment: dict, data: dict) -> None:
     """Original two slots; only proof-qualified first facts can materialize final."""
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     import btc5m_live_guard as guard
     import btc5m_startup_equity as equity
@@ -2376,6 +2386,7 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
                    stopped: dict[str, Any] | None = None) -> None:
     """Two fixed native reads, exact C0 and one declaration list; no order calls."""
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     import btc5m_live_guard as guard
     import btc5m_payout_recovery as payout_recovery
@@ -2537,6 +2548,7 @@ def prepare_account(args: argparse.Namespace, directory: Path, environment: dict
 def _main(args: argparse.Namespace) -> dict[str, Any]:
     """Compose the real services once; release no lock until handoff is ready."""
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     import btc5m_live_guard as guard
 
@@ -2872,6 +2884,7 @@ def _main(args: argparse.Namespace) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     """Public error boundary; never print raw driver, child or credential errors."""
     import btc5m_control as control
+    control._require_signer()
     import btc5m_live_events as live
     import btc5m_live_guard as guard
     try:
